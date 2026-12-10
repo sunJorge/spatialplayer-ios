@@ -2460,7 +2460,8 @@ async function configureNativePlayerV2({
   const effBulletMode = pickedSpz?.effMode || placementMode || state.bulletPlacementMode || 'full';
   const wantPlaying = preservePlaying !== null ? Boolean(preservePlaying) : Boolean(state.nativeHdrPlaying);
   const startSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : (state.nativeHdrTimeSec || 0);
-  const isHlg = Boolean(effectiveHdr && hdrRemoteUrl && !preferMobile);
+  const canHevc10 = Boolean(canDecodeHevcMain10() || state.nativeCapabilities?.supportsHevcMain10);
+  const isHlg = Boolean(effectiveHdr && hdrRemoteUrl && !preferMobile && canHevc10);
   const res = await dispPlugin.configureNativePlayer({
     enabled: true,
     clipId: state.clipId,
@@ -2887,7 +2888,28 @@ async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } 
   }
 
   if (state.nativePlayerV2Active) {
-    syncNativePlayerV2ViewConfig();
+    const preferMobile = Boolean(state.usingMobileStream || (state.meta?.mobile_video_url && shouldUseMobile60fpsStream()));
+    const canHevc10 = Boolean(canDecodeHevcMain10() || state.nativeCapabilities?.supportsHevcMain10);
+    const wantHdrStream = Boolean(effectiveHdr && state.meta?.hdr_video_url && !preferMobile && canHevc10);
+    if (
+      reloadIfNeeded &&
+      state.nativePlayerV2Mode !== 'splat3dgs' &&
+      !state.bulletActive &&
+      state.clipId &&
+      state.ready &&
+      state.usingHdrStream !== wantHdrStream
+    ) {
+      await configureNativePlayerV2({
+        mode: state.nativePlayerV2Mode || 'ldi3',
+        preserveTimeSec: Number.isFinite(state.nativeHdrTimeSec) ? state.nativeHdrTimeSec : 0,
+        preservePlaying: Boolean(state.nativeHdrPlaying),
+      });
+      if (seq !== state._setHdrEnabledSeq) {
+        return { ok: false, reason: 'SUPERSEDED', hdrCapable: state.hdrCapable, hdrEnabled: Boolean(state.hdrCapable && state.hdrEnabled) };
+      }
+    } else {
+      syncNativePlayerV2ViewConfig();
+    }
     if (renderer && typeof renderer.setHdrRenderMode === 'function') {
       renderer.setHdrRenderMode(!effectiveHdr ? 0 : (state.usingHdrStream ? 1 : 2));
     }
