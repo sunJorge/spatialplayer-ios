@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>4DGS 6DoF Spatial Player</title>
+  <link rel="stylesheet" href="/client/style.css" />
+  <script>
+    if (typeof globalThis.WeakRef === 'undefined') {
+      globalThis.WeakRef = function WeakRef(target) { this._t = target; };
+      globalThis.WeakRef.prototype.deref = function deref() { return this._t; };
+    }
+    if (typeof globalThis.FinalizationRegistry === 'undefined') {
+      globalThis.FinalizationRegistry = function FinalizationRegistry() {};
+      globalThis.FinalizationRegistry.prototype.register = function register() {};
+      globalThis.FinalizationRegistry.prototype.unregister = function unregister() { return false; };
+    }
+    if (typeof Object.hasOwn !== 'function') {
+      Object.hasOwn = function hasOwn(obj, prop) {
+        return Object.prototype.hasOwnProperty.call(obj, prop);
+      };
+    }
+    if (typeof AbortSignal !== 'undefined' && !AbortSignal.prototype.throwIfAborted) {
+      AbortSignal.prototype.throwIfAborted = function throwIfAborted() {
+        if (this.aborted) {
+          throw this.reason !== undefined
+            ? this.reason
+            : new DOMException('The operation was aborted.', 'AbortError');
+        }
+      };
+    }
+    if (globalThis.Capacitor) {
+      globalThis.Capacitor.isLoggingEnabled = false;
+    }
+  </script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "lil-gui": "/vendor/lil-gui/lil-gui.esm.min.js",
+        "@sparkjsdev/spark": "/vendor/spark/spark.module.js",
+        "@mediapipe/tasks-vision": "/vendor/mediapipe/vision_bundle.mjs"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="fourdgs-stage">
+    <canvas id="fourdgs-canvas" width="1280" height="720"></canvas>
+    <div id="fourdgs-vr-divider" hidden></div>
+    <div id="fourdgs-progress" hidden>
+      <div id="fourdgs-progress-fill"></div>
+    </div>
+  </div>
+
+  <header id="fourdgs-topbar" class="hud-chrome">
+    <div class="hud-group">
+      <button id="btn-mode-mono" type="button" class="hud-btn active">单眼预览 (Window)</button>
+      <button id="btn-mode-stereo" type="button" class="hud-btn">VR SBS 6DoF</button>
+      <button id="btn-recenter" type="button" class="hud-btn" title="双击屏幕或按 R 居中">居中</button>
+      <div id="scene-picker-root" class="scene-picker-root">
+        <button id="scene-picker-btn" type="button" class="hud-select scene-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="切换测试场景" title="切换最新成品 / 校准工具 / 旧版本对照">
+          <span id="scene-picker-btn-label">加载场景中…</span>
+        </button>
+        <div id="scene-picker-panel" class="scene-picker-panel" hidden role="listbox" aria-label="测试场景列表"></div>
+        <select id="hud-scene-select" hidden aria-hidden="true"></select>
+      </div>
+    </div>
+    <div class="hud-group">
+      <div id="spatial-v2-version-badge" class="hud-badge">4DGS Player · builtin</div>
+      <a id="link-p1-multiview" class="hud-btn" href="/p1-multiview.html" target="_blank" rel="noopener" style="text-decoration:none;">P1 41视角</a>
+      <button id="btn-server-settings" type="button" class="hud-btn" title="配置远程隧道或局域网服务器地址">服务器</button>
+      <button id="btn-selfcheck-top" type="button" class="hud-btn" title="20cm 尺测 / 60秒静止漂移 / 人脸跟踪自检">自检</button>
+      <button id="btn-debug-toggle" type="button" class="hud-btn">调试</button>
+    </div>
+  </header>
+
+  <div id="fourdgs-server-modal" class="server-modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="server-modal-title">
+    <div class="server-modal-card">
+      <div class="server-modal-header">
+        <h2 id="server-modal-title" class="server-modal-title">服务器与远程连接设置</h2>
+      </div>
+      <p class="server-modal-hint">可粘贴 Cloudflare 隧道链接（含 ?k= 令牌）或局域网地址（如 https://192.168.1.3:8793）</p>
+      <div class="server-modal-field">
+        <input id="server-url-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://xxxx.trycloudflare.com/?k=..." />
+      </div>
+      <div id="server-conn-status" class="server-modal-status">未连接</div>
+      <div id="server-ota-status" class="server-modal-ota">热更新 (OTA): 检测中…</div>
+      <div class="server-modal-actions">
+        <button id="btn-server-save" type="button" class="hud-btn active">保存并连接</button>
+        <button id="btn-server-check-ota" type="button" class="hud-btn">检查热更新 (OTA)</button>
+        <button id="btn-server-close" type="button" class="hud-btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="fourdgs-stage-banner" class="hud-chrome stage-banner" hidden>
+    <span id="fourdgs-stage-tag" class="stage-tag">⭐ 最新</span>
+    <span id="fourdgs-stage-text" class="stage-text"></span>
+    <button id="btn-stage-banner-close" type="button" class="stage-close" title="收起说明">✕</button>
+  </div>
+
+  <footer id="fourdgs-transport" class="hud-chrome">
+    <button id="btn-play-pause" type="button" class="hud-btn">播放</button>
+    <input id="fourdgs-seek" type="range" min="0" max="1000" value="0" />
+    <span id="fourdgs-time">0.00s / 0.00s</span>
+    <button id="btn-mute" type="button" class="hud-btn">静音</button>
+  </footer>
+
+  <div id="spatial-v2-status" class="hud-chrome">4DGS Player 初始化中…</div>
+  <div id="fourdgs-corner-badge" class="hud-chrome corner-version-badge" title="当前内容版本与 App OTA 版本">加载中…</div>
+
+  <div id="fourdgs-sbs-toast" class="sbs-toast" hidden></div>
+
+  <aside id="fourdgs-debug-drawer" class="hud-chrome" aria-hidden="true"></aside>
+
+  <script type="module" src="/client/src/player/fourDgsApp.js"></script>
+</body>
+</html>

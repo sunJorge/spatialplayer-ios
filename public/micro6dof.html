@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#050507" />
+  <title>Apple Vision 6DoF Spatial Window · SBS VR Box Player</title>
+  <link rel="stylesheet" href="/spatial/micro6dof/micro6dof.css" />
+  <script>
+    if (typeof window.WeakRef === 'undefined') {
+      window.WeakRef = function WeakRefShim(t) { this._t = t; };
+      window.WeakRef.prototype.deref = function () { return this._t; };
+    }
+    if (typeof window.FinalizationRegistry === 'undefined') {
+      window.FinalizationRegistry = function FinalizationRegistryShim() {};
+      window.FinalizationRegistry.prototype.register = function () {};
+      window.FinalizationRegistry.prototype.unregister = function () {};
+    }
+  </script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "@sparkjsdev/spark": "/vendor/spark/spark.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="stage-shell">
+    <canvas id="micro6dof-canvas"></canvas>
+    <video
+      id="micro6dof-video"
+      muted
+      playsinline
+      webkit-playsinline
+      loop
+      preload="auto"
+      crossorigin="anonymous"
+    ></video>
+    <div id="vr-divider" class="vr-divider" hidden></div>
+  </div>
+
+  <!-- Mono Mode Top Vision Glass Bar -->
+  <header class="top-bar frosted-pill hud-chrome mono-chrome">
+    <span class="brand-dot" aria-hidden="true"></span>
+    <button id="btn-prev-clip" class="pill-btn clip-nav-btn" type="button" title="上一部视频">◀</button>
+    <select id="clip-select" aria-label="Select spatial clip"></select>
+    <button id="btn-next-clip" class="pill-btn clip-nav-btn" type="button" title="下一部视频">▶</button>
+    <select id="quality-select" aria-label="Select playback quality">
+      <option value="auto">画质: 自动</option>
+      <option value="hd">画质: HD 高清</option>
+      <option value="mobile">画质: Mobile 流畅</option>
+    </select>
+    <select id="env-select" aria-label="Select 6DoF spatial environment">
+      <option value="alpine_terrace">雪山露台 (1:1实景)</option>
+      <option value="sky_lounge">湖景客厅 (1:1实景)</option>
+      <option value="vision_cinema">Vision 影院</option>
+      <option value="vision_mountain">暮光雪山</option>
+      <option value="calib_room">6DoF 校准室</option>
+      <option value="vision_void">纯暗沉浸</option>
+    </select>
+    <span id="pose-readout" class="readout-chip">X +0.00  Y +0.00  Z +0.00 m</span>
+    <span id="pose-source-badge" class="source-chip">6DoF: MANUAL</span>
+    <span id="fps-readout" class="readout-chip">-- fps</span>
+    <button id="btn-vr-calib-top" class="pill-btn" type="button" title="光学与窗口参数校准">⚙ 校准</button>
+    <button id="btn-vr-sbs" class="pill-btn cta-vr-btn" type="button" aria-pressed="false">VR 盒子 SBS</button>
+  </header>
+
+  <!-- Mono Mode Compact Bottom Controls (secondary tools collapsed into submenu) -->
+  <nav class="bottom-hud frosted-pill hud-chrome mono-chrome" aria-label="Micro-6DoF Controls">
+    <div id="mono-more-menu" class="hud-submenu frosted-pill" hidden aria-label="更多控制选项">
+      <div class="hud-row">
+        <button id="btn-audio" class="pill-btn" type="button" aria-pressed="false" hidden title="开关空间视频原声 (M)">静音</button>
+        <button id="btn-gyro" class="pill-btn" type="button" aria-pressed="false" title="启用 ARCore/ARKit 6DoF 或陀螺仪">6DoF/Gyro</button>
+        <button id="btn-hdr" class="pill-btn" type="button" aria-pressed="false" hidden title="开关 HDR 高动态显示">✨ HDR</button>
+        <button id="btn-hdr-tune" class="pill-btn" type="button" aria-pressed="false" hidden title="打开观影体验与 HDR 调色">🎛 调色</button>
+        <button id="btn-placement" class="pill-btn" type="button" title="空间摆放角度与体位设置">📐 摆角</button>
+        <button id="btn-posture" class="pill-btn" type="button" title="切换体位视角：正坐 / 躺平 / 左侧卧 / 右侧卧 / 贴合当前">体位: 正坐</button>
+        <button id="btn-immersive" class="pill-btn cta-immersive-btn" type="button" aria-pressed="false" title="切换 Apple Vision 无框空间 / 悬浮窗 (F)">无框空间</button>
+        <button id="btn-box-frame" class="pill-btn" type="button" aria-pressed="false" title="开关 Apple Vision 悬浮玻璃边框 (B)">玻璃框</button>
+        <button id="btn-replay" class="pill-btn" type="button" aria-pressed="false" title="6DoF 轨迹演示回放">6DoF演示</button>
+        <button id="btn-server-cfg" class="pill-btn" type="button" title="App 远程服务器地址配置">服务器</button>
+      </div>
+      <div class="hud-row">
+        <label class="z-control" for="slider-z">
+          <span>Depth Z</span>
+          <input id="slider-z" type="range" min="-0.50" max="1.95" step="0.01" value="0.00" />
+        </label>
+        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="0">CTR</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="0.30" data-dy="0" data-dz="0">+X</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="-0.30" data-dy="0" data-dz="0">-X</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0.30" data-dz="0">+Y</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="-0.30" data-dz="0">-Y</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="0.30">+Z</button>
+        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="-0.30">-Z</button>
+      </div>
+    </div>
+    <div class="hud-row hud-primary-row">
+      <button id="btn-play-pause" class="pill-btn" type="button" aria-pressed="false">Play</button>
+      <button id="btn-reset" class="pill-btn" type="button" title="在当前体位与摆放视角下居中 (R / 双击)">◎ 居中</button>
+      <button id="btn-bullet-time" class="pill-btn cta-bullet-btn" type="button" aria-pressed="false" title="进入高画质 3DGS 子弹时间 (T)">3DGS</button>
+      <button id="btn-view-exp" class="pill-btn" type="button" aria-pressed="false" title="HDR 模式 · 体位视角 · 摆放视角一体化面板">✦ 观影</button>
+      <button id="btn-drag-place" class="pill-btn" type="button" aria-pressed="false" title="单眼模式下自由拖拽摆放并记忆到当前体位">✋ 摆位</button>
+      <button id="btn-mono-more" class="pill-btn" type="button" aria-expanded="false" title="展开更多控制选项">⋯</button>
+    </div>
+  </nav>
+
+  <!-- Active Mono Drag-Placement Pill Banner (only shown while dragging/placing) -->
+  <div id="drag-place-banner" class="drag-place-banner frosted-pill hud-chrome mono-chrome" hidden>
+    <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位 · 自动记忆</span>
+    <button id="btn-drag-place-reset" class="pill-btn" type="button">↺ 竖立</button>
+    <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
+  </div>
+
+  <!-- Hidden legacy placeholder (visual-only comfort envelope; zero floating text prompts over video) -->
+  <button id="angle-guide-pill" class="angle-guide-pill frosted-pill hud-chrome mono-chrome" type="button" hidden aria-hidden="true">
+    <span id="angle-guide-arrow" aria-hidden="true"></span>
+    <span id="angle-guide-text"></span>
+  </button>
+
+  <!-- Apple Vision Bullet-Time 3DGS Compact Floating Control Bar -->
+  <section id="bullet-bar" class="bullet-bar frosted-pill hud-chrome mono-chrome" hidden aria-label="子弹时间 3DGS 高画质模式">
+    <div id="bullet-more-menu" class="hud-submenu frosted-pill" hidden aria-label="3DGS 更多控制">
+      <div class="hud-row">
+        <button id="btn-bullet-orbit" class="pill-btn" type="button" aria-pressed="false">↻ 环绕运镜</button>
+        <button id="btn-bullet-smaller" class="pill-btn" type="button" title="缩小主体比例">缩小 －</button>
+        <button id="btn-bullet-larger" class="pill-btn" type="button" title="放大主体比例">放大 ＋</button>
+      </div>
+    </div>
+    <div class="hud-row hud-primary-row">
+      <button id="btn-bullet-mode-full" class="pill-btn is-active" type="button" title="带背景自然融入3D空间">融入</button>
+      <button id="btn-bullet-mode-scene" class="pill-btn" type="button" title="仅将立体主体直接置入3D空间场景">置入</button>
+      <button id="btn-bullet-recenter" class="pill-btn" type="button" title="在当前体位与摆放视角下居中 3DGS">◎居中</button>
+      <button id="btn-bullet-placement" class="pill-btn" type="button" title="HDR · 体位 · 摆放视角一体化面板">✦观影</button>
+      <button id="btn-bullet-drag-place" class="pill-btn" type="button" aria-pressed="false" title="单眼自由拖拽摆放 3DGS 并记忆到当前体位">✋摆位</button>
+      <button id="btn-bullet-more" class="pill-btn" type="button" aria-expanded="false" title="展开环绕与缩放选项">⋯</button>
+      <button id="btn-bullet-exit" class="pill-btn" type="button" title="返回视频播放">✕返回</button>
+    </div>
+    <div id="bullet-moments" class="hud-row bullet-moments-row"></div>
+    <div id="bullet-status" class="bullet-status" hidden></div>
+  </section>
+
+  <!-- SBS VR Box Auto-Fading Mini HUD -->
+  <div id="vr-hud" class="vr-hud hud-chrome" hidden>
+    <button id="btn-vr-prev-clip" class="pill-btn frosted-pill" type="button">◀ 上一部</button>
+    <button id="btn-vr-next-clip" class="pill-btn frosted-pill" type="button">下一部 ▶</button>
+    <button id="btn-vr-bullet" class="pill-btn frosted-pill" type="button">3DGS子弹</button>
+    <button id="btn-vr-immersive" class="pill-btn frosted-pill" type="button">无框空间</button>
+    <button id="btn-vr-env" class="pill-btn frosted-pill" type="button">切换场景</button>
+    <button id="btn-vr-recenter" class="pill-btn frosted-pill" type="button">◎ 居中</button>
+    <button id="btn-vr-calib" class="pill-btn frosted-pill" type="button">⚙ VR 校准</button>
+    <button id="btn-vr-exit" class="pill-btn frosted-pill" type="button">✕ 退出 VR</button>
+  </div>
+
+  <div id="vr-rotate-hint" class="vr-rotate-hint frosted-pill hud-chrome" hidden aria-hidden="true"></div>
+
+  <!-- VR Box Optical & Spatial Window Calibration Modal -->
+  <section id="calib-modal" class="modal-panel frosted-pill hud-chrome" hidden aria-label="VR 光学与空间窗口参数">
+    <div class="modal-header">
+      <h3>VR 盒子光学与空间视窗校准</h3>
+      <button id="btn-calib-close" class="pill-btn" type="button">完成</button>
+    </div>
+    <label class="calib-row">
+      <span>瞳距 IPD <em id="calib-ipd-val">63 mm</em></span>
+      <input id="calib-ipd" type="range" min="55" max="72" step="1" value="63" />
+    </label>
+    <label class="calib-row">
+      <span>镜片中心距 <em id="calib-lens-val">自动半屏</em></span>
+      <input id="calib-lens" type="range" min="0" max="700" step="2" value="0" />
+    </label>
+    <label class="calib-row">
+      <span>每眼垂直 FOV <em id="calib-fov-val">90°</em></span>
+      <input id="calib-fov" type="range" min="70" max="110" step="1" value="90" />
+    </label>
+    <label class="calib-row">
+      <span>桶形畸变 k1 <em id="calib-k1-val">0.00</em></span>
+      <input id="calib-k1" type="range" min="-0.10" max="0.40" step="0.01" value="0" />
+    </label>
+    <label class="calib-row">
+      <span>桶形畸变 k2 <em id="calib-k2-val">0.00</em></span>
+      <input id="calib-k2" type="range" min="-0.10" max="0.25" step="0.01" value="0" />
+    </label>
+    <label class="calib-row">
+      <span>浮窗距离 (近距最佳) <em id="calib-win-dist-val">0.90 m</em></span>
+      <input id="calib-win-dist" type="range" min="0.50" max="2.20" step="0.02" value="0.90" />
+    </label>
+    <label class="calib-row">
+      <span>浮窗尺寸 (近距沉浸比例) <em id="calib-win-scale-val">1.28×</em></span>
+      <input id="calib-win-scale" type="range" min="0.60" max="2.00" step="0.02" value="1.28" />
+    </label>
+    <label class="calib-row">
+      <span>窗内立体纵深 <em id="calib-depth-relief-val">1.00×</em></span>
+      <input id="calib-depth-relief" type="range" min="1.00" max="2.60" step="0.05" value="1.00" />
+    </label>
+    <label class="calib-row">
+      <span>窗内微6DoF视差 <em id="calib-parallax-gain-val">1.00×</em></span>
+      <input id="calib-parallax-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
+    </label>
+    <label class="calib-row">
+      <span>空间 Z 深度灵敏度 <em id="calib-depth-gain-val">1.00×</em></span>
+      <input id="calib-depth-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
+    </label>
+    <label class="calib-row">
+      <span>双眼基线倍率 <em id="calib-stereo-val">1.00×</em></span>
+      <input id="calib-stereo" type="range" min="0.50" max="2.00" step="0.05" value="1.00" />
+    </label>
+    <div class="calib-row">
+      <span>体位视角 <em id="calib-posture-val">正坐</em></span>
+      <div class="preset-chip-row">
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="upright" aria-pressed="true">正坐</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="supine" aria-pressed="false">躺平</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_left" aria-pressed="false">左侧卧</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_right" aria-pressed="false">右侧卧</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="match" aria-pressed="false">贴合当前</button>
+      </div>
+    </div>
+    <div class="calib-row">
+      <span>大角度视角 <em id="calib-wide-val">窗口立体</em></span>
+      <div class="preset-chip-row">
+        <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="window" aria-pressed="true">窗口立体（新）</button>
+        <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="flatten" aria-pressed="false">压平（旧）</button>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button id="btn-calib-reset" class="pill-btn" type="button">恢复默认</button>
+    </div>
+  </section>
+
+  <!-- Remote Server Modal (for Android/iOS Capacitor Native Shell) -->
+  <section id="server-modal" class="modal-panel frosted-pill hud-chrome" hidden aria-label="服务器连接设置">
+    <div class="modal-header">
+      <h3>空间视频服务器（Android/iOS 调试）</h3>
+      <button id="btn-server-close" class="pill-btn" type="button">关闭</button>
+    </div>
+    <p class="modal-hint">无线局域网推荐 <code>https://192.168.1.3:8443</code>（兼容新版 WebView）；USB <code>adb reverse</code> 填 <code>http://127.0.0.1:8888</code>；点击下方预设填入后再点「保存并重连」。</p>
+    <div class="preset-chip-row">
+      <button class="pill-btn server-preset-btn" type="button" data-server-preset="https://192.168.1.3:8443">Wi-Fi HTTPS :8443（推荐）</button>
+      <button class="pill-btn server-preset-btn" type="button" data-server-preset="http://192.168.1.3:8888">HTTP :8888</button>
+      <button class="pill-btn server-preset-btn" type="button" data-server-preset="http://127.0.0.1:8888">USB 127.0.0.1:8888</button>
+    </div>
+    <input id="server-url-input" class="text-input" type="text" inputmode="url" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="https://192.168.1.3:8443" />
+    <div id="server-url-status" class="modal-status"></div>
+    <div id="ota-bundle-status" class="modal-status"></div>
+    <div class="modal-footer">
+      <button id="btn-ota-check" class="pill-btn" type="button">🔄 检查热更新</button>
+      <button id="btn-server-ping" class="pill-btn" type="button">测试连接</button>
+      <button id="btn-server-clear" class="pill-btn" type="button">清空输入</button>
+      <button id="btn-server-save" class="pill-btn cta-vr-btn" type="button">保存并重连</button>
+    </div>
+  </section>
+
+  <!-- Unified Viewing Experience Modal: HDR Mode + Posture Mode + Per-Posture Placement (Video + 3DGS) -->
+  <section id="placement-modal" class="modal-panel view-exp-modal frosted-pill hud-chrome" hidden aria-label="观影体验：HDR、体位与摆放视角">
+    <div class="modal-header">
+      <h3>观影体验（HDR · 体位 · 摆放）</h3>
+      <button id="btn-placement-close" class="pill-btn" type="button">完成</button>
+    </div>
+
+    <div id="view-exp-hdr-section" class="vts-section">
+      <div class="vts-title">HDR 画质模式（视频 + 3DGS 同步）</div>
+      <div class="preset-chip-row">
+        <button class="pill-btn hdr-simple-btn" type="button" data-hdr-simple="off">标准 SDR</button>
+        <button class="pill-btn hdr-simple-btn is-active" type="button" data-hdr-simple="balanced">✨ 自然 HDR</button>
+        <button class="pill-btn hdr-simple-btn" type="button" data-hdr-simple="bright">☀ 明亮 HDR</button>
+      </div>
+      <details id="hdr-tune-modal" class="exp-details">
+        <summary class="exp-details-summary">高级亮度与色彩微调</summary>
+        <div class="exp-details-body">
+          <div id="hdr-ambient-status" class="modal-status">自然 HDR · 盒内锁定 62% 屏幕亮度</div>
+          <div class="preset-chip-row">
+            <button class="pill-btn hdr-preset-btn" type="button" data-hdr-preset="balanced">⚖️ 自然默认</button>
+            <button class="pill-btn hdr-preset-btn" type="button" data-hdr-preset="bright">☀ 明亮增强</button>
+            <button class="pill-btn hdr-preset-btn" type="button" data-hdr-preset="night">🌙 柔和护眼</button>
+            <button class="pill-btn hdr-preset-btn" type="button" data-hdr-preset="system">📱 随系统</button>
+          </div>
+          <div class="preset-chip-row">
+            <button class="pill-btn hdr-lock-btn is-active" type="button" data-hdr-lock="vr_only">🥽 盒内固定亮度</button>
+            <button class="pill-btn hdr-lock-btn" type="button" data-hdr-lock="always">🔒 全程固定</button>
+            <button class="pill-btn hdr-lock-btn" type="button" data-hdr-lock="system">☀ 随环境光</button>
+          </div>
+          <label class="calib-row">
+            <span>固定屏幕物理亮度 <em id="hdr-screen-brightness-val">62%</em></span>
+            <input id="hdr-screen-brightness" type="range" min="0.20" max="1.00" step="0.02" value="0.62" />
+          </label>
+          <label class="calib-row">
+            <span>画面亮度 <em id="hdr-brightness-val">0%</em></span>
+            <input id="hdr-brightness" type="range" min="-0.30" max="0.30" step="0.02" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>画面对比度 <em id="hdr-contrast-val">0%</em></span>
+            <input id="hdr-contrast" type="range" min="-0.30" max="0.30" step="0.02" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>暗部细节提亮 <em id="hdr-shadow-lift-val">0%</em></span>
+            <input id="hdr-shadow-lift" type="range" min="-0.20" max="0.35" step="0.02" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>高光峰值强度 <em id="hdr-peak-strength-val">0.95×</em></span>
+            <input id="hdr-peak-strength" type="range" min="0.50" max="1.80" step="0.05" value="0.95" />
+          </label>
+          <div class="modal-footer">
+            <button id="btn-hdr-tune-reset" class="pill-btn" type="button">恢复默认画质</button>
+            <button id="btn-hdr-tune-close" class="pill-btn" type="button">收起</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="vts-section">
+      <div class="vts-title">体位模式（重进 App 恢复正坐 · 各体位独立记忆摆角）</div>
+      <div class="preset-chip-row">
+        <button class="pill-btn posture-mode-btn is-active" type="button" data-posture-mode="upright" aria-pressed="true">🧍 正坐</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="supine" aria-pressed="false">☁ 躺平</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_left" aria-pressed="false">↙ 左侧卧</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_right" aria-pressed="false">↘ 右侧卧</button>
+        <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="match" aria-pressed="false">✦ 贴合当前</button>
+      </div>
+    </div>
+
+    <div class="vts-section">
+      <div class="vts-title">摆放视角（视频 + 3DGS 同步 · 记忆到当前体位）</div>
+      <div class="preset-chip-row">
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="upright">竖立 0°</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="tilted">斜放 -35°</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="floor">贴地横放</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="ceiling">仰卧顶置</button>
+        <button id="btn-modal-drag-place" class="pill-btn cta-immersive-btn" type="button">✋ 单眼拖拽摆放</button>
+      </div>
+      <details class="exp-details">
+        <summary class="exp-details-summary">精细角度与位置微调</summary>
+        <div class="exp-details-body">
+          <label class="calib-row">
+            <span>俯仰角 Pitch（-90°贴地 / +90°顶置） <em id="place-pitch-val">0°</em></span>
+            <input id="place-pitch" type="range" min="-95" max="95" step="1" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>水平偏转 Yaw <em id="place-yaw-val">0°</em></span>
+            <input id="place-yaw" type="range" min="-180" max="180" step="1" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>横滚角 Roll <em id="place-roll-val">0°</em></span>
+            <input id="place-roll" type="range" min="-180" max="180" step="1" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>上下高度 Y <em id="place-y-val">0.00 m</em></span>
+            <input id="place-y" type="range" min="-1.40" max="1.40" step="0.02" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>左右位置 X <em id="place-x-val">0.00 m</em></span>
+            <input id="place-x" type="range" min="-1.50" max="1.50" step="0.02" value="0" />
+          </label>
+          <label class="calib-row">
+            <span>前后距离微调 Z <em id="place-z-val">0.00 m</em></span>
+            <input id="place-z" type="range" min="-1.20" max="1.20" step="0.02" value="0" />
+          </label>
+        </div>
+      </details>
+      <div id="placement-memory-status" class="modal-status">已记忆到「正坐」：默认竖立（0°）</div>
+    </div>
+
+    <div class="modal-footer">
+      <button id="btn-placement-align" class="pill-btn cta-vr-btn" type="button">◎ 当前视角居中</button>
+      <button id="btn-placement-reset" class="pill-btn" type="button">↺ 本体位恢复竖立</button>
+    </div>
+  </section>
+
+  <!-- VR Box Long-Press Hand-Control Touch Sheet (Item 3: Exit to APP + Quick Tuning) -->
+  <section id="vr-touch-sheet" class="modal-panel vr-touch-sheet frosted-pill hud-chrome" hidden aria-label="VR 盒子手控触摸面板">
+    <div class="modal-header">
+      <h3>VR 手控面板</h3>
+      <div class="hud-row">
+        <button id="btn-vts-exit-vr" class="pill-btn cta-exit-btn" type="button">← 返回 APP 模式</button>
+        <button id="btn-vts-close" class="pill-btn" type="button">继续 VR</button>
+      </div>
+    </div>
+    <p class="modal-hint">提示：VR 中<strong>快速点头 3 次</strong>可在当前视角呼出 3D 控制面板；无焦点 3 秒后将自动折叠为无文字小圆点并停靠在<strong>脚底圆点</strong>位置，低头凝视即可快捷展开；随时<strong>长按屏幕</strong>可唤起本手控面板。</p>
+
+    <div class="vts-section">
+      <div class="vts-title">快捷操作</div>
+      <div class="preset-chip-row">
+        <button id="btn-vts-prev-clip" class="pill-btn" type="button">◀ 上一部</button>
+        <button id="btn-vts-next-clip" class="pill-btn" type="button">下一部 ▶</button>
+        <button id="btn-vts-bullet" class="pill-btn cta-bullet-btn" type="button">3DGS 子弹</button>
+        <button id="btn-vts-play" class="pill-btn" type="button">播放/暂停</button>
+        <button id="btn-vts-recenter" class="pill-btn cta-vr-btn" type="button" title="在当前体位与摆放视角下居中">◎ 居中</button>
+        <button id="btn-vts-env" class="pill-btn" type="button">切换场景</button>
+        <button id="btn-vts-immersive" class="pill-btn" type="button">无框/浮窗</button>
+        <button id="btn-vts-summon-dock" class="pill-btn" type="button">呼出 3D 面板</button>
+      </div>
+    </div>
+
+    <div class="vts-section">
+      <div class="vts-title">观影体验（HDR · 体位 · 摆放一体化，按体位记忆）</div>
+      <div class="preset-chip-row">
+        <button id="btn-vts-hdr" class="pill-btn" type="button" hidden>✨ HDR</button>
+        <button id="btn-vts-hdr-tune" class="pill-btn" type="button" hidden>🎛 HDR 调色</button>
+        <button id="btn-vts-upright" class="pill-btn posture-mode-btn" type="button" data-posture-mode="upright" aria-pressed="true">🧍 正坐</button>
+        <button id="btn-vts-liedown" class="pill-btn posture-mode-btn" type="button" data-posture-mode="supine" aria-pressed="false">☁ 躺平</button>
+        <button id="btn-vts-side-left" class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_left" aria-pressed="false">↙ 左侧卧</button>
+        <button id="btn-vts-side-right" class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_right" aria-pressed="false">↘ 右侧卧</button>
+        <button id="btn-vts-match-posture" class="pill-btn posture-mode-btn" type="button" data-posture-mode="match" aria-pressed="false">✦ 贴合体位</button>
+      </div>
+      <div class="preset-chip-row" style="margin-top:6px;">
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="upright">竖立 0°</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="tilted">斜放 -35°</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="floor">贴地横放</button>
+        <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="ceiling">仰卧顶置</button>
+        <button id="btn-vts-open-placement" class="pill-btn" type="button">✦ 精细观影…</button>
+      </div>
+    </div>
+
+    <div class="vts-section">
+      <div class="vts-title">追踪与连接</div>
+      <div class="preset-chip-row">
+        <button class="pill-btn vts-track-btn" type="button" data-vts-track="world">AR 6DoF</button>
+        <button class="pill-btn vts-track-btn" type="button" data-vts-track="imu_3dof">稳定 3DoF</button>
+        <button id="btn-vts-replay" class="pill-btn" type="button">6DoF 演示</button>
+        <button id="btn-vts-open-calib" class="pill-btn" type="button">⚙ 光学校准</button>
+        <button id="btn-vts-open-server" class="pill-btn" type="button">🌐 服务器</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="error-banner" role="alert" hidden></div>
+
+  <script type="module" src="/spatial/micro6dof/app.js"></script>
+</body>
+</html>

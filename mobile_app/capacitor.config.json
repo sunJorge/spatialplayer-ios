@@ -1,0 +1,40 @@
+{
+  "appId": "com.antigravity.spatialplayer",
+  "appName": "SpatialPlayer",
+  "webDir": "www",
+  "backgroundColor": "#07080c",
+  "loggingBehavior": "none",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  },
+  "ios": {
+    "contentInset": "never",
+    "preferredContentMode": "mobile"
+  },
+  "plugins": {
+    "SystemBars": {
+      "hidden": true,
+      "style": "DARK"
+    },
+    "CapacitorUpdater": {
+      "autoUpdate": false,
+      "statsUrl": "",
+      "updateUrl": "",
+      "channelUrl": "",
+      "httpsOnly": false,
+      "appReadyTimeout": 5000,
+      "autoDeleteFailed": true,
+      "autoDeletePrevious": false,
+      "resetWhenUpdate": true,
+      "keepUrlPathAfterReload": true,
+      "shakeMenu": false,
+      "allowShakeChannelSelector": false
+    }
+  }
+}

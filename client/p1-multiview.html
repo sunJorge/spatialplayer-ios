@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>P1 41视角生成对比网格 · 4danyone_turbo_fitted_srccam</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0b0e14;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 16px 20px 48px;
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      margin-bottom: 16px;
+    }
+    h1 { font-size: 18px; color: #f8fafc; }
+    .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      background: rgba(30, 41, 59, 0.8);
+      color: #f1f5f9;
+      font-size: 12px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { background: rgba(51, 65, 85, 0.95); }
+    .btn.active { background: #2563eb; border-color: #60a5fa; }
+    .notice {
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(251, 191, 36, 0.4);
+      color: #fde68a;
+      font-size: 12px;
+      margin-bottom: 16px;
+    }
+    .section-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #7dd3fc;
+      margin: 18px 0 10px;
+    }
+    .video-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+      gap: 10px;
+    }
+    .card {
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .card video {
+      width: 100%;
+      aspect-ratio: 9 / 16;
+      object-fit: cover;
+      display: block;
+      background: #111319;
+    }
+    .card-meta {
+      padding: 6px 8px;
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #cbd5e1;
+      display: flex;
+      justify-content: space-between;
+    }
+    .contact-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 14px;
+    }
+    .contact-card {
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .contact-card img { width: 100%; display: block; }
+    .contact-card .cap { padding: 8px 10px; font-size: 12px; color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>P1 多视角视频生成网格对比 · 4danyone_turbo_fitted_srccam (41 视角)</h1>
+      <div class="sub">统一原片相机 f=2200 · 121 帧 @ 24 fps · 0° ArcFace 0.9234 · 仅展示中间产物，供定位多视角细节不一致原因</div>
+    </div>
+    <div class="controls">
+      <a class="btn" href="/">← 返回 4DGS 播放器</a>
+      <button class="btn active" data-filter="pitch0">水平带 (pitch 0°, 13 路)</button>
+      <button class="btn" data-filter="pitchm15">俯视带 (pitch -15°, 13 路)</button>
+      <button class="btn" data-filter="pitchp20">仰视带 (pitch +20°, 13 路)</button>
+      <button class="btn" data-filter="val">留出验证视角 (val +8°, 2 路)</button>
+      <button class="btn" data-filter="all">全部 41 视角</button>
+      <button class="btn" id="btn-sync-play">同步播放 / 暂停</button>
+    </div>
+  </header>
+
+  <div class="notice">
+    <strong>阶段诊断说明（G4D-02r5 实测）：</strong>
+    单视角 3DGS 仅用 5.56 万高斯即可达到 <code>38.06 dB</code>，但合并 39 路生成视角后 3DGS 天花板跌至 <code>20.38 dB</code>。
+    在下方对比相邻视角（如 <code>-10° / 0° / +10°</code>）可见发丝、蕾丝与轮廓在视角间存在局部纹理不一致；G4D-03 正在针对此问题修复。
+  </div>
+
+  <div class="section-title" id="grid-heading">正在加载 41 视角相机元数据…</div>
+  <div class="video-grid" id="video-grid"></div>
+
+  <div class="section-title">P1 总览拼图（按俯仰带汇总）</div>
+  <div class="contact-grid">
+    <div class="contact-card">
+      <img src="/p1-multiview/contacts/4danyone_turbo_fitted_srccam_contact_pitch_0.jpg" alt="pitch 0" loading="lazy" />
+      <div class="cap">水平带 (pitch 0°) 13 视角总览</div>
+    </div>
+    <div class="contact-card">
+      <img src="/p1-multiview/contacts/4danyone_turbo_fitted_srccam_contact_pitch_-15.jpg" alt="pitch -15" loading="lazy" />
+      <div class="cap">俯视带 (pitch -15°) 13 视角总览</div>
+    </div>
+    <div class="contact-card">
+      <img src="/p1-multiview/contacts/4danyone_turbo_fitted_srccam_contact_pitch_+20.jpg" alt="pitch +20" loading="lazy" />
+      <div class="cap">仰视带 (pitch +20°) 13 视角总览</div>
+    </div>
+    <div class="contact-card">
+      <img src="/p1-multiview/contacts/4danyone_turbo_fitted_srccam_contact_val_pitch_+8.jpg" alt="val +8" loading="lazy" />
+      <div class="cap">留出验证视角 (cam_39 / cam_40, pitch +8°)</div>
+    </div>
+    <div class="contact-card">
+      <img src="/p1-multiview/contacts/4danyone_turbo_fitted_srccam_contact_ab_compare.jpg" alt="AB compare" loading="lazy" />
+      <div class="cap">拟合原片机位 (c_gvhmr_smplifyx) vs 旧版对比</div>
+    </div>
+  </div>
+
+  <script>
+    const gridEl = document.getElementById('video-grid');
+    const headingEl = document.getElementById('grid-heading');
+    const filterBtns = Array.from(document.querySelectorAll('[data-filter]'));
+    const syncBtn = document.getElementById('btn-sync-play');
+    let allCams = [];
+    let currentFilter = 'pitch0';
+    let playing = false;
+
+    function matchFilter(cam, idx, filter) {
+      const p = Number(cam.pitch_deg ?? cam.pitch ?? 0);
+      const split = String(cam.split || '');
+      if (filter === 'all') return true;
+      if (filter === 'val') return split === 'val' || idx >= 39;
+      if (filter === 'pitchm15') return (split !== 'val' && idx < 39) && p < -5;
+      if (filter === 'pitchp20') return (split !== 'val' && idx < 39) && p > 10;
+      return (split !== 'val' && idx < 39) && Math.abs(p) <= 5;
+    }
+
+    function renderGrid() {
+      const list = allCams.filter((c, i) => matchFilter(c, i, currentFilter));
+      headingEl.textContent = `多视角视频网格（当前显示 ${list.length} / ${allCams.length} 路，点击任意卡片或点右上角同步播放）`;
+      gridEl.innerHTML = '';
+      playing = false;
+      for (const cam of list) {
+        const name = cam.name || `cam_${String(cam.camera_id ?? 0).padStart(2, '0')}`;
+        const yaw = cam.yaw_deg ?? cam.yaw ?? '?';
+        const pitch = cam.pitch_deg ?? cam.pitch ?? '?';
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `
+          <video src="/p1-multiview/data/videos/${name}.mp4" muted loop playsinline preload="metadata" controls></video>
+          <div class="card-meta"><span>${name}</span><span>y=${yaw}° p=${pitch}°</span></div>
+        `;
+        gridEl.appendChild(card);
+      }
+    }
+
+    filterBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        filterBtns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentFilter = btn.dataset.filter;
+        renderGrid();
+      });
+    });
+
+    syncBtn.addEventListener('click', () => {
+      const vids = Array.from(gridEl.querySelectorAll('video'));
+      playing = !playing;
+      vids.forEach((v) => {
+        if (playing) {
+          v.currentTime = 0;
+          v.play().catch(() => {});
+        } else {
+          v.pause();
+        }
+      });
+    });
+
+    fetch('/p1-multiview/data/cameras.json')
+      .then((r) => r.json())
+      .then((data) => {
+        allCams = Array.isArray(data) ? data : (data.cameras || []);
+        renderGrid();
+      })
+      .catch(() => {
+        allCams = Array.from({ length: 41 }, (_, i) => ({
+          name: `cam_${String(i).padStart(2, '0')}`,
+          camera_id: i,
+          pitch_deg: i < 13 ? -15 : i < 26 ? 0 : i < 39 ? 20 : 8,
+          yaw_deg: i < 39 ? -60 + (i % 13) * 10 : (i === 39 ? -25 : 25),
+          split: i >= 39 ? 'val' : 'train',
+        }));
+        renderGrid();
+      });
+  </script>
+</body>
+</html>

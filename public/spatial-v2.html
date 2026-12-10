@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Spatial 6DoF Player v2</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #07080c;
+      color: #e5e9f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #stage {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+    #spatial-v2-canvas {
+      max-width: 100vw;
+      max-height: 100vh;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      cursor: grab;
+      touch-action: none;
+    }
+    #spatial-v2-canvas:active {
+      cursor: grabbing;
+    }
+    /* Keep 1x1 non-display:none so Chromium/MediaFoundation rVFC & HW decode stay unthrottled */
+    #spatial-v2-video {
+      position: fixed;
+      left: 0;
+      bottom: 0;
+      width: 2px;
+      height: 2px;
+      opacity: 0.001;
+      pointer-events: none;
+      z-index: 0;
+    }
+    #spatial-v2-status {
+      position: fixed;
+      left: 14px;
+      bottom: 12px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: rgba(12, 15, 22, 0.76);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 12px;
+      line-height: 1.4;
+      color: #cbd5e1;
+      pointer-events: none;
+      z-index: 10;
+      transition: opacity 0.25s ease;
+    }
+    #spatial-v2-status.error {
+      border-color: rgba(248, 113, 113, 0.6);
+      color: #fecaca;
+      background: rgba(69, 10, 10, 0.85);
+    }
+    #spatial-v2-mode-bar {
+      position: fixed;
+      top: 12px;
+      left: 14px;
+      display: flex;
+      gap: 8px;
+      z-index: 10;
+    }
+    .v2-btn {
+      padding: 5px 11px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(15, 23, 42, 0.78);
+      color: #e2e8f0;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .v2-btn.active {
+      background: rgba(37, 99, 235, 0.85);
+      border-color: rgba(96, 165, 250, 0.8);
+      color: #ffffff;
+    }
+    #spatial-v2-version-badge {
+      position: fixed;
+      top: 12px;
+      right: 14px;
+      z-index: 12;
+      padding: 5px 11px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #93c5fd;
+      pointer-events: none;
+    }
+  </style>
+  <script>
+    if (typeof globalThis.WeakRef === 'undefined') {
+      globalThis.WeakRef = function WeakRef(target) { this._t = target; };
+      globalThis.WeakRef.prototype.deref = function deref() { return this._t; };
+    }
+    if (typeof globalThis.FinalizationRegistry === 'undefined') {
+      globalThis.FinalizationRegistry = function FinalizationRegistry() {};
+      globalThis.FinalizationRegistry.prototype.register = function register() {};
+      globalThis.FinalizationRegistry.prototype.unregister = function unregister() { return false; };
+    }
+    if (globalThis.Capacitor) {
+      globalThis.Capacitor.isLoggingEnabled = false;
+    }
+  </script>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/three.module.js",
+        "lil-gui": "/vendor/lil-gui/lil-gui.esm.min.js",
+        "@sparkjsdev/spark": "/vendor/spark/spark.module.js",
+        "@mediapipe/tasks-vision": "/vendor/mediapipe/vision_bundle.mjs"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="spatial-v2-canvas" width="1920" height="1080"></canvas>
+    <video
+      id="spatial-v2-video"
+      poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+      muted
+      playsinline
+      webkit-playsinline
+      loop
+      preload="auto"
+      crossorigin="anonymous"
+    ></video>
+  </div>
+
+  <div id="spatial-v2-mode-bar">
+    <button id="btn-mode-mono" class="v2-btn active" type="button">Mono (桌面/手持)</button>
+    <button id="btn-mode-stereo" class="v2-btn" type="button">Stereo (VR 盒子)</button>
+    <button id="btn-open-settings" class="v2-btn" type="button">设置</button>
+  </div>
+
+  <div id="spatial-v2-version-badge">SpatialPlayer · Bundle v1.0.0 [builtin]</div>
+
+  <div id="spatial-v2-status">Spatial v2 初始化中…</div>
+
+  <script type="module" src="/spatial/v2/app.js"></script>
+</body>
+</html>

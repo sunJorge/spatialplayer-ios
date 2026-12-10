@@ -1,0 +1,270 @@
+name: iOS Unsigned IPA Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Xcode build configuration (Debug keeps WKWebView.isInspectable = true)'
+        required: false
+        default: 'Debug'
+        type: choice
+        options:
+          - Debug
+          - Release
+      runner:
+        description: 'GitHub-hosted macOS runner label (switch to macos-15-intel when macos-26 arm64 pool is congested)'
+        required: false
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-15-intel
+  push:
+    branches:
+      - main
+      - feat/mobile-shell-ios
+      - chore/ios-testbench
+      - fix/ios-live-6dof
+      - feat/4dgs-ios
+    paths:
+      - 'mobile_app/**'
+      - 'public/micro6dof.html'
+      - 'public/spatial/micro6dof/**'
+      - 'public/spatial/v2/**'
+      - 'public/spatial-v2.html'
+      - 'client/**'
+      - 'tools/ios_sim_smoke.mjs'
+      - 'tools/inspect_ipa.py'
+      - '.github/workflows/ios-build.yml'
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ios-unsigned:
+    name: Build Unsigned SpatialPlayer IPA (${{ inputs.runner || 'macos-26' }})
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Record Job Start Timestamp
+        id: timer_start
+        run: |
+          START_EPOCH=$(date +%s)
+          echo "start_epoch=$START_EPOCH" >> "$GITHUB_OUTPUT"
+          echo "Job started at UTC: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 26 & Print Toolchain Versions
+        run: |
+          set -euo pipefail
+          echo "=== Installed Xcode Bundles on Runner ==="
+          ls -d /Applications/Xcode*.app || true
+
+          CURRENT_XCODE=$(xcodebuild -version | head -n 1 || true)
+          if [[ "$CURRENT_XCODE" != *"Xcode 26"* ]]; then
+            XCODE26_APP=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [[ -n "$XCODE26_APP" ]]; then
+              echo "Selecting Xcode 26 at: $XCODE26_APP"
+              sudo xcode-select -s "$XCODE26_APP/Contents/Developer"
+            fi
+          fi
+
+          echo "=== Active Xcode Version ==="
+          xcodebuild -version
+          echo "=== Active iOS SDK Info ==="
+          xcodebuild -version -sdk iphoneos
+          echo "=== Swift Compiler Version ==="
+          swift --version
+
+      - name: Setup Node.js 24 & Cache npm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: mobile_app/package-lock.json
+
+      - name: Cache Swift Package Manager Dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            ~/Library/org.swift.swiftpm
+            ~/.cache/spatialplayer-spm
+          key: spm-cap8-${{ runner.os }}-${{ hashFiles('mobile_app/package-lock.json', 'mobile_app/ios/App/CapApp-SPM/Package.swift') }}
+          restore-keys: |
+            spm-cap8-${{ runner.os }}-
+
+      - name: Install Capacitor Dependencies & Sync iOS Web Assets
+        working-directory: mobile_app
+        run: |
+          T0=$(date +%s)
+          npm ci
+          npm run build
+          npx cap sync ios
+          T1=$(date +%s)
+          echo "=== npm ci + npm run build + npx cap sync ios completed in $((T1 - T0))s ==="
+
+      - name: Compile Unsigned iOS App & Package SpatialPlayer-unsigned.ipa
+        env:
+          BUILD_CONFIG: ${{ inputs.configuration || 'Debug' }}
+        run: |
+          set -euo pipefail
+          BUILD_T0=$(date +%s)
+          SPM_CACHE_DIR="$HOME/.cache/spatialplayer-spm"
+          ARCHIVE_PATH="$RUNNER_TEMP/SpatialPlayer.xcarchive"
+          STAGE_DIR="$RUNNER_TEMP/ipa_stage"
+          IPA_OUT="$RUNNER_TEMP/SpatialPlayer-unsigned.ipa"
+
+          mkdir -p "$SPM_CACHE_DIR"
+
+          echo "=== Resolving Swift Packages ==="
+          xcodebuild -resolvePackageDependencies \
+            -project mobile_app/ios/App/App.xcodeproj \
+            -scheme App \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR"
+
+          echo "=== Running Unsigned xcodebuild archive (Configuration: $BUILD_CONFIG, CODE_SIGNING_ALLOWED=NO) ==="
+          xcodebuild archive \
+            -project mobile_app/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration "$BUILD_CONFIG" \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            SKIP_INSTALL=NO \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM=""
+
+          APP_BUNDLE="$ARCHIVE_PATH/Products/Applications/App.app"
+          if [[ ! -d "$APP_BUNDLE" ]]; then
+            echo "ERROR: Expected App.app not found at $APP_BUNDLE"
+            find "$ARCHIVE_PATH" -maxdepth 4
+            exit 1
+          fi
+
+          rm -rf "$STAGE_DIR" "$IPA_OUT"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_BUNDLE" "$STAGE_DIR/Payload/App.app"
+
+          echo "=== Verifying Compiled App.app Binary, Frameworks & Info.plist ==="
+          file "$STAGE_DIR/Payload/App.app/App"
+          ls -la "$STAGE_DIR/Payload/App.app/Frameworks" || true
+          plutil -p "$STAGE_DIR/Payload/App.app/Info.plist"
+
+          (
+            cd "$STAGE_DIR"
+            zip -qry "$IPA_OUT" Payload
+          )
+
+          BUILD_T1=$(date +%s)
+          JOB_ELAPSED=$((BUILD_T1 - ${{ steps.timer_start.outputs.start_epoch }}))
+          IPA_BYTES=$(stat -f%z "$IPA_OUT")
+
+          echo "=== Build & Packaging Summary ==="
+          xcodebuild -version
+          xcodebuild -version -sdk iphoneos | grep -E "SDKVersion|PlatformVersion|ProductBuildVersion" || true
+          echo "Configuration     : $BUILD_CONFIG"
+          echo "xcodebuild + IPA  : $((BUILD_T1 - BUILD_T0))s"
+          echo "Total Job Elapsed : ${JOB_ELAPSED}s"
+          echo "IPA Output        : $IPA_OUT (${IPA_BYTES} bytes)"
+
+      - name: Inspect & Verify SpatialPlayer-unsigned.ipa
+        run: |
+          set -euo pipefail
+          python3 tools/inspect_ipa.py "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" \
+            --verify-www-dir mobile_app/www \
+            --require-updater-plugin \
+            --require-arkit \
+            --require-4dgs-client
+          set +o pipefail
+          unzip -l "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" | grep -E "Info\.plist|public/index\.html|public/client/" | head -n 40
+
+      - name: Upload SpatialPlayer-unsigned.ipa Artifact
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpatialPlayer-unsigned
+          path: ${{ runner.temp }}/SpatialPlayer-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Unsigned IPA to Rolling GitHub Pre-Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ios-v5-ci-latest"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" \
+              --prerelease \
+              --target "${{ github.sha }}" \
+              --title "SpatialPlayer iOS V5 Unsigned CI Build ($TAG)" \
+              --notes "Automated unsigned iOS IPA build from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore."
+          else
+            gh release edit "$TAG" \
+              --target "${{ github.sha }}" \
+              --notes "Automated unsigned iOS IPA build from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore." || true
+            gh release upload "$TAG" "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" --clobber
+          fi
+
+      - name: Build iOS Simulator App & Run Smoke Test
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project mobile_app/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "generic/platform=iOS Simulator" \
+            -derivedDataPath "$RUNNER_TEMP/sim_dd" \
+            -clonedSourcePackagesDirPath "$HOME/.cache/spatialplayer-spm" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO
+
+          node tools/ios_sim_smoke.mjs \
+            --app "$RUNNER_TEMP/sim_dd/Build/Products/Debug-iphonesimulator/App.app" \
+            --out-json "$RUNNER_TEMP/sim_smoke_report.json" \
+            --out-png "$RUNNER_TEMP/sim_smoke.png" \
+            --timeout-sec 90
+
+      - name: Upload iOS Simulator Smoke Artifacts
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-smoke
+          path: |
+            ${{ runner.temp }}/sim_smoke_report.json
+            ${{ runner.temp }}/sim_smoke.png
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish Simulator Smoke Evidence to Pre-Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ios-v5-ci-latest"
+          FILES=()
+          [[ -f "$RUNNER_TEMP/sim_smoke_report.json" ]] && FILES+=("$RUNNER_TEMP/sim_smoke_report.json")
+          [[ -f "$RUNNER_TEMP/sim_smoke.png" ]] && FILES+=("$RUNNER_TEMP/sim_smoke.png")
+          if [[ ${#FILES[@]} -gt 0 ]]; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          fi

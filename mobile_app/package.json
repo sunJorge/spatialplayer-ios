@@ -1,0 +1,23 @@
+{
+  "name": "spatial-player-mobile-shell",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Spatial 6DoF Player v2 Mobile Shell (Capacitor 8 Android ARCore & iOS ARKit SpatialPose)",
+  "scripts": {
+    "build": "node scripts/prepare-www.mjs",
+    "capacitor:copy:before": "node scripts/prepare-www.mjs",
+    "sync:android": "npm run build && npx cap sync android",
+    "sync:ios": "npm run build && npx cap sync ios",
+    "sync": "npm run build && npx cap sync"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.2",
+    "@capacitor/core": "8.6.2",
+    "@capacitor/ios": "8.6.2",
+    "@capgo/capacitor-updater": "8.54.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.2",
+    "esbuild": "0.28.2"
+  }
+}

@@ -1,0 +1,597 @@
+/**
+ * Cand-B2 12.5 deg Micro-6DoF Envelope, Kooima Off-Axis Projection & Schema Normalization.
+ * Convention: pose_convention = "viewer_plus_z_closer_opengl_rh"
+ *   +dx right, +dy up, +dz closer -> camera.position.set(vx, vy, -vz), zw = max(0.12, z_win_m - vz).
+ */
+
+export function finiteOr(val, fallback) {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+export function positiveFiniteOr(val, fallback) {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+export function clampNum(val, minV, maxV) {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : 0;
+  const clamped = Math.max(minV, Math.min(maxV, n));
+  return clamped === 0 ? 0 : clamped;
+}
+
+export function tanhSoftLimit(val, knee, cap) {
+  const s = Math.sign(val);
+  const a = Math.abs(val);
+  if (a <= knee) return val;
+  const span = Math.max(cap - knee, 1e-4);
+  return s * (knee + span * Math.tanh((a - knee) / span));
+}
+
+export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
+  if (!rawMeta || typeof rawMeta !== 'object') {
+    throw new Error('Metadata must be a JSON object');
+  }
+  const schema = rawMeta.schema;
+  if (schema !== 'micro6dof_mv/1' && schema !== 'micro6dof_mv/2' && schema !== 'g4d_l2_ldi3_v2') {
+    throw new Error(`Unsupported metadata schema: ${String(schema)}`);
+  }
+
+  const src = rawMeta.source ?? {};
+  const media = rawMeta.media ?? {};
+  const srcW = positiveFiniteOr(rawMeta.src_width ?? src.width, 576);
+  const srcH = positiveFiniteOr(rawMeta.src_height ?? src.height, 1024);
+  const fps = positiveFiniteOr(rawMeta.fps ?? src.fps, 16.0);
+  const numFrames = positiveFiniteOr(rawMeta.num_frames ?? src.num_frames, 48);
+
+  const cam = rawMeta.camera ?? {};
+  const rawIntr = rawMeta.intrinsics ?? {};
+  const intrinsics = {
+    fx: positiveFiniteOr(rawIntr.fx ?? cam.fx, srcW),
+    fy: positiveFiniteOr(rawIntr.fy ?? cam.fy, srcW),
+    cx: finiteOr(rawIntr.cx ?? cam.cx, srcW * 0.5),
+    cy: finiteOr(rawIntr.cy ?? cam.cy, srcH * 0.5),
+  };
+
+  const rawBox = rawMeta.box ?? {};
+  const rawLimits = rawMeta.pose_limits ?? {};
+  const zFg = positiveFiniteOr(rawBox.z_fg_m ?? cam.z_fg_m, 0.7158);
+  const coneDeg = positiveFiniteOr(rawBox.cone_half_angle_deg ?? rawLimits.cone_half_angle_deg, 12.5);
+  const kneeFrac = positiveFiniteOr(rawBox.knee_frac ?? rawLimits.knee_frac, 0.833);
+  const gComputed = Math.min(1.0, (zFg * Math.tan((coneDeg * Math.PI) / 180.0)) / 0.30);
+  const g = positiveFiniteOr(rawBox.g ?? rawLimits.g, gComputed);
+
+  const box = {
+    z_fg_m: zFg,
+    z_bg_m: positiveFiniteOr(rawBox.z_bg_m ?? cam.z_bg_m, zFg * 1.72),
+    z_pivot_m: finiteOr(rawBox.z_pivot_m, zFg),
+    z_near_m: finiteOr(rawBox.z_near_m, 0.50),
+    g,
+    r_xy_virt_m: finiteOr(rawBox.r_xy_virt_m, g * 0.30),
+    r_z_pos_m: finiteOr(rawBox.r_z_pos_m, Math.min(0.30, 0.32 * zFg)),
+    r_z_neg_m: finiteOr(rawBox.r_z_neg_m, Math.min(0.30, 0.28 * zFg)),
+    cone_half_angle_deg: coneDeg,
+    knee_frac: kneeFrac,
+    disable_soft_degrade_blur: rawBox.disable_soft_degrade_blur ?? rawLimits.disable_soft_degrade_blur ?? true,
+  };
+
+  const poseLimits = {
+    max_dx_m: finiteOr(rawLimits.max_dx_m, 0.30),
+    max_dy_m: finiteOr(rawLimits.max_dy_m, 0.30),
+    max_dz_m: finiteOr(rawLimits.max_dz_m, 0.30),
+  };
+
+  const rawWin = rawMeta.window ?? {};
+  const cropX0 = finiteOr(rawWin.crop_x0, 0);
+  const cropY0 = finiteOr(rawWin.crop_y0, 0);
+  const cropX1 = finiteOr(rawWin.crop_x1, srcW);
+  const cropY1 = finiteOr(rawWin.crop_y1, srcH);
+  const winW = Math.max(1, finiteOr(rawWin.win_width, cropX1 - cropX0));
+  const winH = Math.max(1, finiteOr(rawWin.win_height, cropY1 - cropY0));
+  const zWin = positiveFiniteOr(rawWin.z_win_m ?? cam.z_win_m ?? rawWin.distance_m, zFg);
+
+  const winSpec = {
+    zWin,
+    x0: cropX0,
+    x1: cropX1,
+    y0: cropY0,
+    y1: cropY1,
+    winW,
+    winH,
+    normX: cropX0 / srcW,
+    normY: cropY0 / srcH,
+    normW: winW / srcW,
+    normH: winH / srcH,
+    insetLeft: cropX0 / srcW,
+    insetRight: Math.max(0, srcW - cropX1) / srcW,
+    insetTop: cropY0 / srcH,
+    insetBottom: Math.max(0, srcH - cropY1) / srcH,
+  };
+
+  const rawVw = rawMeta.vision_window ?? {};
+  const envColor = Array.isArray(rawVw.env_color) && rawVw.env_color.length === 3
+    ? rawVw.env_color.map((c) => finiteOr(c, 5 / 255))
+    : [5 / 255, 5 / 255, 7 / 255];
+
+  const visionWindow = {
+    screen_dist_m: positiveFiniteOr(rawVw.screen_dist_m, 1.30),
+    window_dist_m: positiveFiniteOr(rawVw.window_dist_m, 1.20),
+    corner_radius_ratio: finiteOr(rawVw.corner_radius_ratio ?? rawWin.corner_radius_ratio, 0.04),
+    feather_window_ratio: finiteOr(
+      rawVw.feather_window_ratio ?? rawWin.feather_ratio ?? rawWin.vr180_feather_frac,
+      0.03
+    ),
+    glow_outward_ratio: finiteOr(rawVw.glow_outward_ratio, 0.08),
+    glow_intensity: finiteOr(rawVw.glow_intensity, 0.18),
+    env_color: envColor,
+    mode: rawVw.mode ?? 'B2_125deg',
+  };
+
+  const videoFile = rawMeta.video_file ?? media.primary ?? rawMeta.pipeline?.payload ?? 'spatial_micro6dof.mp4';
+
+  // Derive natural L0 background metric depth restoration ratio when far_depth_max_ratio compressed the background
+  const pp = rawMeta.extra?.parallax_proof ?? {};
+  const zBgRaw = positiveFiniteOr(pp.z_bg_median_raw_m, 0);
+  const zBgComp = positiveFiniteOr(pp.z_bg_median_comp_m, 0);
+  let bgDepthRestore = 1.0;
+  if (zBgRaw > zBgComp + 0.03 && zBgComp > zFg + 0.05) {
+    bgDepthRestore = clampNum((zBgRaw - zFg) / (zBgComp - zFg), 1.0, 1.65);
+  } else if (positiveFiniteOr(rawWin.far_depth_max_ratio, 1.0) > 1.15) {
+    bgDepthRestore = clampNum(1.0 + (rawWin.far_depth_max_ratio - 1.0) * 0.55, 1.0, 1.50);
+  }
+
+  return {
+    schema,
+    route: rawMeta.route ?? rawMeta.pipeline?.route ?? 'cand_b2_ldv',
+    codec: rawMeta.codec ?? media.codec ?? 'h264',
+    clip_id: rawMeta.clip_id ?? rawMeta.id ?? clipIdFallback,
+    video_file: videoFile,
+    mobile_video_file: rawMeta.mobile_video_file ?? media.mobile_60fps ?? null,
+    mobile_video_url: rawMeta.mobile_video_url ?? null,
+    hdr_video_file: rawMeta.hdr_video_file ?? media.hdr_10bit ?? rawMeta.hdr?.file ?? null,
+    hdr_video_url: rawMeta.hdr_video_url ?? rawMeta.hdr?.url ?? null,
+    hdr: rawMeta.hdr ?? null,
+    bullet_time: rawMeta.bullet_time ?? null,
+    layout: rawMeta.layout ?? media.layout ?? 'ldi3_4k_native',
+    decode_12bit: rawMeta.decode_12bit ?? true,
+    inv_depth_scale_m: finiteOr(rawMeta.inv_depth_scale_m, 0.30),
+    max_depth_m: finiteOr(rawMeta.max_depth_m, 50.0),
+    src_width: srcW,
+    src_height: srcH,
+    video_width: finiteOr(rawMeta.video_width ?? media.width, srcW * 2),
+    video_height: finiteOr(rawMeta.video_height ?? media.height, srcH * 2),
+    fps,
+    num_frames: numFrames,
+    has_audio: Boolean(rawMeta.has_audio ?? src.has_audio),
+    has_layer2: rawMeta.has_layer2 === true,
+    mesh_grid_w: rawMeta.mesh_grid_w ?? (srcW >= srcH ? 160 : 90),
+    mesh_grid_h: rawMeta.mesh_grid_h ?? (srcW >= srcH ? 90 : 160),
+    fg_mesh_grid_w: positiveFiniteOr(rawMeta.fg_mesh_grid_w, 0) || null,
+    fg_mesh_grid_h: positiveFiniteOr(rawMeta.fg_mesh_grid_h, 0) || null,
+    sculpted_l1_depth: Boolean(rawMeta.extra?.sculpted_l1_depth?.enabled),
+    intrinsics,
+    box,
+    pose_limits: poseLimits,
+    winSpec,
+    vision_window: visionWindow,
+    bg_depth_restore: +bgDepthRestore.toFixed(4),
+    // 'metric_v1' assets carry true subject/background depth ratios (Stage 4 MoGe-2 metric base, 2026-12-09);
+    // the renderer then skips the background re-expansion that compensated the legacy fixed-range depth.
+    depth_mode: typeof rawMeta.depth_mode === 'string' ? rawMeta.depth_mode : 'legacy',
+    layer_rects: rawMeta.layer_rects,
+    shots: Array.isArray(rawMeta.shots) ? rawMeta.shots : null,
+    renditions: Array.isArray(rawMeta.renditions) ? rawMeta.renditions : null,
+  };
+}
+
+/**
+ * Resolves the active per-shot geometry & safe-range metadata at playback time `tSec` (if `meta.shots[]` is present).
+ * Falls back cleanly to clip-global `box` / `camera` metadata for `micro6dof_mv/1` clips.
+ */
+export function resolveShotAtTime(meta, tSec) {
+  if (!meta || !Array.isArray(meta.shots) || meta.shots.length === 0) {
+    return null;
+  }
+  const t = Number.isFinite(tSec) ? Math.max(0, tSec) : 0;
+  for (let i = 0; i < meta.shots.length; i++) {
+    const sh = meta.shots[i];
+    if (!sh) continue;
+    const t0 = Number(sh.t0 ?? sh.start_sec ?? 0);
+    const t1 = Number(sh.t1 ?? sh.end_sec ?? Infinity);
+    if (t >= t0 && (t < t1 || i === meta.shots.length - 1)) {
+      return sh;
+    }
+  }
+  return meta.shots[meta.shots.length - 1] || null;
+}
+
+function smootherstep01(x) {
+  const t = clampNum(x, 0.0, 1.0);
+  return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+/**
+ * Computes Apple Vision smooth 3-zone viewing-angle comfort envelope for the floating spatial window:
+ *   - Zone 1 (0..coneDeg): Pure rigid 1:1 3D micro-6DoF (`reliefAtten = 1.0`, `outOfConeLevel = 0.0`)
+ *   - Zone 2 (coneDeg..softOutDeg): Smoothly relaxes 3D relief onto the window aperture plane (`z -> zPortal`),
+ *     mathematically eliminating oblique affine face shear/warping (`shear * 0 = 0`), while gently rising
+ *     `outOfConeLevel` for subtle directional sweet-spot guidance.
+ *   - Zone 3 (softOutDeg..75deg / behind): Crisp undistorted planar floating cinema screen with gentle
+ *     Vision frosted-glass privacy tint (zero distorted character geometry!).
+ */
+export function computeViewingEnvelope(
+  hx,
+  hy,
+  hz,
+  winDistM,
+  {
+    coneDeg = 16.5,
+    softOutDeg = 35.0,
+    internalConeDeg = 5.5,
+    internalSoftOutDeg = 14.5,
+    maxFadeDeg = 72.0,
+    minDzM = 0.14,
+    gazeAngleDeg = null,
+    parallaxRefDzM = null,
+  } = {},
+  out = null
+) {
+  const dz = (Number.isFinite(hz) ? hz : 0) + Math.max(0.2, Number.isFinite(winDistM) ? winDistM : 1.20);
+  const dx = Number.isFinite(hx) ? hx : 0;
+  const dy = Number.isFinite(hy) ? hy : 0;
+  const rXy = Math.hypot(dx, dy);
+  const isBehind = dz <= 0.03;
+  const rawAngleRad = isBehind ? Math.PI * 0.5 : Math.atan2(rXy, Math.max(0.03, dz));
+  const rawAngleDeg = (rawAngleRad * 180.0) / Math.PI;
+
+  // Only relax raw geometric angle for tiny lateral eye-aim shifts during genuine ultra-close macro inspection
+  // (e.g. leaning 6cm from a single eye shifted 8cm laterally while looking straight ahead).
+  // Never under-report oblique incidence angles at normal/mid close-up distances (e.g. X=0.32m, dz=0.43m, yaw=0° -> 36.6°!).
+  let viewAngleDeg = rawAngleDeg;
+  if (!isBehind && Number.isFinite(parallaxRefDzM) && parallaxRefDzM > 0.05) {
+    const macroAimW = smootherstep01((0.28 - dz) / 0.14) * smootherstep01((0.55 - rXy) / 0.15);
+    if (macroAimW > 0.0001) {
+      const refDz = Math.max(dz, parallaxRefDzM);
+      const refLateralDeg = (Math.atan2(rXy, refDz) * 180.0) / Math.PI;
+      const gazeEff = Number.isFinite(gazeAngleDeg) ? Math.max(0.0, gazeAngleDeg) : refLateralDeg;
+      const macroAngleDeg = Math.min(rawAngleDeg, Math.max(refLateralDeg, gazeEff));
+      viewAngleDeg = rawAngleDeg * (1.0 - macroAimW) + macroAngleDeg * macroAimW;
+    }
+  }
+  const horizAngleDeg = isBehind ? (dx >= 0 ? 90.0 : -90.0) : (Math.atan2(dx, Math.max(0.03, dz)) * 180.0) / Math.PI;
+  const vertAngleDeg = isBehind ? (dy >= 0 ? 90.0 : -90.0) : (Math.atan2(dy, Math.max(0.03, dz)) * 180.0) / Math.PI;
+  // Asymmetric vertical obliqueness indicator (0 inside +-10 deg; rises smoothly to 1 by 28 deg).
+  // Human eyes have horizontal IPD only; steep vertical pitch angles expose 2.5D L1 depth sheets as paper cutouts.
+  const vertObliqueLevel = isBehind ? 1.0 : smootherstep01((Math.abs(vertAngleDeg) - 10.0) / 18.0);
+
+  const isTooClose = !isBehind && dz < minDzM;
+  const closeFrac = isTooClose ? smootherstep01((minDzM - dz) / 0.16) : 0.0;
+
+  const angleSpan = Math.max(4.0, softOutDeg - coneDeg);
+  const angleOver = smootherstep01((viewAngleDeg - coneDeg) / angleSpan);
+  const intSpan = Math.max(3.0, internalSoftOutDeg - internalConeDeg);
+  const intOver = smootherstep01((viewAngleDeg - internalConeDeg) / intSpan);
+  const farOver = smootherstep01((viewAngleDeg - (coneDeg + 5.0)) / Math.max(10.0, maxFadeDeg - (coneDeg + 5.0)));
+
+  // Smooth relief relaxation:
+  // - `internalReliefAtten`: relaxes intra-layer surface depth (face/chin/shoulder slopes) early (5.5..14.5 deg)
+  //   so oblique viewing NEVER produces snake-chin, bloated cheeks, or fat stretched shoulders.
+  // - `reliefAtten`: preserves genuine L1-over-L0 inter-layer parallax inside `coneDeg`, then settles smoothly
+  //   onto the portal glass plane (`z -> zPortal`) across `coneDeg..softOutDeg`.
+  const reliefAtten = isBehind ? 0.0 : (1.0 - angleOver) * (1.0 - 0.45 * closeFrac);
+  const internalReliefAtten = isBehind ? 0.0 : (1.0 - intOver) * (1.0 - 0.30 * closeFrac);
+  const outOfConeLevel = isBehind ? 1.0 : Math.max(angleOver, closeFrac * 0.75);
+  const edgeFrost = isBehind ? 0.55 : clampNum(farOver * 0.36 + closeFrac * 0.14, 0.0, 0.48);
+
+  // Unit direction vector pointing FROM viewer back TOWARD the sweet spot (center of window)
+  const dirX = rXy > 1e-4 ? -dx / rXy : 0.0;
+  const dirY = rXy > 1e-4 ? -dy / rXy : 0.0;
+
+  const res = out || {};
+  res.viewAngleDeg = +viewAngleDeg.toFixed(2);
+  res.horizAngleDeg = +horizAngleDeg.toFixed(2);
+  res.vertAngleDeg = +vertAngleDeg.toFixed(2);
+  res.vertObliqueLevel = +clampNum(vertObliqueLevel, 0.0, 1.0).toFixed(4);
+  res.dzM = +dz.toFixed(4);
+  res.coneDeg = coneDeg;
+  res.reliefAtten = +clampNum(reliefAtten, 0.0, 1.0).toFixed(4);
+  res.internalReliefAtten = +clampNum(internalReliefAtten, 0.0, 1.0).toFixed(4);
+  res.outOfConeLevel = +clampNum(outOfConeLevel, 0.0, 1.0).toFixed(4);
+  res.edgeFrost = +edgeFrost.toFixed(4);
+  res.dirX = +dirX.toFixed(4);
+  res.dirY = +dirY.toFixed(4);
+  res.isTooClose = isTooClose;
+  res.isBehind = isBehind;
+  res.inSweetSpot = !isBehind && !isTooClose && viewAngleDeg <= coneDeg;
+  return res;
+}
+
+export function clampPhysPose(dxM, dyM, dzM, poseLimits) {
+  const maxDx = poseLimits?.max_dx_m ?? 0.30;
+  const maxDy = poseLimits?.max_dy_m ?? 0.30;
+  const maxDz = poseLimits?.max_dz_m ?? 0.30;
+  return {
+    dxM: clampNum(dxM, -maxDx, maxDx),
+    dyM: clampNum(dyM, -maxDy, maxDy),
+    dzM: clampNum(dzM, -maxDz, maxDz),
+  };
+}
+
+export function computeCandB2Pose(physDx, physDy, physDz, box, poseLimits, target = null) {
+  const maxDx = poseLimits?.max_dx_m ?? 0.30;
+  const maxDy = poseLimits?.max_dy_m ?? 0.30;
+  const maxDz = poseLimits?.max_dz_m ?? 0.30;
+  const clDx = clampNum(physDx, -maxDx, maxDx);
+  const clDy = clampNum(physDy, -maxDy, maxDy);
+  const clDz = clampNum(physDz, -maxDz, maxDz);
+
+  const zFg = box?.z_fg_m ?? 0.7158;
+  const coneDeg = box?.cone_half_angle_deg ?? 12.5;
+  const g = box?.g ?? Math.min(1.0, (zFg * Math.tan((coneDeg * Math.PI) / 180.0)) / 0.30);
+  const rXyVirt = g * 0.30;
+  const rZPos = box?.r_z_pos_m ?? Math.min(0.30, 0.32 * zFg);
+  const rZNeg = box?.r_z_neg_m ?? Math.min(0.30, 0.28 * zFg);
+  const kneeFrac = box?.knee_frac ?? 0.833;
+  const disableBlur = box?.disable_soft_degrade_blur ?? true;
+
+  const vxRaw = g * clDx;
+  const vyRaw = g * clDy;
+  const vzRaw = g * clDz;
+  const rZLim = vzRaw >= 0.0 ? rZPos : rZNeg;
+  const vz = tanhSoftLimit(vzRaw, kneeFrac * rZLim, 1.10 * rZLim);
+
+  const rXyNorm = Math.hypot(vxRaw, vyRaw) / Math.max(rXyVirt, 1e-4);
+  let vx = vxRaw;
+  let vy = vyRaw;
+  if (rXyNorm > kneeFrac) {
+    const rEff = kneeFrac + (1.10 - kneeFrac) * Math.tanh((rXyNorm - kneeFrac) / Math.max(1.10 - kneeFrac, 0.05));
+    const sc = rEff / rXyNorm;
+    vx = vxRaw * sc;
+    vy = vyRaw * sc;
+  }
+
+  const sd = disableBlur ? 0.0 : Math.min(1.0, Math.max(0, rXyNorm - kneeFrac));
+
+  if (target) {
+    target.dxM = clDx;
+    target.dyM = clDy;
+    target.dzM = clDz;
+    target.vx = vx;
+    target.vy = vy;
+    target.vz = vz;
+    target.g = g;
+    target.sd = sd;
+    return target;
+  }
+  return {
+    dxM: clDx,
+    dyM: clDy,
+    dzM: clDz,
+    vx,
+    vy,
+    vz,
+    g,
+    sd,
+    phys: [clDx, clDy, clDz],
+    virt: [vx, vy, vz],
+  };
+}
+
+export function applyKooimaCamera(camera, vx, vy, vz, intr, winSpec) {
+  camera.position.set(vx, vy, -vz);
+  camera.quaternion.identity();
+  camera.updateMatrixWorld(true);
+
+  const near = 0.05;
+  const far = 60.0;
+  const zWin = winSpec.zWin;
+  const zw = Math.max(0.12, zWin - vz);
+  const xL = ((winSpec.x0 - intr.cx) / intr.fx) * zWin;
+  const xR = ((winSpec.x1 - intr.cx) / intr.fx) * zWin;
+  const yB = ((intr.cy - winSpec.y1) / intr.fy) * zWin;
+  const yT = ((intr.cy - winSpec.y0) / intr.fy) * zWin;
+
+  camera.projectionMatrix.makePerspective(
+    (near * (xL - vx)) / zw,
+    (near * (xR - vx)) / zw,
+    (near * (yT - vy)) / zw,
+    (near * (yB - vy)) / zw,
+    near,
+    far
+  );
+  camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+}
+
+/**
+ * Stereo-preserving Cand-B2 micro-6DoF mapping for a viewer moving inside a full 6DoF virtual scene.
+ *
+ * Applies radial XY and Z soft-limiting to the CYCLOPEAN head center strictly inside
+ * `(safeEnvelope - eyeRadius)` BEFORE adding the per-eye stereo offset `(g * ex, g * ey, g * ez)`:
+ * - Guarantees ZERO vertical binocular disparity (`poseL.vy === poseR.vy` when `ey === 0`) on
+ *   diagonal and extreme 6DoF walks (no independent per-eye radial rescaling).
+ * - Preserves constant full binocular stereo separation (`poseR.vx - poseL.vx === 2 * g * ex`)
+ *   without collapsing to 2D even when walking > +-1.0 m across the 3D virtual room.
+ * - Mathematically guarantees both eyes remain strictly inside the zero-hole Cand-B2 12.5 deg cone
+ *   by triangle inequality (`hypot(vx, vy) < 0.98 * r_xy_virt_m`).
+ */
+export function computeStereoCandB2Pose(
+  headRelDx,
+  headRelDy,
+  headRelDz,
+  eyeDeltaX,
+  eyeDeltaY,
+  eyeDeltaZ,
+  box,
+  poseLimits,
+  stereoScale = 1.0,
+  target = null,
+  parallaxGain = 1.0,
+  portalOptics = null
+) {
+  const maxDx = positiveFiniteOr(poseLimits?.max_dx_m, 0.30);
+  const maxDy = positiveFiniteOr(poseLimits?.max_dy_m, 0.30);
+  const maxDz = positiveFiniteOr(poseLimits?.max_dz_m, 0.30);
+  const sScale = clampNum(stereoScale, 0.0, 2.5);
+  const pGain = clampNum(Number.isFinite(parallaxGain) ? parallaxGain : 1.0, 0.4, 3.0);
+
+  const zFg = box?.z_fg_m ?? 0.7158;
+  const coneDeg = box?.cone_half_angle_deg ?? 12.5;
+  const g = box?.g ?? Math.min(1.0, (zFg * Math.tan((coneDeg * Math.PI) / 180.0)) / 0.30);
+  const rXyVirt = g * Math.min(maxDx, maxDy);
+  const rZPos = box?.r_z_pos_m ?? Math.min(maxDz, 0.32 * zFg);
+  const rZNeg = box?.r_z_neg_m ?? Math.min(maxDz, 0.28 * zFg);
+  const kneeFrac = box?.knee_frac ?? 0.833;
+  const disableBlur = box?.disable_soft_degrade_blur ?? true;
+
+  // True physical portal optical coupling: use ONE unified scale for BOTH binocular eye half-IPD
+  // and cyclopean head translation so binocular stereo depth and head-motion parallax depth agree 1:1
+  // (zero cue conflict, zero rubber-face warping when moving head laterally or leaning in Z).
+  let portalScale = g;
+  if (portalOptics && positiveFiniteOr(portalOptics.zWinM, 0) > 0.05 && positiveFiniteOr(portalOptics.windowDistM, 0) > 0.2) {
+    portalScale = clampNum(portalOptics.zWinM / portalOptics.windowDistM, g, 1.0);
+  }
+
+  // Unified inter-eye half-IPD offset scaled by the exact same `portalScale` as head motion,
+  // safely bounded to <= 0.36 * rXyVirt so rich human stereo depth stays inside the 0-hole cone.
+  const maxEyeVirtXy = Math.min(Math.min(maxDx, maxDy) * 0.35, rXyVirt * 0.36);
+  const rawEx = (Number.isFinite(eyeDeltaX) ? eyeDeltaX : 0) * portalScale * sScale;
+  const rawEy = (Number.isFinite(eyeDeltaY) ? eyeDeltaY : 0) * portalScale * sScale;
+  const rawEyeXyLen = Math.hypot(rawEx, rawEy);
+  const eyeXyScale = rawEyeXyLen > maxEyeVirtXy && rawEyeXyLen > 1e-6 ? maxEyeVirtXy / rawEyeXyLen : 1.0;
+  const eyeVirtX = rawEx * eyeXyScale;
+  const eyeVirtY = rawEy * eyeXyScale;
+  const maxEyeVirtZ = Math.min(rZPos, rZNeg) * 0.30;
+  const eyeVirtZ = clampNum((Number.isFinite(eyeDeltaZ) ? eyeDeltaZ : 0) * portalScale * sScale, -maxEyeVirtZ, maxEyeVirtZ);
+  const rEyeVirtXy = Math.hypot(eyeVirtX, eyeVirtY);
+  const absEyeVirtZ = Math.abs(eyeVirtZ);
+
+  // Stay strictly inside the verified 0.98 * rXyVirt zero-hole Cand-B2 circle after adding stereo eye offset.
+  const safeRxyCap = 0.98 * rXyVirt;
+  const headRxyCap = Math.max(0.05 * rXyVirt, safeRxyCap - rEyeVirtXy);
+
+  const hxIn = Number.isFinite(headRelDx) ? headRelDx : 0;
+  const hyIn = Number.isFinite(headRelDy) ? headRelDy : 0;
+  const hzIn = Number.isFinite(headRelDz) ? headRelDz : 0;
+
+  const headVirtXRaw = portalScale * pGain * hxIn;
+  const headVirtYRaw = portalScale * pGain * hyIn;
+
+  // Strictly orthogonal (zero cross-axis coupling!) horizontal & vertical soft-limit budgets inscribed
+  // inside the circular safeRxyCap cone (`0.865^2 + 0.5017^2 = 1.0`):
+  // - Guarantees `d(vy)/d(hx) === 0` and `d(vx)/d(hy) === 0` everywhere (zero vertical bounce on horizontal sway!).
+  // - Guarantees sitting/standing vertical height offsets NEVER starve horizontal left-right micro-6DoF.
+  // - Guarantees `hypot(vx, vy) <= headRxyCap + rEyeVirtXy <= 0.98 * rXyVirt` (zero holes everywhere!).
+  const headXCap = headRxyCap * 0.865;
+  const headYCap = headRxyCap * 0.5017;
+  const headVirtX = tanhSoftLimit(headVirtXRaw, kneeFrac * headXCap, headXCap);
+  const headVirtY = tanhSoftLimit(headVirtYRaw, kneeFrac * headYCap, headYCap);
+
+  const headVirtZRaw = portalScale * pGain * hzIn;
+  const rZLim = headVirtZRaw >= 0.0 ? rZPos : rZNeg;
+  const safeZCap = 0.98 * rZLim;
+  const headZCap = Math.max(0.04 * rZLim, safeZCap - absEyeVirtZ);
+  const headVirtZ = tanhSoftLimit(headVirtZRaw, kneeFrac * headZCap, headZCap);
+
+  const vx = headVirtX + eyeVirtX;
+  const vy = headVirtY + eyeVirtY;
+  const vz = headVirtZ + eyeVirtZ;
+  const invG = g > 1e-6 ? 1.0 / g : 1.0;
+  const dxM = clampNum(vx * invG, -maxDx, maxDx);
+  const dyM = clampNum(vy * invG, -maxDy, maxDy);
+  const dzM = clampNum(vz * invG, -maxDz, maxDz);
+  const sd = disableBlur ? 0.0 : Math.min(1.0, Math.max(0, Math.hypot(vx, vy) / Math.max(rXyVirt, 1e-4) - kneeFrac));
+
+  if (target) {
+    target.dxM = dxM;
+    target.dyM = dyM;
+    target.dzM = dzM;
+    target.vx = vx;
+    target.vy = vy;
+    target.vz = vz;
+    target.g = g;
+    target.sd = sd;
+    return target;
+  }
+  return {
+    dxM,
+    dyM,
+    dzM,
+    vx,
+    vy,
+    vz,
+    g,
+    sd,
+    phys: [dxM, dyM, dzM],
+    virt: [vx, vy, vz],
+  };
+}
+
+/**
+ * Computes physical world-space dimensions (meters) of the floating Apple Vision Spatial Window
+ * anchored inside the 3D 6DoF virtual environment.
+ */
+export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
+  const winWpx = positiveFiniteOr(winSpec?.winW, 576);
+  const winHpx = positiveFiniteOr(winSpec?.winH, 1024);
+  const aspect = Math.max(0.25, Math.min(4.0, winWpx / winHpx));
+
+  const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 0.90);
+  const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.30);
+  const winDistM = clampNum(positiveFiniteOr(opts.windowDistM, baseWinDistM), 0.45, 3.00);
+  const scale = clampNum(positiveFiniteOr(opts.windowScale, 1.0), 0.50, 2.60);
+  const immersiveTheater = Boolean(opts.immersiveTheater);
+  const defaultLongDeg = immersiveTheater
+    ? (aspect >= 1.2 ? 68.0 : 58.0)
+    : 48.0;
+  const longEdgeDeg = clampNum(positiveFiniteOr(opts.longEdgeDeg, defaultLongDeg), 20.0, 88.0);
+
+  // Anchor physical portal dimensions to ACTUAL `winDistM` (never hardcoded 1.30m!) so closer
+  // windows stay naturally proportioned (~77deg H-FOV) instead of exploding into 107deg billboards
+  // that cause 3x Z-axis pancake crushing and extreme wide-angle shoulder stretching.
+  const longEdgeM = 2.0 * winDistM * Math.tan((longEdgeDeg * 0.5 * Math.PI) / 180.0) * scale;
+  const widthM = aspect >= 1.0 ? longEdgeM : longEdgeM * aspect;
+  const heightM = aspect >= 1.0 ? longEdgeM / aspect : longEdgeM;
+  const minDimM = Math.min(widthM, heightM);
+
+  const cornerRatio = clampNum(
+    immersiveTheater ? 0.085 : finiteOr(visionWindow?.corner_radius_ratio, 0.045),
+    0.0,
+    0.25
+  );
+  const featherRatio = clampNum(
+    opts.featherOverride !== null && opts.featherOverride !== undefined
+      ? opts.featherOverride
+      : (immersiveTheater ? 0.085 : finiteOr(visionWindow?.feather_window_ratio, 0.055)),
+    0.0,
+    0.25
+  );
+  const glowOutRatio = clampNum(
+    immersiveTheater ? 0.065 : finiteOr(visionWindow?.glow_outward_ratio, 0.06),
+    0.0,
+    0.35
+  );
+  const glowIntensity = clampNum(
+    immersiveTheater ? 0.22 : finiteOr(visionWindow?.glow_intensity, 0.14),
+    0.0,
+    1.0
+  );
+
+  const cornerRadiusM = cornerRatio * minDimM;
+  const featherM = featherRatio * minDimM;
+  const glowOutwardM = glowOutRatio * minDimM;
+  const glowPadM = Math.max(0.03, glowOutwardM * 3.2 + 0.02);
+
+  return {
+    aspect,
+    winDistM,
+    widthM,
+    heightM,
+    halfW: widthM * 0.5,
+    halfH: heightM * 0.5,
+    quadHalfW: widthM * 0.5 + glowPadM,
+    quadHalfH: heightM * 0.5 + glowPadM,
+    cornerRadiusM,
+    featherM,
+    glowOutwardM,
+    glowIntensity,
+    boxDepthM: Math.max(0.32, Math.min(0.75, minDimM * 0.72)),
+  };
+}

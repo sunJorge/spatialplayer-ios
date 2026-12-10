@@ -1,0 +1,2097 @@
+import Foundation
+import Darwin
+import UIKit
+import QuartzCore
+import WebKit
+import Network
+import Capacitor
+
+/**
+ * SpatialDisplayPlugin — Capacitor 8 iOS Immersive Fullscreen, Physical Display Metrics &
+ * Native Remote Tunnel Loopback Proxy (`?k=` -> `Cookie: cfk=...`) Plugin (G4D-I01).
+ *
+ * Kept separate from `SpatialPosePlugin` to preserve strict Swift/Kotlin/TS `SpatialPose` contract parity.
+ */
+@objc(SpatialDisplayPlugin)
+public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
+
+    public let identifier = "SpatialDisplayPlugin"
+    public let jsName = "SpatialDisplay"
+    public let pluginMethods: [CAPPluginMethod] = [
+        CAPPluginMethod(name: "setImmersiveMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getDisplayMetrics", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setHdrMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setScreenBrightness", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "configureNativeHdrPortal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "configureNativeHdr3dgs", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "updateNativeHdrFrame", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getNativeHdrTime", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "configureRemoteServer", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getRemoteServerStatus", returnType: CAPPluginReturnPromise)
+    ]
+
+    private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
+    private var hdrModeEnabled: Bool = false
+    private var brightnessLockActive: Bool = false
+    private var lockedBrightnessTarget: CGFloat = 0.62
+    private var savedOriginalBrightness: CGFloat? = nil
+    private var brightnessObserversInstalled: Bool = false
+    private var applyingOwnBrightness: Bool = false
+
+    private let remoteProxy = SpatialRemoteProxy()
+    private let proxyControlQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.display.proxycontrol",
+        qos: .userInitiated
+    )
+    private var splatLoadGeneration: UInt64 = 0
+    private var activeSplatDownloadTask: URLSessionDataTask? = nil
+    private let splatDownloadDelegate = ProxyPrefetchSessionDelegate()
+    private var splatDownloadSession: URLSession? = nil
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        activeSplatDownloadTask?.cancel()
+        splatDownloadSession?.invalidateAndCancel()
+        remoteProxy.shutdown()
+    }
+
+    // MARK: - Device Model & Physical Display Metrics
+
+    private static func readDeviceMachineIdentifier() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machineMirror = Mirror(reflecting: sysinfo.machine)
+        let identifier = machineMirror.children.reduce(into: "") { acc, elem in
+            guard let value = elem.value as? Int8, value != 0 else { return }
+            acc.append(Character(UnicodeScalar(UInt8(bitPattern: value))))
+        }
+        return identifier.isEmpty ? "unknown" : identifier
+    }
+
+    /// Exact landscape physical display dimensions (widthMm, heightMm) for known iPhone hardware identifiers.
+    private static func knownLandscapeDimensionsMm(forMachine model: String) -> (Double, Double)? {
+        switch model {
+        case "iPhone13,2", "iPhone13,3": // iPhone 12 / 12 Pro (6.1", 460 ppi, 2532x1170)
+            return (139.8, 64.6)
+        case "iPhone13,1": // iPhone 12 mini (5.4", 476 ppi)
+            return (124.9, 57.6)
+        case "iPhone13,4": // iPhone 12 Pro Max (6.7", 458 ppi)
+            return (154.0, 71.1)
+        case "iPhone14,5", "iPhone14,2", "iPhone14,7": // iPhone 13 / 13 Pro / 14 (6.1")
+            return (139.8, 64.6)
+        case "iPhone14,4": // iPhone 13 mini (5.4")
+            return (124.9, 57.6)
+        case "iPhone14,3", "iPhone14,8": // iPhone 13 Pro Max / 14 Plus (6.7")
+            return (154.0, 71.1)
+        case "iPhone15,2", "iPhone15,4", "iPhone16,1", "iPhone17,3": // 14 Pro / 15 / 15 Pro / 16
+            return (141.0, 65.1)
+        case "iPhone15,3", "iPhone15,5", "iPhone16,2", "iPhone17,4": // 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus
+            return (154.5, 71.3)
+        case "iPhone17,1": // iPhone 16 Pro (6.3")
+            return (144.8, 66.7)
+        case "iPhone17,2": // iPhone 16 Pro Max (6.9")
+            return (158.4, 72.9)
+        default:
+            return nil
+        }
+    }
+
+    private func activeScreenOnMain() -> UIScreen {
+        if let screen = bridge?.viewController?.view.window?.windowScene?.screen {
+            return screen
+        }
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            return scene.screen
+        }
+        return UIScreen.main
+    }
+
+    private func buildDisplayMetricsDictionaryOnMain(immersiveOverride: Bool?) -> [String: Any] {
+        let screen = activeScreenOnMain()
+        let nativeBounds = screen.nativeBounds
+        let scale = Double(screen.scale > 0 ? screen.scale : 2.0)
+        let nativeScale = Double(screen.nativeScale > 0 ? screen.nativeScale : screen.scale)
+
+        let longPxRaw = max(Double(nativeBounds.width), Double(nativeBounds.height))
+        let shortPxRaw = min(Double(nativeBounds.width), Double(nativeBounds.height))
+        let longPx = longPxRaw > 0 ? longPxRaw : max(Double(screen.bounds.width), Double(screen.bounds.height)) * scale
+        let shortPx = shortPxRaw > 0 ? shortPxRaw : min(Double(screen.bounds.width), Double(screen.bounds.height)) * scale
+
+        let widthPx = max(1, Int(longPx.rounded()))
+        let heightPx = max(1, Int(shortPx.rounded()))
+
+        let model = SpatialDisplayPlugin.cachedDeviceMachine
+        let landscapeWidthMm: Double
+        let landscapeHeightMm: Double
+        if let known = SpatialDisplayPlugin.knownLandscapeDimensionsMm(forMachine: model) {
+            landscapeWidthMm = known.0
+            landscapeHeightMm = known.1
+        } else {
+            let assumedPpi = (max(scale, nativeScale) >= 3.0) ? 460.0 : 326.0
+            let rawLongMm = (Double(widthPx) / assumedPpi) * 25.4
+            let rawShortMm = (Double(heightPx) / assumedPpi) * 25.4
+            landscapeWidthMm = min(max(rawLongMm, 90.0), 340.0)
+            landscapeHeightMm = min(max(rawShortMm, 45.0), 260.0)
+        }
+
+        let xdpi = (Double(widthPx) / landscapeWidthMm) * 25.4
+        let ydpi = (Double(heightPx) / landscapeHeightMm) * 25.4
+
+        let vc = bridge?.viewController as? SpatialBridgeViewController
+        let immersive = immersiveOverride ?? vc?.isImmersiveModeActive ?? true
+        let wideColorGamut = screen.traitCollection.displayGamut == .P3
+        var potentialEdrHeadroom = 1.0
+        var currentEdrHeadroom = 1.0
+        var hdrSupported = false
+        if #available(iOS 16.0, *) {
+            potentialEdrHeadroom = Double(screen.potentialEDRHeadroom)
+            currentEdrHeadroom = Double(screen.currentEDRHeadroom)
+            hdrSupported = potentialEdrHeadroom > 1.1
+        } else {
+            hdrSupported = SpatialDisplayPlugin.knownLandscapeDimensionsMm(forMachine: model) != nil && wideColorGamut
+            if hdrSupported { potentialEdrHeadroom = 2.0 }
+        }
+
+        let metalReady = (vc?.hdrMetalView?.isMetalReady ?? false) && hdrSupported
+
+        return [
+            "ok": true,
+            "immersive": immersive,
+            "deviceModel": model,
+            "widthPx": widthPx,
+            "heightPx": heightPx,
+            "scale": scale,
+            "landscapeWidthMm": landscapeWidthMm,
+            "landscapeHeightMm": landscapeHeightMm,
+            "screenWidthMm": landscapeWidthMm,
+            "screenHeightMm": landscapeHeightMm,
+            "xdpi": xdpi,
+            "ydpi": ydpi,
+            "hdrSupported": hdrSupported,
+            "nativeHdrMetalSupported": metalReady,
+            "nativeHdr3dgsSupported": metalReady,
+            "potentialEdrHeadroom": potentialEdrHeadroom,
+            "currentEdrHeadroom": currentEdrHeadroom,
+            "screenBrightness": Double(screen.brightness),
+            "screenBrightnessLocked": brightnessLockActive,
+            "effectiveEdrCap": Double(vc?.hdrMetalView?.currentEffectiveEdrCap() ?? 1.95),
+            "wideColorGamut": wideColorGamut,
+            "hdrModeEnabled": hdrModeEnabled && hdrSupported,
+            "platform": "ios"
+        ]
+    }
+
+    private func applyEdrPreferenceOnLayerTree(_ rootLayer: CALayer?, enabled: Bool) {
+        guard let layer = rootLayer else { return }
+        if #available(iOS 16.0, *) {
+            if let metalLayer = layer as? CAMetalLayer {
+                metalLayer.wantsExtendedDynamicRangeContent = enabled
+            }
+        }
+        if let subs = layer.sublayers {
+            for sub in subs {
+                applyEdrPreferenceOnLayerTree(sub, enabled: enabled)
+            }
+        }
+    }
+
+    // MARK: - VR Box Hardware Screen Brightness Lock & Auto-Restore
+
+    private func installBrightnessObserversIfNeededOnMain() {
+        guard !brightnessObserversInstalled else { return }
+        brightnessObserversInstalled = true
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleAppWillResignActive),
+            name: UIApplication.willResignActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleAppDidBecomeActive),
+            name: UIApplication.didBecomeActiveNotification,
+            object: nil
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleScreenBrightnessDidChange),
+            name: UIScreen.brightnessDidChangeNotification,
+            object: nil
+        )
+    }
+
+    private func applyScreenBrightnessOnMain(_ value: CGFloat) {
+        let clamped = min(max(value, 0.15), 1.0)
+        let screen = activeScreenOnMain()
+        applyingOwnBrightness = true
+        screen.brightness = clamped
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.applyingOwnBrightness = false
+        }
+    }
+
+    @objc private func handleAppWillResignActive() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.brightnessLockActive, let orig = self.savedOriginalBrightness else { return }
+            self.applyScreenBrightnessOnMain(orig)
+        }
+    }
+
+    @objc private func handleAppDidBecomeActive() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.brightnessLockActive else { return }
+            let screen = self.activeScreenOnMain()
+            self.savedOriginalBrightness = screen.brightness
+            self.applyScreenBrightnessOnMain(self.lockedBrightnessTarget)
+        }
+    }
+
+    @objc private func handleScreenBrightnessDidChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  self.brightnessLockActive,
+                  !self.applyingOwnBrightness,
+                  UIApplication.shared.applicationState == .active else { return }
+            let screen = self.activeScreenOnMain()
+            if abs(screen.brightness - self.lockedBrightnessTarget) > 0.025 {
+                self.applyScreenBrightnessOnMain(self.lockedBrightnessTarget)
+            }
+        }
+    }
+
+    @objc func setScreenBrightness(_ call: CAPPluginCall) {
+        let locked = call.getBool("locked", false)
+        let brightnessVal = call.getDouble("brightness")
+        let restore = call.getBool("restore", true)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false, "locked": false])
+                return
+            }
+            self.installBrightnessObserversIfNeededOnMain()
+            let screen = self.activeScreenOnMain()
+            if locked {
+                if !self.brightnessLockActive {
+                    self.savedOriginalBrightness = screen.brightness
+                }
+                if let b = brightnessVal, b.isFinite {
+                    self.lockedBrightnessTarget = CGFloat(min(max(b, 0.15), 1.0))
+                }
+                self.brightnessLockActive = true
+                self.applyScreenBrightnessOnMain(self.lockedBrightnessTarget)
+            } else {
+                self.brightnessLockActive = false
+                if restore, let orig = self.savedOriginalBrightness {
+                    self.savedOriginalBrightness = nil
+                    self.applyScreenBrightnessOnMain(orig)
+                } else {
+                    self.savedOriginalBrightness = nil
+                }
+            }
+            call.resolve([
+                "ok": true,
+                "locked": self.brightnessLockActive,
+                "targetBrightness": Double(self.lockedBrightnessTarget),
+                "screenBrightness": Double(screen.brightness)
+            ])
+        }
+    }
+
+    // MARK: - Capacitor Plugin Methods
+
+    @objc func setHdrMode(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled", false)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false, "hdrModeEnabled": false])
+                return
+            }
+            self.hdrModeEnabled = enabled
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+            let effHdr = (metrics["hdrModeEnabled"] as? Bool) ?? false
+            self.applyEdrPreferenceOnLayerTree(self.bridge?.webView?.layer, enabled: effHdr)
+            if !effHdr {
+                self.splatLoadGeneration &+= 1
+                self.activeSplatDownloadTask?.cancel()
+                self.activeSplatDownloadTask = nil
+                if let vc = self.bridge?.viewController as? SpatialBridgeViewController {
+                    vc.hdrMetalView?.stop()
+                    vc.setWebViewTransparentForNativeHdr(false)
+                }
+            }
+            call.resolve(metrics)
+        }
+    }
+
+    private func ensureSplatDownloadSessionOnMain() -> URLSession {
+        if let existing = splatDownloadSession {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30.0
+        cfg.timeoutIntervalForResource = 120.0
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        let session = URLSession(configuration: cfg, delegate: splatDownloadDelegate, delegateQueue: nil)
+        splatDownloadSession = session
+        return session
+    }
+
+    @objc func configureNativeHdrPortal(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled", false)
+        let url = call.getString("url")
+        let isHlg = call.getBool("isHlg", true)
+        let playing = call.getBool("playing", true)
+        let currentTimeSec = call.getDouble("currentTimeSec", 0.0)
+        let muted = call.getBool("muted", false)
+        let volume = call.getFloat("volume", 1.0)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let vc = self.bridge?.viewController as? SpatialBridgeViewController,
+                  let metalView = vc.ensureHdrMetalViewMounted() else {
+                call.resolve(["ok": false, "active": false, "metalReady": false])
+                return
+            }
+            self.splatLoadGeneration &+= 1
+            self.activeSplatDownloadTask?.cancel()
+            self.activeSplatDownloadTask = nil
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+            let mountedBelowWebView = (metalView.superview != nil) && (metalView.superview !== vc.webView)
+            let canRun = enabled && mountedBelowWebView && metalView.isMetalReady && ((metrics["hdrSupported"] as? Bool) ?? false)
+            if canRun {
+                vc.setWebViewTransparentForNativeHdr(true)
+                metalView.configure(
+                    enabled: true,
+                    url: url,
+                    isHlg: isHlg,
+                    playing: playing,
+                    currentTimeSec: currentTimeSec,
+                    muted: muted,
+                    volume: volume
+                )
+            } else {
+                let lastTime = metalView.currentPlaybackTimeSec()
+                metalView.stop()
+                vc.setWebViewTransparentForNativeHdr(false)
+                call.resolve([
+                    "ok": true,
+                    "active": false,
+                    "metalReady": metalView.isMetalReady,
+                    "currentTimeSec": lastTime,
+                    "potentialEdrHeadroom": metrics["potentialEdrHeadroom"] ?? 1.0,
+                    "currentEdrHeadroom": metrics["currentEdrHeadroom"] ?? 1.0
+                ])
+                return
+            }
+            call.resolve([
+                "ok": true,
+                "active": true,
+                "metalReady": metalView.isMetalReady,
+                "currentTimeSec": metalView.currentPlaybackTimeSec(),
+                "potentialEdrHeadroom": metrics["potentialEdrHeadroom"] ?? 1.0,
+                "currentEdrHeadroom": metrics["currentEdrHeadroom"] ?? 1.0
+            ])
+        }
+    }
+
+    @objc func configureNativeHdr3dgs(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled", false)
+        let rawUrl = call.getString("url")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let placementMode = call.getString("placementMode") ?? "full"
+        let envId = call.getString("envId") ?? "alpine_terrace"
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let vc = self.bridge?.viewController as? SpatialBridgeViewController,
+                  let metalView = vc.ensureHdrMetalViewMounted() else {
+                call.resolve([
+                    "ok": false,
+                    "active": false,
+                    "metalReady": false,
+                    "error": "Native HDR Metal view unavailable"
+                ])
+                return
+            }
+
+            self.splatLoadGeneration &+= 1
+            let myGen = self.splatLoadGeneration
+            self.activeSplatDownloadTask?.cancel()
+            self.activeSplatDownloadTask = nil
+
+            if !enabled {
+                metalView.stop3dgs(keepVideoActive: false)
+                if !metalView.isActiveNow() {
+                    vc.setWebViewTransparentForNativeHdr(false)
+                }
+                call.resolve([
+                    "ok": true,
+                    "active": false,
+                    "metalReady": metalView.isMetalReady,
+                    "currentTimeSec": metalView.currentPlaybackTimeSec()
+                ])
+                return
+            }
+
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+            let mountedBelowWebView = (metalView.superview != nil) && (metalView.superview !== vc.webView)
+            let hdrSupported = (metrics["hdrSupported"] as? Bool) ?? false
+            guard mountedBelowWebView && metalView.isMetalReady && hdrSupported else {
+                call.resolve([
+                    "ok": false,
+                    "active": false,
+                    "metalReady": metalView.isMetalReady,
+                    "error": "Native HDR 3DGS unsupported on current display"
+                ])
+                return
+            }
+
+            guard let urlStr = rawUrl, !urlStr.isEmpty, let targetUrl = URL(string: urlStr) else {
+                call.resolve([
+                    "ok": false,
+                    "active": false,
+                    "metalReady": metalView.isMetalReady,
+                    "error": "Invalid 3DGS SPZ URL"
+                ])
+                return
+            }
+
+            // Instant <1ms re-activation if the exact same .spz is already loaded on GPU
+            if let hit = metalView.activateLoaded3dgsIfSameUrl(urlStr, placementMode: placementMode, envId: envId) {
+                vc.setWebViewTransparentForNativeHdr(true)
+                call.resolve([
+                    "ok": true,
+                    "active": true,
+                    "metalReady": true,
+                    "numGaussians": hit.numGaussians,
+                    "loadMs": hit.loadMs,
+                    "sceneHi": Double(hit.sceneHi),
+                    "sceneMid": Double(hit.sceneMid),
+                    "currentTimeSec": metalView.currentPlaybackTimeSec()
+                ])
+                return
+            }
+
+            // Cancel any in-flight unpack from a superseded moment before downloading the new .spz
+            metalView.cancelPending3dgsLoad()
+
+            var req = URLRequest(url: targetUrl)
+            req.httpMethod = "GET"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.httpShouldHandleCookies = false
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            if let cookies = HTTPCookieStorage.shared.cookies(for: targetUrl), !cookies.isEmpty {
+                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+
+            let tStart = CACurrentMediaTime()
+            let session = self.ensureSplatDownloadSessionOnMain()
+            let task = session.dataTask(with: req) { [weak self, weak vc, weak metalView] data, response, error in
+                DispatchQueue.main.async {
+                    guard let self = self, let vc = vc, let metalView = metalView else {
+                        call.resolve([
+                            "ok": false,
+                            "active": false,
+                            "metalReady": false,
+                            "error": "SpatialDisplayPlugin deallocated"
+                        ])
+                        return
+                    }
+                    guard self.splatLoadGeneration == myGen else {
+                        call.resolve([
+                            "ok": false,
+                            "active": false,
+                            "metalReady": metalView.isMetalReady,
+                            "cancelled": true,
+                            "error": "3DGS load superseded"
+                        ])
+                        return
+                    }
+                    self.activeSplatDownloadTask = nil
+
+                    if let err = error {
+                        call.resolve([
+                            "ok": false,
+                            "active": false,
+                            "metalReady": metalView.isMetalReady,
+                            "error": err.localizedDescription
+                        ])
+                        return
+                    }
+                    guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                        let code = (response as? HTTPURLResponse)?.statusCode ?? -1
+                        call.resolve([
+                            "ok": false,
+                            "active": false,
+                            "metalReady": metalView.isMetalReady,
+                            "error": "SPZ download failed with HTTP \(code)"
+                        ])
+                        return
+                    }
+                    guard let spzData = data, !spzData.isEmpty, spzData.count <= 64 * 1024 * 1024 else {
+                        call.resolve([
+                            "ok": false,
+                            "active": false,
+                            "metalReady": metalView.isMetalReady,
+                            "error": "SPZ payload empty or exceeds 64 MB limit"
+                        ])
+                        return
+                    }
+
+                    metalView.configure3dgs(
+                        urlString: urlStr,
+                        data: spzData,
+                        placementMode: placementMode,
+                        envId: envId
+                    ) { [weak self, weak vc, weak metalView] result in
+                        guard let self = self, let vc = vc, let metalView = metalView else {
+                            call.resolve([
+                                "ok": false,
+                                "active": false,
+                                "metalReady": false,
+                                "error": "SpatialDisplayPlugin deallocated"
+                            ])
+                            return
+                        }
+                        guard self.splatLoadGeneration == myGen else {
+                            call.resolve([
+                                "ok": false,
+                                "active": false,
+                                "metalReady": metalView.isMetalReady,
+                                "cancelled": true,
+                                "error": "3DGS load superseded"
+                            ])
+                            return
+                        }
+                        switch result {
+                        case .success(let summary):
+                            vc.setWebViewTransparentForNativeHdr(true)
+                            let totalLoadMs = (CACurrentMediaTime() - tStart) * 1000.0
+                            call.resolve([
+                                "ok": true,
+                                "active": true,
+                                "metalReady": true,
+                                "numGaussians": summary.numGaussians,
+                                "loadMs": totalLoadMs,
+                                "sceneHi": Double(summary.sceneHi),
+                                "sceneMid": Double(summary.sceneMid),
+                                "currentTimeSec": metalView.currentPlaybackTimeSec()
+                            ])
+                        case .failure(let err):
+                            call.resolve([
+                                "ok": false,
+                                "active": false,
+                                "metalReady": metalView.isMetalReady,
+                                "error": err.localizedDescription
+                            ])
+                        }
+                    }
+                }
+            }
+            self.activeSplatDownloadTask = task
+            task.resume()
+        }
+    }
+
+    @objc func updateNativeHdrFrame(_ call: CAPPluginCall) {
+        let stateObj = call.getObject("state")
+        let playing = call.getBool("playing")
+        let seekSec = call.getDouble("seekSec")
+        let muted = call.getBool("muted")
+        let volume = call.getFloat("volume")
+
+        DispatchQueue.main.async { [weak self] in
+            guard let vc = self?.bridge?.viewController as? SpatialBridgeViewController,
+                  let metalView = vc.hdrMetalView else {
+                call.resolve(["ok": false])
+                return
+            }
+            if let st = stateObj {
+                metalView.updateFrameState(st)
+            }
+            if playing != nil || seekSec != nil || muted != nil || volume != nil {
+                metalView.updatePlayback(playing: playing, seekSec: seekSec, muted: muted, volume: volume)
+            }
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func getNativeHdrTime(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let vc = self.bridge?.viewController as? SpatialBridgeViewController,
+                  let metalView = vc.hdrMetalView else {
+                call.resolve(["ok": false, "currentTimeSec": 0.0])
+                return
+            }
+            let screen = self.activeScreenOnMain()
+            var curHeadroom = 1.0
+            if #available(iOS 16.0, *) {
+                curHeadroom = Double(screen.currentEDRHeadroom)
+            }
+            call.resolve([
+                "ok": true,
+                "currentTimeSec": metalView.currentPlaybackTimeSec(),
+                "currentEdrHeadroom": curHeadroom,
+                "screenBrightness": Double(screen.brightness),
+                "effectiveEdrCap": Double(metalView.currentEffectiveEdrCap()),
+                "playerFailed": metalView.isPlayerFailed(),
+                "hasFrame": metalView.hasActiveFrame(),
+                "renderMode": metalView.currentRenderModeName(),
+                "splatCount": metalView.currentSplatCount()
+            ])
+        }
+    }
+
+    @objc func setImmersiveMode(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled", true)
+        let lockLandscape = call.getBool("lockLandscape", true)
+        let keepScreenOn = call.getBool("keepScreenOn", true)
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false, "immersive": false])
+                return
+            }
+            (self.bridge?.viewController as? SpatialBridgeViewController)?.applyImmersiveMode(
+                enabled: enabled,
+                lockLandscape: lockLandscape,
+                keepScreenOn: keepScreenOn
+            )
+            UIApplication.shared.isIdleTimerDisabled = keepScreenOn || enabled
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: enabled)
+            call.resolve(metrics)
+        }
+    }
+
+    @objc func getDisplayMetrics(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false])
+                return
+            }
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+            call.resolve(metrics)
+        }
+    }
+
+    @objc func configureRemoteServer(_ call: CAPPluginCall) {
+        let rawUrl = call.getString("url")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let explicitToken = call.getString("token")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        guard !rawUrl.isEmpty,
+              let components = URLComponents(string: rawUrl),
+              let rawScheme = components.scheme?.lowercased(),
+              (rawScheme == "http" || rawScheme == "https"),
+              let rawHost = components.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawHost.isEmpty else {
+            call.reject("Invalid remote server url: \(rawUrl)")
+            return
+        }
+
+        let hostPart = (rawHost.contains(":") && !rawHost.hasPrefix("[")) ? "[\(rawHost)]" : rawHost
+        let portPart = components.port.map { ":\($0)" } ?? ""
+        let remoteOrigin = "\(rawScheme)://\(hostPart)\(portPart)"
+
+        let queryToken = components.queryItems?
+            .first(where: { $0.name == "k" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let token = !explicitToken.isEmpty ? explicitToken : queryToken
+        let isRemote = !SpatialPosePlugin.isPrivateLanHost(rawHost)
+
+        let authCookie: HTTPCookie?
+        if !token.isEmpty {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .domain: rawHost,
+                .path: "/",
+                .name: "cfk",
+                .value: token,
+                .maximumAge: String(30 * 24 * 3600),
+                .expires: Date(timeIntervalSinceNow: 30 * 24 * 3600)
+            ]
+            if rawScheme == "https" {
+                props[.secure] = "TRUE"
+            }
+            authCookie = HTTPCookie(properties: props)
+            if let cookie = authCookie {
+                HTTPCookieStorage.shared.setCookie(cookie)
+            }
+        } else {
+            authCookie = nil
+        }
+
+        proxyControlQueue.async { [weak self] in
+            guard let self = self else {
+                call.reject("SpatialDisplayPlugin deallocated")
+                return
+            }
+
+            let port: UInt16
+            do {
+                port = try self.remoteProxy.configure(
+                    remoteOrigin: remoteOrigin,
+                    token: token,
+                    isRemote: isRemote
+                )
+            } catch {
+                call.reject("Failed to start local loopback proxy: \(error.localizedDescription)")
+                return
+            }
+
+            let payload: [String: Any] = [
+                "ok": true,
+                "proxyBaseUrl": "http://127.0.0.1:\(port)",
+                "proxyPort": Int(port),
+                "remoteOrigin": remoteOrigin,
+                "hasToken": !token.isEmpty,
+                "isRemote": isRemote
+            ]
+
+            guard let cookie = authCookie else {
+                call.resolve(payload)
+                return
+            }
+
+            DispatchQueue.main.async {
+                WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) {
+                    call.resolve(payload)
+                }
+            }
+        }
+    }
+
+    @objc func getRemoteServerStatus(_ call: CAPPluginCall) {
+        let status = remoteProxy.currentStatus()
+        call.resolve([
+            "ok": true,
+            "configured": status.configured,
+            "proxyBaseUrl": status.proxyBaseUrl,
+            "proxyPort": Int(status.proxyPort),
+            "remoteOrigin": status.remoteOrigin,
+            "hasToken": status.hasToken,
+            "isRemote": status.isRemote
+        ])
+    }
+}
+
+// MARK: - Native Loopback Streaming HTTP Proxy (127.0.0.1)
+
+private final class ListenerStartLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var signaled: Bool = false
+    private var boundPort: UInt16 = 0
+    private var startupError: Error? = nil
+
+    func complete(port: UInt16, error: Error?) {
+        lock.lock()
+        let shouldSignal = !signaled
+        if shouldSignal {
+            signaled = true
+            boundPort = port
+            startupError = error
+        }
+        lock.unlock()
+        if shouldSignal {
+            sem.signal()
+        }
+    }
+
+    func wait(timeoutSeconds: Double) -> (timedOut: Bool, port: UInt16, error: Error?) {
+        let res = sem.wait(timeout: .now() + timeoutSeconds)
+        lock.lock()
+        let port = boundPort
+        let err = startupError
+        lock.unlock()
+        return (res == .timedOut, port, err)
+    }
+}
+
+private final class ProxyMediaRamCache: @unchecked Sendable {
+    struct Entry: Sendable {
+        let data: Data
+        let contentType: String
+    }
+
+    static let maxEntryBytes: Int = 64 * 1024 * 1024
+    static let maxTotalBytes: Int = 96 * 1024 * 1024
+    private static let cacheableExts: Set<String> = [
+        "mp4", "m4v", "spz", "ply", "splat", "jpg", "jpeg", "png", "webp"
+    ]
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var lruOrder: [String] = []
+    private var totalBytes: Int = 0
+    private var generation: UInt64 = 0
+    private var nextPrefetchToken: UInt64 = 0
+    private var inFlightTasks: [String: (token: UInt64, task: URLSessionDataTask)] = [:]
+
+    static func isCacheablePath(_ normalizedTarget: String) -> Bool {
+        let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalizedTarget
+        let ext = (pathOnly as NSString).pathExtension.lowercased()
+        return cacheableExts.contains(ext)
+    }
+
+    static func cacheKey(origin: String, normalizedTarget: String) -> String {
+        let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalizedTarget
+        return origin + pathOnly
+    }
+
+    func currentGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func get(_ key: String) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[key] else { return nil }
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+            lruOrder.append(key)
+        }
+        return entry
+    }
+
+    func put(_ key: String, data: Data, contentType: String, expectedGeneration: UInt64? = nil) {
+        guard !data.isEmpty, data.count <= ProxyMediaRamCache.maxEntryBytes else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if let exp = expectedGeneration, exp != generation {
+            return
+        }
+        if let old = entries[key] {
+            totalBytes = max(0, totalBytes - old.data.count)
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+            }
+        }
+        while totalBytes + data.count > ProxyMediaRamCache.maxTotalBytes, !lruOrder.isEmpty {
+            let evictKey = lruOrder.removeFirst()
+            if let removed = entries.removeValue(forKey: evictKey) {
+                totalBytes = max(0, totalBytes - removed.data.count)
+            }
+        }
+        entries[key] = Entry(data: data, contentType: contentType)
+        lruOrder.append(key)
+        totalBytes += data.count
+    }
+
+    func clear() {
+        lock.lock()
+        generation &+= 1
+        entries.removeAll()
+        lruOrder.removeAll()
+        totalBytes = 0
+        let tasksToCancel = inFlightTasks.values.map { $0.task }
+        inFlightTasks.removeAll()
+        lock.unlock()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
+    }
+
+    func prefetchInBackgroundIfNeeded(
+        key: String,
+        url: URL,
+        token: String,
+        session: URLSession
+    ) {
+        lock.lock()
+        if entries[key] != nil || inFlightTasks[key] != nil {
+            lock.unlock()
+            return
+        }
+        let gen = generation
+        nextPrefetchToken &+= 1
+        let pfToken = nextPrefetchToken
+        lock.unlock()
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.httpShouldHandleCookies = false
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if !token.isEmpty {
+            req.setValue("cfk=\(token)", forHTTPHeaderField: "Cookie")
+        }
+
+        let task = session.dataTask(with: req) { [weak self] data, response, error in
+            guard let self = self else { return }
+            defer {
+                self.lock.lock()
+                if self.inFlightTasks[key]?.token == pfToken {
+                    self.inFlightTasks.removeValue(forKey: key)
+                }
+                self.lock.unlock()
+            }
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  !data.isEmpty,
+                  data.count <= ProxyMediaRamCache.maxEntryBytes else {
+                return
+            }
+            let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
+            self.put(key, data: data, contentType: ctype, expectedGeneration: gen)
+        }
+
+        lock.lock()
+        if generation != gen || entries[key] != nil || inFlightTasks[key] != nil {
+            lock.unlock()
+            return
+        }
+        inFlightTasks[key] = (token: pfToken, task: task)
+        lock.unlock()
+
+        task.resume()
+    }
+}
+
+private final class ProxyPrefetchSessionDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           SpatialPosePlugin.isPrivateLanHost(challenge.protectionSpace.host),
+           let serverTrust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
+private final class SpatialRemoteProxy: @unchecked Sendable {
+
+    struct TargetConfig: Sendable {
+        let remoteOrigin: String
+        let remoteHost: String
+        let token: String
+        let isRemote: Bool
+    }
+
+    struct StatusSnapshot: Sendable {
+        let configured: Bool
+        let proxyBaseUrl: String
+        let proxyPort: UInt16
+        let remoteOrigin: String
+        let hasToken: Bool
+        let isRemote: Bool
+    }
+
+    private let stateLock = NSLock()
+    private var listener: NWListener?
+    private var proxyPort: UInt16 = 0
+    private var targetConfig: TargetConfig?
+    private var nextConnId: Int64 = 0
+    private var activeConnections: [Int64: ProxyConnectionHandler] = [:]
+
+    private let listenerQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.remoteproxy.listener",
+        qos: .userInitiated
+    )
+
+    private let sessionDelegate: RemoteProxySessionDelegate
+    private let urlSession: URLSession
+    private let prefetchDelegate: ProxyPrefetchSessionDelegate
+    private let prefetchSession: URLSession
+    private let mediaCache = ProxyMediaRamCache()
+    private var memoryWarningObserver: NSObjectProtocol? = nil
+
+    init() {
+        let delegate = RemoteProxySessionDelegate()
+        let delegateQueue = OperationQueue()
+        delegateQueue.name = "com.antigravity.spatialplayer.remoteproxy.urlsession"
+        delegateQueue.maxConcurrentOperationCount = 4
+        delegateQueue.qualityOfService = .userInitiated
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 30.0
+        cfg.timeoutIntervalForResource = 600.0
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+
+        let pfDelegate = ProxyPrefetchSessionDelegate()
+        let pfCfg = URLSessionConfiguration.ephemeral
+        pfCfg.timeoutIntervalForRequest = 30.0
+        pfCfg.timeoutIntervalForResource = 120.0
+        pfCfg.httpShouldSetCookies = false
+        pfCfg.httpCookieAcceptPolicy = .never
+        pfCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        pfCfg.urlCache = nil
+
+        self.sessionDelegate = delegate
+        self.urlSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: delegateQueue)
+        self.prefetchDelegate = pfDelegate
+        self.prefetchSession = URLSession(configuration: pfCfg, delegate: pfDelegate, delegateQueue: nil)
+        self.memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.mediaCache.clear()
+        }
+    }
+
+    deinit {
+        shutdown()
+    }
+
+    func configure(remoteOrigin: String, token: String, isRemote: Bool) throws -> UInt16 {
+        let host = URLComponents(string: remoteOrigin)?.host?.lowercased() ?? ""
+        let newTarget = TargetConfig(
+            remoteOrigin: remoteOrigin,
+            remoteHost: host,
+            token: token,
+            isRemote: isRemote
+        )
+
+        stateLock.lock()
+        let originChanged = (targetConfig?.remoteOrigin != newTarget.remoteOrigin)
+        targetConfig = newTarget
+        if listener != nil && proxyPort > 0 {
+            let existingPort = proxyPort
+            stateLock.unlock()
+            if originChanged {
+                mediaCache.clear()
+            }
+            return existingPort
+        }
+        stateLock.unlock()
+        if originChanged {
+            mediaCache.clear()
+        }
+
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(IPv4Address.loopback), port: .any)
+
+        let newListener = try NWListener(using: params)
+        let latch = ListenerStartLatch()
+
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            switch state {
+            case .ready:
+                let p = newListener?.port?.rawValue ?? 0
+                if p > 0 {
+                    latch.complete(port: p, error: nil)
+                } else {
+                    latch.complete(
+                        port: 0,
+                        error: NSError(
+                            domain: "SpatialRemoteProxy",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "NWListener ready without assigned port"]
+                        )
+                    )
+                }
+            case .failed(let err):
+                latch.complete(port: 0, error: err)
+                if let self = self, let failedListener = newListener {
+                    self.clearListenerIfCurrent(failedListener)
+                }
+            case .cancelled:
+                latch.complete(
+                    port: 0,
+                    error: NSError(
+                        domain: "SpatialRemoteProxy",
+                        code: -2,
+                        userInfo: [NSLocalizedDescriptionKey: "NWListener cancelled before ready"]
+                    )
+                )
+                if let self = self, let cancelledListener = newListener {
+                    self.clearListenerIfCurrent(cancelledListener)
+                }
+            default:
+                break
+            }
+        }
+
+        newListener.newConnectionHandler = { [weak self] connection in
+            self?.acceptConnection(connection)
+        }
+
+        newListener.start(queue: listenerQueue)
+
+        let outcome = latch.wait(timeoutSeconds: 3.0)
+        if outcome.timedOut {
+            newListener.cancel()
+            throw NSError(
+                domain: "SpatialRemoteProxy",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for 127.0.0.1 proxy listener"]
+            )
+        }
+
+        if let err = outcome.error {
+            newListener.cancel()
+            throw err
+        }
+
+        let boundPort = outcome.port
+        guard boundPort > 0 else {
+            newListener.cancel()
+            throw NSError(
+                domain: "SpatialRemoteProxy",
+                code: -4,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid proxy port"]
+            )
+        }
+
+        stateLock.lock()
+        let prior = listener
+        listener = newListener
+        proxyPort = boundPort
+        stateLock.unlock()
+        prior?.cancel()
+
+        return boundPort
+    }
+
+    func currentStatus() -> StatusSnapshot {
+        stateLock.lock()
+        let port = proxyPort
+        let cfg = targetConfig
+        let alive = (listener != nil && port > 0)
+        stateLock.unlock()
+
+        let configured = alive && cfg != nil
+        let proxyBaseUrl = configured ? "http://127.0.0.1:\(port)" : ""
+        return StatusSnapshot(
+            configured: configured,
+            proxyBaseUrl: proxyBaseUrl,
+            proxyPort: configured ? port : 0,
+            remoteOrigin: cfg?.remoteOrigin ?? "",
+            hasToken: !(cfg?.token.isEmpty ?? true),
+            isRemote: cfg?.isRemote ?? false
+        )
+    }
+
+    func currentTarget() -> TargetConfig? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return targetConfig
+    }
+
+    func shutdown() {
+        stateLock.lock()
+        let currentListener = listener
+        listener = nil
+        proxyPort = 0
+        let conns = Array(activeConnections.values)
+        activeConnections.removeAll()
+        let memObserver = memoryWarningObserver
+        memoryWarningObserver = nil
+        stateLock.unlock()
+
+        if let obs = memObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        currentListener?.cancel()
+        for conn in conns {
+            conn.cancelFromOwner()
+        }
+        sessionDelegate.cancelAll()
+        mediaCache.clear()
+        urlSession.invalidateAndCancel()
+        prefetchSession.invalidateAndCancel()
+    }
+
+    private func clearListenerIfCurrent(_ candidate: NWListener) {
+        stateLock.lock()
+        if listener === candidate {
+            listener = nil
+            proxyPort = 0
+        }
+        stateLock.unlock()
+    }
+
+    private func acceptConnection(_ connection: NWConnection) {
+        stateLock.lock()
+        nextConnId &+= 1
+        let connId = nextConnId
+        let handler = ProxyConnectionHandler(
+            id: connId,
+            connection: connection,
+            urlSession: urlSession,
+            prefetchSession: prefetchSession,
+            sessionDelegate: sessionDelegate,
+            mediaCache: mediaCache,
+            targetProvider: { [weak self] in self?.currentTarget() },
+            onFinished: { [weak self] finishedId in
+                self?.removeConnection(id: finishedId)
+            }
+        )
+        activeConnections[connId] = handler
+        stateLock.unlock()
+
+        handler.start()
+    }
+
+    private func removeConnection(id: Int64) {
+        stateLock.lock()
+        activeConnections.removeValue(forKey: id)
+        stateLock.unlock()
+    }
+}
+
+private final class RemoteProxySessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var transfers: [Int: ProxyConnectionHandler] = [:]
+
+    func register(taskId: Int, handler: ProxyConnectionHandler) {
+        lock.lock()
+        transfers[taskId] = handler
+        lock.unlock()
+    }
+
+    func unregister(taskId: Int) {
+        lock.lock()
+        transfers.removeValue(forKey: taskId)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        transfers.removeAll()
+        lock.unlock()
+    }
+
+    private func lookup(taskId: Int) -> ProxyConnectionHandler? {
+        lock.lock()
+        defer { lock.unlock() }
+        return transfers[taskId]
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           SpatialPosePlugin.isPrivateLanHost(challenge.protectionSpace.host),
+           let serverTrust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let handler = lookup(taskId: task.taskIdentifier) else {
+            completionHandler(nil)
+            return
+        }
+        var mutableReq = request
+        mutableReq.httpShouldHandleCookies = false
+        mutableReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if let redirectedHost = mutableReq.url?.host?.lowercased(),
+           let cookieVal = handler.authCookieHeader(forHost: redirectedHost) {
+            mutableReq.setValue(cookieVal, forHTTPHeaderField: "Cookie")
+        }
+        completionHandler(mutableReq)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let handler = lookup(taskId: dataTask.taskIdentifier) else {
+            completionHandler(.cancel)
+            return
+        }
+        handler.handleUpstreamResponse(response)
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty, let handler = lookup(taskId: dataTask.taskIdentifier) else {
+            return
+        }
+        handler.handleUpstreamData(data, task: dataTask)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let handler = transfers.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        handler?.handleUpstreamComplete(error: error)
+    }
+}
+
+private final class ProxyConnectionHandler: @unchecked Sendable {
+
+    private static let headerTerminator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
+    private static let maxHeaderBytes = 64 * 1024
+    private static let maxBodyBytes = 16 * 1024 * 1024
+    private static let backpressureHighWater = 4 * 1024 * 1024
+    private static let backpressureLowWater = 1 * 1024 * 1024
+    private static let cachedStreamChunkBytes = 256 * 1024
+
+    private static let forwardedRequestHeaders: [(lower: String, canonical: String)] = [
+        ("range", "Range"),
+        ("content-type", "Content-Type"),
+        ("accept", "Accept"),
+        ("cache-control", "Cache-Control"),
+        ("if-none-match", "If-None-Match"),
+        ("if-modified-since", "If-Modified-Since")
+    ]
+
+    private static let forwardedResponseHeaders: [(lower: String, canonical: String)] = [
+        ("content-type", "Content-Type"),
+        ("content-length", "Content-Length"),
+        ("content-range", "Content-Range"),
+        ("accept-ranges", "Accept-Ranges"),
+        ("cache-control", "Cache-Control"),
+        ("etag", "ETag"),
+        ("last-modified", "Last-Modified"),
+        ("x-bg-mesh-source", "X-Bg-Mesh-Source")
+    ]
+
+    let id: Int64
+    private let connection: NWConnection
+    private let urlSession: URLSession
+    private let prefetchSession: URLSession
+    private let sessionDelegate: RemoteProxySessionDelegate
+    private let mediaCache: ProxyMediaRamCache
+    private let targetProvider: () -> SpatialRemoteProxy.TargetConfig?
+    private let onFinished: (Int64) -> Void
+
+    private let connQueue: DispatchQueue
+    private let flowLock = NSLock()
+
+    // Protected by connQueue
+    private var requestBuffer = Data()
+    private var parsedHeaderEndOffset: Int? = nil
+    private var parsedMethod: String = ""
+    private var parsedTarget: String = ""
+    private var parsedHeaders: [String: String] = [:]
+    private var expectedBodyLength: Int = 0
+    private var requestDispatched: Bool = false
+    private var headersSent: Bool = false
+    private var closed: Bool = false
+
+    // Protected by flowLock
+    private var activeTask: URLSessionDataTask? = nil
+    private var activeTargetHost: String = ""
+    private var activeToken: String = ""
+    private var isHeadRequest: Bool = false
+    private var pendingWriteBytes: Int = 0
+    private var taskSuspended: Bool = false
+    private var transferCancelled: Bool = false
+    private var pendingCacheKey: String? = nil
+    private var pendingCacheGeneration: UInt64 = 0
+    private var pendingCacheContentType: String = "application/octet-stream"
+    private var pendingCacheStatusOk: Bool = false
+    private var pendingCacheBuffer: Data? = nil
+
+    init(
+        id: Int64,
+        connection: NWConnection,
+        urlSession: URLSession,
+        prefetchSession: URLSession,
+        sessionDelegate: RemoteProxySessionDelegate,
+        mediaCache: ProxyMediaRamCache,
+        targetProvider: @escaping () -> SpatialRemoteProxy.TargetConfig?,
+        onFinished: @escaping (Int64) -> Void
+    ) {
+        self.id = id
+        self.connection = connection
+        self.urlSession = urlSession
+        self.prefetchSession = prefetchSession
+        self.sessionDelegate = sessionDelegate
+        self.mediaCache = mediaCache
+        self.targetProvider = targetProvider
+        self.onFinished = onFinished
+        self.connQueue = DispatchQueue(
+            label: "com.antigravity.spatialplayer.remoteproxy.conn.\(id)",
+            qos: .userInitiated
+        )
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.receiveNextChunk()
+            case .failed, .cancelled:
+                self?.closeAndCleanup()
+            default:
+                break
+            }
+        }
+        connection.start(queue: connQueue)
+    }
+
+    func cancelFromOwner() {
+        connQueue.async { [weak self] in
+            self?.closeAndCleanup()
+        }
+    }
+
+    func authCookieHeader(forHost host: String) -> String? {
+        flowLock.lock()
+        let token = activeToken
+        let expectedHost = activeTargetHost
+        flowLock.unlock()
+        guard !token.isEmpty, !expectedHost.isEmpty, host == expectedHost else {
+            return nil
+        }
+        return "cfk=\(token)"
+    }
+
+    // MARK: - HTTP/1.1 Request Reading (connQueue)
+
+    private func receiveNextChunk() {
+        guard !closed, !requestDispatched else { return }
+
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self = self, !self.closed, !self.requestDispatched else { return }
+
+            if let data = data, !data.isEmpty {
+                self.requestBuffer.append(data)
+            }
+
+            if self.parsedHeaderEndOffset == nil {
+                if let range = self.requestBuffer.range(of: ProxyConnectionHandler.headerTerminator) {
+                    let headerData = self.requestBuffer.subdata(in: 0..<range.lowerBound)
+                    self.parsedHeaderEndOffset = range.upperBound
+
+                    guard self.parseRequestHeaders(headerData) else {
+                        self.sendSimpleJsonError(statusCode: 400, message: "Malformed HTTP request")
+                        return
+                    }
+
+                    if self.expectedBodyLength > ProxyConnectionHandler.maxBodyBytes {
+                        self.sendSimpleJsonError(statusCode: 413, message: "Request body exceeds 16 MB limit")
+                        return
+                    }
+
+                    if self.parsedHeaders["expect"]?.lowercased() == "100-continue" {
+                        let cont = Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)
+                        self.connection.send(
+                            content: cont,
+                            contentContext: .defaultMessage,
+                            isComplete: true,
+                            completion: .contentProcessed { _ in }
+                        )
+                    }
+                } else {
+                    if self.requestBuffer.count > ProxyConnectionHandler.maxHeaderBytes {
+                        self.sendSimpleJsonError(statusCode: 431, message: "Request headers too large")
+                        return
+                    }
+                    if isComplete || error != nil {
+                        self.closeAndCleanup()
+                        return
+                    }
+                    self.receiveNextChunk()
+                    return
+                }
+            }
+
+            guard let bodyStart = self.parsedHeaderEndOffset else { return }
+            let availableBodyBytes = self.requestBuffer.count - bodyStart
+            if availableBodyBytes < self.expectedBodyLength {
+                if isComplete || error != nil {
+                    self.sendSimpleJsonError(statusCode: 400, message: "Incomplete HTTP request body")
+                    return
+                }
+                self.receiveNextChunk()
+                return
+            }
+
+            let bodyData: Data?
+            if self.expectedBodyLength > 0 {
+                bodyData = self.requestBuffer.subdata(in: bodyStart..<(bodyStart + self.expectedBodyLength))
+            } else {
+                bodyData = nil
+            }
+            self.requestBuffer.removeAll(keepingCapacity: false)
+            self.requestDispatched = true
+
+            self.dispatchParsedRequest(
+                method: self.parsedMethod,
+                target: self.parsedTarget,
+                headers: self.parsedHeaders,
+                body: bodyData
+            )
+        }
+    }
+
+    private func parseRequestHeaders(_ headerData: Data) -> Bool {
+        let headerStr = String(data: headerData, encoding: .utf8)
+            ?? String(data: headerData, encoding: .isoLatin1)
+        guard let text = headerStr, !text.isEmpty else { return false }
+
+        let lines = text.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first, !requestLine.isEmpty else { return false }
+
+        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
+        guard parts.count >= 2 else { return false }
+
+        parsedMethod = String(parts[0]).uppercased()
+        parsedTarget = String(parts[1])
+
+        var headerMap: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let colonIdx = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colonIdx].trimmingCharacters(in: .whitespaces).lowercased()
+            let val = line[line.index(after: colonIdx)...].trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty {
+                headerMap[key] = val
+            }
+        }
+        parsedHeaders = headerMap
+
+        if let lenStr = headerMap["content-length"] {
+            guard let parsedLen = Int(lenStr), parsedLen >= 0 else {
+                return false
+            }
+            expectedBodyLength = parsedLen
+        } else {
+            expectedBodyLength = 0
+        }
+        return true
+    }
+
+    // MARK: - Upstream Forwarding (connQueue)
+
+    private func dispatchParsedRequest(
+        method: String,
+        target: String,
+        headers: [String: String],
+        body: Data?
+    ) {
+        if method == "OPTIONS" {
+            let requestedHeaders = headers["access-control-request-headers"]
+                .map { ProxyConnectionHandler.sanitizeHeaderValue($0) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+                ?? "Content-Type, Range, Authorization, Accept, Origin, Cache-Control"
+            let resp = [
+                "HTTP/1.1 204 No Content",
+                "Access-Control-Allow-Origin: *",
+                "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS",
+                "Access-Control-Allow-Headers: \(requestedHeaders)",
+                "Access-Control-Max-Age: 86400",
+                "Content-Length: 0",
+                "Connection: close",
+                "",
+                ""
+            ].joined(separator: "\r\n")
+            headersSent = true
+            sendFinalResponseAndClose(Data(resp.utf8))
+            return
+        }
+
+        guard method == "GET" || method == "HEAD" || method == "POST" else {
+            sendSimpleJsonError(statusCode: 405, message: "Method not allowed: \(method)")
+            return
+        }
+
+        guard let targetCfg = targetProvider(), !targetCfg.remoteOrigin.isEmpty else {
+            sendSimpleJsonError(statusCode: 503, message: "Remote server not configured")
+            return
+        }
+
+        let normalizedTarget: String
+        if target.hasPrefix("/") {
+            normalizedTarget = target
+        } else if let absComps = URLComponents(string: target), absComps.scheme != nil {
+            let path = absComps.percentEncodedPath.isEmpty ? "/" : absComps.percentEncodedPath
+            let query = absComps.percentEncodedQuery.map { "?\($0)" } ?? ""
+            normalizedTarget = path + query
+        } else {
+            normalizedTarget = "/" + target
+        }
+
+        let fullUrlStr = targetCfg.remoteOrigin + normalizedTarget
+        guard let upstreamUrl = URL(string: fullUrlStr) else {
+            sendSimpleJsonError(statusCode: 400, message: "Invalid upstream request target")
+            return
+        }
+
+        // 0ms local RAM media cache for MP4/SPZ/JPG assets (eliminates iOS AVPlayer loop stalls over Tunnel
+        // without needing WKWebView blob: URLs!)
+        let isCacheable = (method == "GET" || method == "HEAD") && ProxyMediaRamCache.isCacheablePath(normalizedTarget)
+        let cacheKey = isCacheable ? ProxyMediaRamCache.cacheKey(origin: targetCfg.remoteOrigin, normalizedTarget: normalizedTarget) : nil
+        if let key = cacheKey, let cached = mediaCache.get(key) {
+            serveCachedMedia(entry: cached, method: method, rangeHeader: headers["range"])
+            return
+        }
+
+        var req = URLRequest(url: upstreamUrl)
+        req.httpMethod = method
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.httpShouldHandleCookies = false
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if method == "POST", let body = body {
+            req.httpBody = body
+        }
+
+        for entry in ProxyConnectionHandler.forwardedRequestHeaders {
+            if let value = headers[entry.lower], !value.isEmpty {
+                req.setValue(value, forHTTPHeaderField: entry.canonical)
+            }
+        }
+
+        if !targetCfg.token.isEmpty {
+            req.setValue("cfk=\(targetCfg.token)", forHTTPHeaderField: "Cookie")
+        }
+
+        let hasRangeReq = !(headers["range"]?.isEmpty ?? true)
+        if let key = cacheKey, method == "GET", hasRangeReq {
+            // Stream the active range request immediately while warming the full asset into local RAM in background
+            mediaCache.prefetchInBackgroundIfNeeded(
+                key: key,
+                url: upstreamUrl,
+                token: targetCfg.token,
+                session: prefetchSession
+            )
+        }
+
+        let task = urlSession.dataTask(with: req)
+        let cacheGen = (cacheKey != nil && method == "GET" && !hasRangeReq) ? mediaCache.currentGeneration() : 0
+
+        flowLock.lock()
+        guard !transferCancelled else {
+            flowLock.unlock()
+            return
+        }
+        activeTask = task
+        activeTargetHost = targetCfg.remoteHost
+        activeToken = targetCfg.token
+        isHeadRequest = (method == "HEAD")
+        if let key = cacheKey, method == "GET", !hasRangeReq {
+            pendingCacheKey = key
+            pendingCacheGeneration = cacheGen
+            pendingCacheBuffer = Data()
+            pendingCacheStatusOk = false
+        } else {
+            pendingCacheKey = nil
+            pendingCacheGeneration = 0
+            pendingCacheBuffer = nil
+            pendingCacheStatusOk = false
+        }
+        flowLock.unlock()
+
+        sessionDelegate.register(taskId: task.taskIdentifier, handler: self)
+        task.resume()
+    }
+
+    private func serveCachedMedia(entry: ProxyMediaRamCache.Entry, method: String, rangeHeader: String?) {
+        guard !closed else { return }
+        let total = entry.data.count
+        var statusCode = 200
+        var start = 0
+        var end = max(0, total - 1)
+        var contentRangeLine: String? = nil
+
+        if let rawRange = rangeHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+           rawRange.lowercased().hasPrefix("bytes=") {
+            let spec = String(rawRange.dropFirst(6)).split(separator: ",").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
+            let parts = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            if parts.count == 2 {
+                let sStr = parts[0].trimmingCharacters(in: .whitespaces)
+                let eStr = parts[1].trimmingCharacters(in: .whitespaces)
+                var valid = false
+                if sStr.isEmpty {
+                    if let suffixLen = Int(eStr), suffixLen > 0, total > 0 {
+                        start = max(0, total - suffixLen)
+                        end = total - 1
+                        valid = true
+                    }
+                } else if let parsedStart = Int(sStr), parsedStart >= 0, parsedStart < total {
+                    if eStr.isEmpty {
+                        start = parsedStart
+                        end = total - 1
+                        valid = true
+                    } else if let parsedEnd = Int(eStr), parsedEnd >= parsedStart {
+                        start = parsedStart
+                        end = min(parsedEnd, total - 1)
+                        valid = true
+                    }
+                }
+                if valid {
+                    statusCode = 206
+                    contentRangeLine = "Content-Range: bytes \(start)-\(end)/\(total)"
+                } else {
+                    let resp416 = [
+                        "HTTP/1.1 416 Range Not Satisfiable",
+                        "Content-Range: bytes */\(total)",
+                        "Accept-Ranges: bytes",
+                        "Access-Control-Allow-Origin: *",
+                        "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, X-Bg-Mesh-Source",
+                        "Content-Length: 0",
+                        "Connection: close",
+                        "",
+                        ""
+                    ].joined(separator: "\r\n")
+                    headersSent = true
+                    sendFinalResponseAndClose(Data(resp416.utf8))
+                    return
+                }
+            }
+        }
+
+        let sliceLen = total > 0 ? (end - start + 1) : 0
+        var headerLines: [String] = [
+            "HTTP/1.1 \(statusCode) \(ProxyConnectionHandler.httpReasonPhrase(for: statusCode))",
+            "Content-Type: \(ProxyConnectionHandler.sanitizeHeaderValue(entry.contentType))",
+            "Accept-Ranges: bytes",
+            "Content-Length: \(sliceLen)",
+            "Cache-Control: public, max-age=3600",
+            "Access-Control-Allow-Origin: *",
+            "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, X-Bg-Mesh-Source",
+            "Connection: close"
+        ]
+        if let cr = contentRangeLine {
+            headerLines.insert(cr, at: 3)
+        }
+        headerLines.append("")
+        headerLines.append("")
+
+        let headerData = Data(headerLines.joined(separator: "\r\n").utf8)
+        headersSent = true
+        if method == "HEAD" || sliceLen == 0 {
+            sendFinalResponseAndClose(headerData)
+            return
+        }
+        // Stream cached RAM slice in bounded 256 KB chunks sequentially over loopback so we never
+        // allocate a duplicate multi-megabyte buffer per Range request (protects 4 GB iPhone 12 from Jetsam).
+        // NOTE: Every `.defaultMessage` send MUST pass `isComplete: true` so Network.framework completes the
+        // logical message block and never deadlocks the subsequent `.finalMessage` (TCP FIN) send!
+        connection.send(
+            content: headerData,
+            contentContext: .defaultMessage,
+            isComplete: true,
+            completion: .contentProcessed { [weak self] err in
+                guard let self = self else { return }
+                if err != nil || self.closed {
+                    self.closeAndCleanup()
+                    return
+                }
+                self.sendNextCachedChunk(entry: entry, nextOffset: start, endInclusive: end)
+            }
+        )
+    }
+
+    private func sendNextCachedChunk(
+        entry: ProxyMediaRamCache.Entry,
+        nextOffset: Int,
+        endInclusive: Int
+    ) {
+        guard !closed else { return }
+        let remaining = endInclusive - nextOffset + 1
+        guard remaining > 0 else {
+            connection.send(
+                content: nil,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { [weak self] _ in
+                    self?.closeAndCleanup()
+                }
+            )
+            return
+        }
+        let chunkLen = min(ProxyConnectionHandler.cachedStreamChunkBytes, remaining)
+        let chunkEnd = nextOffset + chunkLen
+        let isLast = chunkEnd > endInclusive
+        let baseIdx = entry.data.startIndex
+        let chunk = entry.data.subdata(in: (baseIdx + nextOffset)..<(baseIdx + chunkEnd))
+        connection.send(
+            content: chunk,
+            contentContext: isLast ? .finalMessage : .defaultMessage,
+            isComplete: true,
+            completion: .contentProcessed { [weak self] err in
+                guard let self = self else { return }
+                if err != nil || self.closed || isLast {
+                    self.closeAndCleanup()
+                    return
+                }
+                self.sendNextCachedChunk(entry: entry, nextOffset: chunkEnd, endInclusive: endInclusive)
+            }
+        )
+    }
+
+    // MARK: - Streaming Upstream Response Callbacks (called from URLSession delegate queue)
+
+    func handleUpstreamResponse(_ response: URLResponse) {
+        let statusCode: Int
+        var headerLines: [String] = []
+
+        if let http = response as? HTTPURLResponse {
+            statusCode = http.statusCode
+            headerLines.append("HTTP/1.1 \(statusCode) \(ProxyConnectionHandler.httpReasonPhrase(for: statusCode))")
+
+            var lowerHeaderMap: [String: String] = [:]
+            for (rawKey, rawVal) in http.allHeaderFields {
+                let k = String(describing: rawKey).lowercased()
+                let v = ProxyConnectionHandler.sanitizeHeaderValue(String(describing: rawVal))
+                lowerHeaderMap[k] = v
+            }
+
+            let encoding = lowerHeaderMap["content-encoding"]?.lowercased() ?? ""
+            let isEncodedBody = !encoding.isEmpty && encoding != "identity"
+            let ctype = lowerHeaderMap["content-type"] ?? "application/octet-stream"
+            let contentLen = Int(lowerHeaderMap["content-length"] ?? "") ?? -1
+
+            flowLock.lock()
+            if pendingCacheKey != nil {
+                if statusCode == 200 && (contentLen < 0 || contentLen <= ProxyMediaRamCache.maxEntryBytes) {
+                    pendingCacheStatusOk = true
+                    pendingCacheContentType = ctype
+                } else {
+                    pendingCacheKey = nil
+                    pendingCacheBuffer = nil
+                    pendingCacheStatusOk = false
+                }
+            }
+            flowLock.unlock()
+
+            for entry in ProxyConnectionHandler.forwardedResponseHeaders {
+                if entry.lower == "content-length" && isEncodedBody {
+                    // URLSession transparently decodes compressed bodies; omit compressed Content-Length
+                    // so HTTP/1.1 EOF framing (`Connection: close`) delivers the full decoded payload.
+                    continue
+                }
+                if let val = lowerHeaderMap[entry.lower], !val.isEmpty {
+                    headerLines.append("\(entry.canonical): \(val)")
+                }
+            }
+        } else {
+            statusCode = 200
+            headerLines.append("HTTP/1.1 200 OK")
+        }
+
+        headerLines.append("Access-Control-Allow-Origin: *")
+        headerLines.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, X-Bg-Mesh-Source")
+        headerLines.append("Connection: close")
+        headerLines.append("")
+        headerLines.append("")
+
+        let headerData = Data(headerLines.joined(separator: "\r\n").utf8)
+
+        connQueue.async { [weak self] in
+            guard let self = self, !self.closed else { return }
+            self.headersSent = true
+            self.connection.send(
+                content: headerData,
+                contentContext: .defaultMessage,
+                isComplete: true,
+                completion: .contentProcessed { [weak self] err in
+                    if err != nil {
+                        self?.closeAndCleanup()
+                    }
+                }
+            )
+        }
+    }
+
+    func handleUpstreamData(_ data: Data, task: URLSessionDataTask) {
+        flowLock.lock()
+        if transferCancelled || isHeadRequest {
+            flowLock.unlock()
+            return
+        }
+        if pendingCacheStatusOk, pendingCacheKey != nil, let curCount = pendingCacheBuffer?.count {
+            if curCount + data.count <= ProxyMediaRamCache.maxEntryBytes {
+                pendingCacheBuffer?.append(data)
+            } else {
+                pendingCacheKey = nil
+                pendingCacheBuffer = nil
+                pendingCacheStatusOk = false
+            }
+        }
+        let chunkLen = data.count
+        pendingWriteBytes += chunkLen
+        if pendingWriteBytes >= ProxyConnectionHandler.backpressureHighWater && !taskSuspended {
+            taskSuspended = true
+            task.suspend()
+        }
+        flowLock.unlock()
+
+        connQueue.async { [weak self] in
+            guard let self = self, !self.closed else { return }
+            self.connection.send(
+                content: data,
+                contentContext: .defaultMessage,
+                isComplete: true,
+                completion: .contentProcessed { [weak self] err in
+                    guard let self = self else { return }
+                    if err != nil {
+                        self.closeAndCleanup()
+                        return
+                    }
+                    self.flowLock.lock()
+                    self.pendingWriteBytes = max(0, self.pendingWriteBytes - chunkLen)
+                    if self.taskSuspended
+                        && self.pendingWriteBytes <= ProxyConnectionHandler.backpressureLowWater
+                        && !self.transferCancelled {
+                        self.taskSuspended = false
+                        let resumeTask = self.activeTask
+                        self.flowLock.unlock()
+                        resumeTask?.resume()
+                    } else {
+                        self.flowLock.unlock()
+                    }
+                }
+            )
+        }
+    }
+
+    func handleUpstreamComplete(error: Error?) {
+        flowLock.lock()
+        activeTask = nil
+        taskSuspended = false
+        let commitKey = (error == nil && pendingCacheStatusOk) ? pendingCacheKey : nil
+        let commitGen = pendingCacheGeneration
+        let commitData = (commitKey != nil) ? pendingCacheBuffer : nil
+        let commitType = pendingCacheContentType
+        pendingCacheKey = nil
+        pendingCacheGeneration = 0
+        pendingCacheBuffer = nil
+        pendingCacheStatusOk = false
+        flowLock.unlock()
+
+        if let k = commitKey, let d = commitData, !d.isEmpty {
+            mediaCache.put(k, data: d, contentType: commitType, expectedGeneration: commitGen)
+        }
+
+        connQueue.async { [weak self] in
+            guard let self = self, !self.closed else { return }
+            if let error = error, !self.headersSent {
+                self.sendSimpleJsonError(statusCode: 502, message: error.localizedDescription)
+                return
+            }
+            self.connection.send(
+                content: nil,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { [weak self] _ in
+                    self?.closeAndCleanup()
+                }
+            )
+        }
+    }
+
+    // MARK: - Helpers & Teardown (connQueue)
+
+    private func sendSimpleJsonError(statusCode: Int, message: String) {
+        guard !closed else { return }
+        let bodyObj: [String: Any] = ["ok": false, "error": message]
+        let bodyData = (try? JSONSerialization.data(withJSONObject: bodyObj, options: []))
+            ?? Data("{\"ok\":false,\"error\":\"proxy_error\"}".utf8)
+        let reason = ProxyConnectionHandler.httpReasonPhrase(for: statusCode)
+        let headers = [
+            "HTTP/1.1 \(statusCode) \(reason)",
+            "Content-Type: application/json; charset=utf-8",
+            "Content-Length: \(bodyData.count)",
+            "Access-Control-Allow-Origin: *",
+            "Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges, X-Bg-Mesh-Source",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+
+        var full = Data(headers.utf8)
+        full.append(bodyData)
+        headersSent = true
+        sendFinalResponseAndClose(full)
+    }
+
+    private func sendFinalResponseAndClose(_ data: Data) {
+        guard !closed else { return }
+        connection.send(
+            content: data,
+            contentContext: .finalMessage,
+            isComplete: true,
+            completion: .contentProcessed { [weak self] _ in
+                self?.closeAndCleanup()
+            }
+        )
+    }
+
+    private func closeAndCleanup() {
+        guard !closed else { return }
+        closed = true
+
+        flowLock.lock()
+        transferCancelled = true
+        let taskToCancel = activeTask
+        activeTask = nil
+        taskSuspended = false
+        pendingCacheKey = nil
+        pendingCacheBuffer = nil
+        pendingCacheStatusOk = false
+        flowLock.unlock()
+
+        if let task = taskToCancel {
+            sessionDelegate.unregister(taskId: task.taskIdentifier)
+            task.cancel()
+        }
+
+        connection.stateUpdateHandler = nil
+        connection.cancel()
+        onFinished(id)
+    }
+
+    private static func sanitizeHeaderValue(_ raw: String) -> String {
+        return raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func httpReasonPhrase(for code: Int) -> String {
+        switch code {
+        case 200: return "OK"
+        case 201: return "Created"
+        case 204: return "No Content"
+        case 206: return "Partial Content"
+        case 301: return "Moved Permanently"
+        case 302: return "Found"
+        case 304: return "Not Modified"
+        case 307: return "Temporary Redirect"
+        case 308: return "Permanent Redirect"
+        case 400: return "Bad Request"
+        case 401: return "Unauthorized"
+        case 403: return "Forbidden"
+        case 404: return "Not Found"
+        case 405: return "Method Not Allowed"
+        case 413: return "Payload Too Large"
+        case 416: return "Range Not Satisfiable"
+        case 431: return "Request Header Fields Too Large"
+        case 500: return "Internal Server Error"
+        case 502: return "Bad Gateway"
+        case 503: return "Service Unavailable"
+        case 504: return "Gateway Timeout"
+        default: return "HTTP"
+        }
+    }
+}
