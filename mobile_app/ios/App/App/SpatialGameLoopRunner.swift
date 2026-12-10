@@ -4,16 +4,14 @@ import WebKit
 import Metal
 import Darwin
 
-/**
- * SpatialGameLoopRunner — Firebase Test Lab iOS Game Loop (`firebase-game-loop://`) orchestrator.
- *
- * - Validates staged clips in `Documents/spatial_eval_clips/` strictly against `^(ct_|n3dv_|synth_|bench_)`
- *   (GEMINI.md §0 personal-privacy redline).
- * - Starts `EvalLoopbackClipServer` on 127.0.0.1 and drives all 7 spatial scenarios across each clip
- *   (capturing native Metal PNG frames via `SpatialDisplay.captureEvalFrame` when Metal is active).
- * - Writes `eval_report.json` (`schema: "gcp_real_device_eval/1"`, `platform: "ios"`) + `frames/*.png`
- *   to `Documents/GameLoopResults/`, then opens `firebase-game-loop-complete://` on completion or fast-fail.
- */
+/// SpatialGameLoopRunner — Firebase Test Lab iOS Game Loop (`firebase-game-loop://`) orchestrator.
+///
+/// - Validates staged clips in `Documents/spatial_eval_clips/` strictly against `^(ct_|n3dv_|synth_|bench_)`
+///   (GEMINI.md §0 personal-privacy redline).
+/// - Starts `EvalLoopbackClipServer` on 127.0.0.1 and drives all 7 spatial scenarios across each clip
+///   (capturing native Metal PNG frames via `SpatialDisplay.captureEvalFrame` when Metal is active).
+/// - Writes `eval_report.json` (`schema: "gcp_real_device_eval/1"`, `platform: "ios"`) + `frames/<scenario>.png`
+///   to `Documents/GameLoopResults/`, then opens `firebase-game-loop-complete://` on completion or fast-fail.
 public final class SpatialGameLoopRunner {
 
     public static let shared = SpatialGameLoopRunner()
