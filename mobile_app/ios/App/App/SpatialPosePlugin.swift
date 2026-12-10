@@ -413,6 +413,25 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         let mode = call.getString("mode", "world").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let recordReq = call.getBool("record", false)
 
+        if mode != "replay" && !recordReq {
+            stateLock.lock()
+            let alreadyActiveSameMode = running
+                && activeMode == mode
+                && (((mode == "world" || mode == "face") && arSessionActive)
+                    || (mode == "imu_3dof" && deviceMotion3DofActive))
+            stateLock.unlock()
+            recordLock.lock()
+            let wasRecording = recordingEnabled
+            recordLock.unlock()
+            if alreadyActiveSameMode && !wasRecording {
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshInterfaceOrientationOnMain()
+                }
+                call.resolve(buildStatusDictionary())
+                return
+            }
+        }
+
         stopActiveLoopsForRestart()
 
         stateLock.lock()
@@ -1800,8 +1819,8 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     // MARK: - Native Kernel Direct Control
 
     public func ensureNativeTracking(mode requestedMode: String = "world") {
-        let mode = requestedMode.trimmingCharacters(in: .whitespacesAndNewlines)
-        if mode == "replay" {
+        let mode = requestedMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if mode == "replay" || mode == "manual" {
             return
         }
 
@@ -1898,7 +1917,7 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     }
 
     public func resetNativeTracking(reason: String, mode requestedMode: String? = nil) {
-        let trimmedMode = (requestedMode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMode = (requestedMode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         stateLock.lock()
         let currentMode = activeMode
         let isRunning = running
@@ -1907,7 +1926,7 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         let effectiveMode = trimmedMode.isEmpty ? (currentMode == "idle" ? "world" : currentMode) : trimmedMode
         nativePoseConsumer?.onNativeTrackingReset(reason: reason, mode: effectiveMode)
 
-        if effectiveMode != "replay" && (!isRunning || (trimmedMode != "" && trimmedMode != currentMode)) {
+        if effectiveMode != "replay" && effectiveMode != "manual" && (!isRunning || (trimmedMode != "" && trimmedMode != currentMode)) {
             ensureNativeTracking(mode: effectiveMode)
         }
     }

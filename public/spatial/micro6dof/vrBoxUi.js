@@ -608,6 +608,7 @@ export class Micro6dofVrBoxUi {
     this.poseController = options.poseController || null;
     this.onAction = options.onAction || null;
     this.onCalibChange = options.onCalibChange || null;
+    this.onResetCalib = typeof options.onResetCalib === 'function' ? options.onResetCalib : null;
     this.onServerSave = options.onServerSave || null;
     this.onServerPing = options.onServerPing || null;
     this.onOtaCheck = options.onOtaCheck || null;
@@ -812,7 +813,7 @@ export class Micro6dofVrBoxUi {
     }
   }
 
-  _saveCalib() {
+  _saveCalib(meta = null) {
     const serialized = JSON.stringify(this.calib);
     try {
       if (typeof localStorage !== 'undefined') {
@@ -822,17 +823,17 @@ export class Micro6dofVrBoxUi {
     try {
       globalThis.__QIYU_NATIVE__?.savePref?.(CALIB_STORAGE_KEY, serialized);
     } catch (_) {}
-    if (this.onCalibChange) this.onCalibChange(this.calib);
+    if (this.onCalibChange) this.onCalibChange(this.calib, meta);
   }
 
-  updateCalib(partial, persist = true) {
+  updateCalib(partial, persist = true, meta = null) {
     this.calib = sanitizeVrCalib({ ...this.calib, ...(partial || {}) }, this.calib);
     if (this._syncInputs) this._syncInputs();
     this._lastDrawDrawerSig = '';
     if (persist) {
-      this._saveCalib();
+      this._saveCalib(meta);
     } else if (this.onCalibChange) {
-      this.onCalibChange(this.calib);
+      this.onCalibChange(this.calib, meta);
     }
     return { ...this.calib };
   }
@@ -1129,7 +1130,8 @@ export class Micro6dofVrBoxUi {
     bindClick('btn-calib-reset', () => {
       this.calib = { ...DEFAULT_VR_CALIB };
       syncInputs();
-      this._saveCalib();
+      if (this.onResetCalib) this.onResetCalib();
+      this._saveCalib({ reset: true });
     });
     bindClick('btn-vr-exit', () => this.onAction && this.onAction('exitVr'));
     bindClick('btn-vr-immersive', () => this.onAction && this.onAction('immersive'));
@@ -2638,7 +2640,12 @@ export class Micro6dofVrBoxUi {
         this.applyOpticalPreset(rect.payload, true);
         return;
       case 'resetCalib':
-        this.updateCalib(this.isQiyu ? { ...DEFAULT_VR_CALIB, ...VR_OPTICAL_PRESETS[0].calib } : { ...DEFAULT_VR_CALIB }, true);
+        if (this.onResetCalib) this.onResetCalib();
+        this.updateCalib(
+          this.isQiyu ? { ...DEFAULT_VR_CALIB, ...VR_OPTICAL_PRESETS[0].calib } : { ...DEFAULT_VR_CALIB },
+          true,
+          { reset: true }
+        );
         this.showToast('已恢复默认光学参数');
         return;
       case 'cycleLensMode': {

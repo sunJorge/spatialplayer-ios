@@ -25,6 +25,8 @@ import {
   computeStereoCandB2Pose,
   computeViewingEnvelope,
   computeWindowWorldMetrics,
+  resolveCooptHdrSeed,
+  resolveCooptOpticsDefaults,
   resolveShotAtTime,
   tanhSoftLimit,
 } from './poseEnvelope.js';
@@ -914,7 +916,7 @@ void main() {
   float sx = centerX + warped.x / max(uEyeAspect, 1e-4);
   float sy = 0.5 + warped.y;
   if (sx < 0.0 || sx > 1.0 || sy < 0.0 || sy > 1.0) {
-    outColor = vec4(0.0, 0.0, 0.0, 1.0);
+    outColor = vec4(0.0, 0.0, 0.0, uPreserveAlpha > 0.5 ? 0.0 : 1.0);
     return;
   }
   float edge = smoothstep(0.0, 0.014, sx) * (1.0 - smoothstep(0.986, 1.0, sx))
@@ -1425,15 +1427,22 @@ export class VisionWindowRenderer {
     this.captureMode = Boolean(opts.captureMode);
     this.viewMode = opts.viewMode === 'sbs' ? 'sbs' : 'mono';
     this.vrCalib = { ...DEFAULT_VR_CALIB, ...(opts.vrCalib || {}) };
+    this._vrCalibExplicit = {
+      windowDistM: Boolean(opts.vrCalibExplicit?.windowDistM),
+      windowScale: Boolean(opts.vrCalibExplicit?.windowScale),
+    };
     this.displayMetrics = null;
 
     const isQiyuBoot = Boolean(
       opts.isQiyu || (typeof globalThis !== 'undefined' && globalThis.__QIYU_NATIVE__)
     );
-    const isIosCapNative = Boolean(
-      typeof window !== 'undefined' &&
-      window.Capacitor?.isNativePlatform?.() &&
-      /iPhone|iPad|iPod/i.test(navigator?.userAgent || '')
+    const isNativeOverlayCapable = Boolean(
+      isQiyuBoot ||
+      (typeof window !== 'undefined' && (
+        window.Capacitor?.isNativePlatform?.() ||
+        window.Capacitor?.Plugins?.SpatialDisplay ||
+        /iPhone|iPad|iPod/i.test(navigator?.userAgent || '')
+      ))
     );
     this.renderer = new THREE.WebGLRenderer({
       canvas,
@@ -1444,8 +1453,9 @@ export class VisionWindowRenderer {
       // Only preserve drawing buffer in captureMode (on mobile Adreno/Mali GPUs, preserveDrawingBuffer=true
       // forces a costly full-screen tile resolve/copy every frame and cuts FPS in half!).
       preserveDrawingBuffer: this.captureMode,
-      // Keep alpha channel on iOS native shell so transparent WKWebView can float cleanly over native Metal EDR layer
-      alpha: isIosCapNative && !this.captureMode,
+      // Keep alpha channel on Capacitor/native shells (iOS Metal, Android GLES, Qiyu) so transparent WebView
+      // overlays (`vrBoxUi`) composite cleanly over the opaque native surface without a black backdrop!
+      alpha: isNativeOverlayCapable && !this.captureMode,
       stencil: true,
     });
     this.renderer.toneMapping = THREE.NoToneMapping;
@@ -1488,6 +1498,7 @@ export class VisionWindowRenderer {
     this._nativeHdrMetalActive = false;
     this._nativeHdr3dgsActive = false;
     this._nativePlayerV2Active = false;
+    this._nativeV2OverlayCleared = false;
     this._lastNativeHdrFrameState = null;
     this.hdrEdrPresenter = this.captureMode ? null : new HdrEdrPresenter(canvas);
     this._currentVideoTimeSec = 0;
@@ -2277,13 +2288,37 @@ export class VisionWindowRenderer {
     if (this.viewMode !== next) {
       this.viewMode = next;
       this._lastBufW = 0;
+      this._nativeV2OverlayCleared = false;
       this.syncLayout(true);
     }
     return this.viewMode;
   }
 
-  setVrCalib(calib) {
-    this.vrCalib = { ...this.vrCalib, ...(calib || {}) };
+  setVrCalib(calib, opts = null) {
+    const src = calib && typeof calib === 'object' ? calib : {};
+    const next = { ...this.vrCalib, ...src };
+    if (next.windowDistM === null || next.windowDistM === undefined) {
+      next.windowDistM = DEFAULT_VR_CALIB.windowDistM;
+    }
+    if (next.windowScale === null || next.windowScale === undefined) {
+      next.windowScale = DEFAULT_VR_CALIB.windowScale;
+    }
+    this.vrCalib = next;
+    if (opts && typeof opts === 'object') {
+      if (typeof opts.explicitWindowDist === 'boolean') {
+        this._vrCalibExplicit.windowDistM = opts.explicitWindowDist;
+      }
+      if (typeof opts.explicitWindowScale === 'boolean') {
+        this._vrCalibExplicit.windowScale = opts.explicitWindowScale;
+      }
+    } else if (!('ipdMm' in src)) {
+      if ('windowDistM' in src) {
+        this._vrCalibExplicit.windowDistM = src.windowDistM !== null && src.windowDistM !== undefined;
+      }
+      if ('windowScale' in src) {
+        this._vrCalibExplicit.windowScale = src.windowScale !== null && src.windowScale !== undefined;
+      }
+    }
     this._syncWindowWorldMetrics();
   }
 
@@ -2333,6 +2368,7 @@ export class VisionWindowRenderer {
   setNativePlayerV2Active(active) {
     const next = Boolean(active) && !this.captureMode;
     this._nativePlayerV2Active = next;
+    this._nativeV2OverlayCleared = false;
     if (next && this.hdrEdrPresenter) {
       this.hdrEdrPresenter.setActive(false);
     }
@@ -2341,6 +2377,7 @@ export class VisionWindowRenderer {
         this.renderer.setRenderTarget(null);
         this.renderer.setClearColor(0x000000, 0.0);
         this.renderer.clear(true, true, true);
+        this._nativeV2OverlayCleared = true;
       } catch (_) {}
     }
     this._syncNativeMetalUiAlpha();
@@ -2690,6 +2727,11 @@ export class VisionWindowRenderer {
   setClipMetadataOnly(meta) {
     if (!meta) return;
     this.meta = meta;
+    const hdrSeed = resolveCooptHdrSeed(meta);
+    this._hdrSceneHiSmooth = hdrSeed.sceneHi;
+    this._hdrSceneMidSmooth = hdrSeed.sceneMid;
+    this._hdrSceneMeterInit = false;
+    this._lastHdrMeterMs = 0;
     this.bulletTime.clearCache();
     this.bulletTime.placementMode = meta?.bullet_time?.default_placement_mode === 'scene' ? 'scene' : 'full';
     this._syncWindowWorldMetrics();
@@ -2731,8 +2773,9 @@ export class VisionWindowRenderer {
       deviceTier: this.deviceTier,
     };
     this.ldiMesh = new Ldi3RectilinearMesh(texture, meshCfg);
-    this._hdrSceneHiSmooth = 0.95;
-    this._hdrSceneMidSmooth = 0.22;
+    const hdrSeed = resolveCooptHdrSeed(meta);
+    this._hdrSceneHiSmooth = hdrSeed.sceneHi;
+    this._hdrSceneMidSmooth = hdrSeed.sceneMid;
     this._hdrSceneMeterInit = false;
     this._lastHdrMeterMs = 0;
     this.ldiMesh.setHdrRenderMode(this._hdrRenderMode || 0, this._hdrEdrActive ? this._hdrEdrPeak : 1.0);
@@ -2776,17 +2819,30 @@ export class VisionWindowRenderer {
 
   _syncWindowWorldMetrics() {
     if (!this.meta) return;
+    const cooptOptics = resolveCooptOpticsDefaults(this.meta);
+    const userCustomDist = Boolean(this._vrCalibExplicit?.windowDistM)
+      || (Number.isFinite(this.vrCalib.windowDistM)
+        && Math.abs(this.vrCalib.windowDistM - DEFAULT_VR_CALIB.windowDistM) > 1e-3);
+    const userCustomScale = Boolean(this._vrCalibExplicit?.windowScale)
+      || (Number.isFinite(this.vrCalib.windowScale)
+        && Math.abs(this.vrCalib.windowScale - DEFAULT_VR_CALIB.windowScale) > 1e-3);
+    const effWindowDistM = userCustomDist
+      ? this.vrCalib.windowDistM
+      : (cooptOptics.recommendedWindowDistM ?? this.vrCalib.windowDistM);
+    const effWindowScale = userCustomScale
+      ? this.vrCalib.windowScale
+      : (cooptOptics.recommendedWindowScale ?? this.vrCalib.windowScale);
     // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
     // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
     this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: this.vrCalib.windowDistM,
-      windowScale: this.vrCalib.windowScale,
+      windowDistM: effWindowDistM,
+      windowScale: effWindowScale,
       featherOverride: this.featherOverride,
       immersiveTheater: false,
     });
     const m = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: this.vrCalib.windowDistM,
-      windowScale: this.vrCalib.windowScale,
+      windowDistM: effWindowDistM,
+      windowScale: effWindowScale,
       featherOverride: this.featherOverride,
       immersiveTheater: this.immersiveTheater && !this.captureMode,
     });
@@ -3917,10 +3973,16 @@ export class VisionWindowRenderer {
         macroTravelM: 0.42,
       };
     }
-    const pe = this._computeDirectPortalEye(0, 0, 0, 0, 0, 0, true, 1.0, 1.0, null);
-    const zFgRef = pe.zFg || pe.zPortal;
-    const zSubjectFrontLdi = Math.max(pe.zPortal + 0.025, zFgRef * 0.945);
-    const frontDepthBehindGlassW = Math.max(0.05, Math.min(0.55, (zSubjectFrontLdi - pe.zPortal) * (pe.scaleSz || pe.scaleS)));
+    const cooptOptics = resolveCooptOpticsDefaults(this.meta);
+    let frontDepthBehindGlassW;
+    if (cooptOptics.subjectFrontOffsetM !== null) {
+      frontDepthBehindGlassW = cooptOptics.subjectFrontOffsetM;
+    } else {
+      const pe = this._computeDirectPortalEye(0, 0, 0, 0, 0, 0, true, 1.0, 1.0, null);
+      const zFgRef = pe.zFg || pe.zPortal;
+      const zSubjectFrontLdi = Math.max(pe.zPortal + 0.025, zFgRef * 0.945);
+      frontDepthBehindGlassW = Math.max(0.05, Math.min(0.55, (zSubjectFrontLdi - pe.zPortal) * (pe.scaleSz || pe.scaleS)));
+    }
     return {
       isBullet: false,
       isBulletScene: false,
@@ -3982,6 +4044,12 @@ export class VisionWindowRenderer {
    */
   getSubjectCloseUpLimitM() {
     const info = this._getSubjectFrontWorldZ();
+    if (!info.isBullet) {
+      const cooptOptics = resolveCooptOpticsDefaults(this.meta);
+      if (cooptOptics.subjectCloseUpLimitM !== null) {
+        return Math.max(0.45, +(info.frontWorldZ - cooptOptics.subjectCloseUpLimitM).toFixed(3));
+      }
+    }
     return Math.max(0.85, +(info.frontWorldZ + info.macroTravelM).toFixed(3));
   }
 
@@ -4384,11 +4452,141 @@ export class VisionWindowRenderer {
   }
 
   /**
+   * Lightweight transparent stereo SBS overlay pass for Native Player V2 (iOS Metal / Android GLES):
+   * renders ONLY Apple Vision 3D `vrBoxUi` (`overlayScene`: dock capsule, drawer, gaze reticle)
+   * with exact L/R eye IPD/FOV/lensShift/Brown-Conrady alignment over the opaque native surface.
+   */
+  _renderNativeV2VrOverlay(headPos = [0, 0, 0], headQuat = [0, 0, 0, 1], gazeState = null) {
+    const r = this.renderer;
+    if (!r) return;
+    this.syncLayout(false);
+    this._syncNativeMetalUiAlpha();
+    this._updateCapsuleVisuals(gazeState);
+
+    const hasOverlay = Boolean(this.capsuleMesh.visible || this.drawerMesh.visible || this.reticleMesh.visible);
+    const bufW = this._lastBufW || this.canvas.width || 640;
+    const bufH = this._lastBufH || this.canvas.height || 360;
+    if (!hasOverlay) {
+      if (!this._nativeV2OverlayCleared) {
+        r.setScissorTest(false);
+        r.setRenderTarget(null);
+        r.setViewport(0, 0, bufW, bufH);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this._nativeV2OverlayCleared = true;
+      }
+      return;
+    }
+    this._nativeV2OverlayCleared = false;
+
+    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    this._headQuatScratch.set(
+      Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0,
+      Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0,
+      Number.isFinite(headQuat?.[2]) ? headQuat[2] : 0,
+      Number.isFinite(headQuat?.[3]) ? headQuat[3] : 1
+    ).normalize();
+
+    const ipdM = (this.vrCalib.ipdMm || 63) * 0.001;
+    this._eyeOffScratch.set(0.5 * ipdM, 0, 0).applyQuaternion(this._headQuatScratch);
+    const ox = this._eyeOffScratch.x;
+    const oy = this._eyeOffScratch.y;
+    const oz = this._eyeOffScratch.z;
+
+    const k1 = this.vrCalib.k1 || 0;
+    const k2 = this.vrCalib.k2 || 0;
+    const useDistortion = Math.abs(k1) > 1e-4 || Math.abs(k2) > 1e-4;
+    if (useDistortion) {
+      this._ensureStereoRt(bufW, bufH, false);
+      r.setRenderTarget(this.rtStereo);
+    } else {
+      r.setRenderTarget(null);
+    }
+
+    const halfW = bufW >> 1;
+    const rightW = bufW - halfW;
+    const eyeAspect = Math.max(0.1, halfW / Math.max(1, bufH));
+    const tanHalfFovY = Math.tan(((this.vrCalib.fovDeg || DEFAULT_VR_CALIB.fovDeg) * 0.5) * DEG2RAD);
+    const ndcLensShiftLeft = computeOpticalLensShiftLeft(
+      this.vrCalib.ipdMm,
+      bufW,
+      this._lastDpr || 1,
+      this.vrCalib.lensDistancePx,
+      this.displayMetrics,
+      Boolean(this.vrCalib.lockHalfScreen)
+    );
+    this._lastLensShiftLeft = ndcLensShiftLeft;
+    const distortZoom = useDistortion
+      ? Math.max(1.0, 1.0 + Math.max(0, k1) * 0.85 + Math.max(0, k2) * 0.72)
+      : 1.0;
+    const effTanHalfFovY = tanHalfFovY * distortZoom;
+
+    this._sbsCamL.position.set(hx - ox, hy - oy, hz - oz);
+    this._sbsCamL.quaternion.copy(this._headQuatScratch);
+    this._sbsCamL.updateMatrixWorld(true);
+    this._buildWorldProjection(this._sbsCamL, effTanHalfFovY, eyeAspect, ndcLensShiftLeft, 0.025, false, true);
+
+    this._sbsCamR.position.set(hx + ox, hy + oy, hz + oz);
+    this._sbsCamR.quaternion.copy(this._headQuatScratch);
+    this._sbsCamR.updateMatrixWorld(true);
+    this._buildWorldProjection(this._sbsCamR, effTanHalfFovY, eyeAspect, -ndcLensShiftLeft, 0.025, true, true);
+
+    r.setScissorTest(false);
+    r.setViewport(0, 0, bufW, bufH);
+    r.setClearColor(0x000000, 0.0);
+    r.clear(true, true, true);
+    r.setScissorTest(true);
+
+    r.setViewport(0, 0, halfW, bufH);
+    r.setScissor(0, 0, halfW, bufH);
+    r.render(this.overlayScene, this._sbsCamL);
+
+    r.setViewport(halfW, 0, rightW, bufH);
+    r.setScissor(halfW, 0, rightW, bufH);
+    r.render(this.overlayScene, this._sbsCamR);
+
+    r.setScissorTest(false);
+    if (useDistortion) {
+      const du = this.distortMat.uniforms;
+      const prevPreserve = du.uPreserveAlpha.value;
+      const prevFxaa = du.uFxaa.value;
+      const prevSharpen = du.uSharpen.value;
+      const prevHdrPack = du.uHdrPackHlg.value;
+      try {
+        du.uStereoTex.value = this.rtStereo.texture;
+        du.uK.value.set(k1, k2);
+        du.uLensShiftX.value = ndcLensShiftLeft;
+        du.uEyeAspect.value = eyeAspect;
+        du.uDistortZoom.value = distortZoom;
+        du.uPreserveAlpha.value = 1.0;
+        du.uFxaa.value = 0.0;
+        du.uSharpen.value = 0.0;
+        du.uHdrPackHlg.value = 0.0;
+        r.setRenderTarget(null);
+        r.setViewport(0, 0, bufW, bufH);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, false, false);
+        r.render(this.distortScene, this.quadCam);
+      } finally {
+        du.uPreserveAlpha.value = prevPreserve;
+        du.uFxaa.value = prevFxaa;
+        du.uSharpen.value = prevSharpen;
+        du.uHdrPackHlg.value = prevHdrPack;
+      }
+    }
+  }
+
+  /**
    * Renders full 60fps stereo SBS 3D spatial environment + head-anchored 3D gaze UI even when
    * no video clip is loaded yet, switching clips, or offline — prevents VR headset deadlock!
    */
   renderSbsStandbyFrame(headPos = [0, 0, 0], headQuat = [0, 0, 0, 1], gazeState = null) {
-    if (this._nativePlayerV2Active && !this.captureMode) return;
+    if (this._nativePlayerV2Active && !this.captureMode) {
+      this._renderNativeV2VrOverlay(headPos, headQuat, gazeState);
+      return;
+    }
     this.syncLayout(false);
     const r = this.renderer;
     const bufW = this._lastBufW || this.canvas.width || 640;
@@ -4571,6 +4769,7 @@ export class VisionWindowRenderer {
     const state = this.bulletTime.activateNativeMetalMoment(moment, {
       placementMode: opts.placementMode || 'full',
       usingMobile: Boolean(opts.usingMobile),
+      usingNativeHd: Boolean(opts.usingNativeHd),
       url: opts.url || '',
       winMetrics: btMetrics,
       envId: this.spatialEnv.envId,
@@ -4629,6 +4828,15 @@ export class VisionWindowRenderer {
       this._poseScratchL.vz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
       if (this.hdrEdrPresenter?.isActive?.()) {
         this.hdrEdrPresenter.setActive(false);
+      }
+      if (this.viewMode === 'sbs') {
+        this._renderNativeV2VrOverlay(headPos, headQuat, gazeState);
+      } else if (!this._nativeV2OverlayCleared && this.renderer) {
+        this.renderer.setScissorTest(false);
+        this.renderer.setRenderTarget(null);
+        this.renderer.setClearColor(0x000000, 0.0);
+        this.renderer.clear(true, true, true);
+        this._nativeV2OverlayCleared = true;
       }
       return this._poseScratchL;
     }

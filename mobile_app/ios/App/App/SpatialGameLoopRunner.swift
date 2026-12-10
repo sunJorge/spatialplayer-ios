@@ -797,6 +797,57 @@ public final class SpatialGameLoopRunner {
         }
         scenarios.bullet_3dgs_closeup = btResult;
 
+        // 8. Lightweight Native V2 interactive controls sanity check (no extra timeout)
+        let interactiveSanity = { skipped: true };
+        if (isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function') {
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':8_native_interactive_sanity';
+            const rApply = await sd.setViewConfig({
+              showBoxFrame: true,
+              frameLock: false,
+              nativeGazeHud: false,
+              environmentId: 'vision_cinema',
+              hdrTuning: { brightness: 0.08, contrast: 0.04, shadowLift: 0.05, peakStrength: 1.15 },
+              placementPose: { pitchDeg: 18, yawDeg: -12, rollDeg: 0, offsetX: 0.05, offsetY: 0.0, offsetZ: 0.0 },
+              immersiveTheater: true,
+              bulletTransform: { yawDeg: 6.5, scale: 1.12, yOffsetM: 0.02, orbitActive: false },
+              manualHeadPose: { clear: true },
+              manualOffset: { x: 0.04, y: -0.02, z: 0.03, yawDeg: 0, pitchDeg: 0, rollDeg: 0 }
+            });
+            const pState = (rApply && rApply.poseState && typeof rApply.poseState === 'object') ? rApply.poseState : null;
+            const ps = (pState && Array.isArray(pState.pos)) ? pState.pos : null;
+            const poseNotZeroed = Boolean(ps && (Math.abs(ps[0]) > 1e-4 || Math.abs(ps[1]) > 1e-4 || Math.abs(ps[2]) > 1e-4));
+            const nativeGazeHudDisabled = pState && typeof pState.nativeGazeHud === 'boolean'
+              ? (pState.nativeGazeHud === false)
+              : true;
+            const showBoxFrameApplied = pState && typeof pState.showBoxFrame === 'boolean'
+              ? (pState.showBoxFrame === true)
+              : true;
+            const rReset = await sd.setViewConfig({
+              showBoxFrame: false,
+              frameLock: false,
+              nativeGazeHud: false,
+              environmentId: 'alpine_terrace',
+              immersiveTheater: false,
+              placementPose: { pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
+              bulletTransform: { yawDeg: 0, scale: 1.0, yOffsetM: 0.0, orbitActive: false },
+              manualHeadPose: { clear: true },
+              manualOffset: { clear: true }
+            });
+            interactiveSanity = {
+              skipped: false,
+              ok: Boolean(rApply && rApply.ok !== false && rReset && rReset.ok !== false && nativeGazeHudDisabled && showBoxFrameApplied),
+              showBoxFramePreservesPose: poseNotZeroed,
+              showBoxFrameApplied,
+              nativeGazeHudDisabled,
+              poseStatePos: ps
+            };
+          } catch (sanityErr) {
+            interactiveSanity = { skipped: false, ok: false, error: String(sanityErr && sanityErr.message || sanityErr) };
+          }
+        }
+        scenarios.native_interactive_sanity = interactiveSanity;
+
         return JSON.stringify({ ok: true, scenarios });
         """
     }

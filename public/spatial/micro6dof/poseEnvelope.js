@@ -18,6 +18,128 @@ export function clampNum(val, minV, maxV) {
   return clamped === 0 ? 0 : clamped;
 }
 
+function optionalClampedNum(val, minV, maxV) {
+  if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'object') return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  return clampNum(n, minV, maxV);
+}
+
+function sanitizeHdrStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const p02_lin = optionalClampedNum(raw.p02_lin, 0.0, 1.0);
+  const p50_lin = optionalClampedNum(raw.p50_lin, 0.03, 0.55);
+  const p96_lin = optionalClampedNum(raw.p96_lin, 0.25, 1.80);
+  const p99_lin = optionalClampedNum(raw.p99_lin, 0.25, 4.0);
+  const max_cll_nits = optionalClampedNum(raw.max_cll_nits, 0.0, 10000.0);
+  const max_fall_nits = optionalClampedNum(raw.max_fall_nits, 0.0, 10000.0);
+  const dark_frame_frac = optionalClampedNum(raw.dark_frame_frac, 0.0, 1.0);
+  const recommended_knee = optionalClampedNum(raw.recommended_knee, 0.20, 1.80);
+  const schemaStr = typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : null;
+  const hasAny = [
+    p02_lin, p50_lin, p96_lin, p99_lin, max_cll_nits, max_fall_nits, dark_frame_frac, recommended_knee,
+  ].some((v) => v !== null);
+  if (!hasAny) return null;
+  return {
+    schema: schemaStr || 'hdr_stats/1',
+    p02_lin,
+    p50_lin,
+    p96_lin,
+    p99_lin,
+    max_cll_nits,
+    max_fall_nits,
+    dark_frame_frac,
+    recommended_knee,
+  };
+}
+
+function sanitizeRealScaleOptics(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  let subject_bbox_norm = null;
+  if (Array.isArray(raw.subject_bbox_norm) && raw.subject_bbox_norm.length === 4) {
+    const nums = raw.subject_bbox_norm.map((v) => optionalClampedNum(v, 0.0, 1.0));
+    if (nums.every((v) => v !== null) && nums[2] >= nums[0] && nums[3] >= nums[1]) {
+      subject_bbox_norm = nums;
+    }
+  }
+  const framing_kind = typeof raw.framing_kind === 'string' && raw.framing_kind.trim()
+    ? raw.framing_kind.trim()
+    : null;
+  const subject_height_fraction = optionalClampedNum(raw.subject_height_fraction, 0.0, 1.0);
+  const subject_front_offset_m = optionalClampedNum(raw.subject_front_offset_m, 0.04, 0.55);
+  const subject_close_up_limit_m = optionalClampedNum(raw.subject_close_up_limit_m, 0.24, 0.95);
+  const recommended_window_dist_m = optionalClampedNum(raw.recommended_window_dist_m, 1.05, 2.00);
+  const recommended_window_scale = optionalClampedNum(raw.recommended_window_scale, 0.72, 1.25);
+  const source_fov_y_deg = optionalClampedNum(raw.source_fov_y_deg, 15.0, 120.0);
+  const schemaStr = typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : null;
+  const hasAny = Boolean(
+    framing_kind
+    || subject_bbox_norm
+    || subject_height_fraction !== null
+    || subject_front_offset_m !== null
+    || subject_close_up_limit_m !== null
+    || recommended_window_dist_m !== null
+    || recommended_window_scale !== null
+    || source_fov_y_deg !== null
+  );
+  if (!hasAny) return null;
+  return {
+    schema: schemaStr || 'real_scale_optics/1',
+    framing_kind,
+    subject_bbox_norm,
+    subject_height_fraction,
+    subject_front_offset_m,
+    subject_close_up_limit_m,
+    recommended_window_dist_m,
+    recommended_window_scale,
+    source_fov_y_deg,
+  };
+}
+
+export function resolveCooptHdrSeed(meta) {
+  const raw = meta?.hdr_stats;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { sceneHi: 0.95, sceneMid: 0.22, seeded: false };
+  }
+  const p96 = optionalClampedNum(raw.p96_lin, 0.25, 1.80);
+  const p50 = optionalClampedNum(raw.p50_lin, 0.03, 0.55);
+  const sceneMid = p50 !== null ? p50 : 0.22;
+  let sceneHi = p96 !== null ? p96 : 0.95;
+  if (sceneHi < sceneMid) {
+    sceneHi = clampNum(sceneMid, 0.25, 1.80);
+  }
+  return {
+    sceneHi,
+    sceneMid,
+    seeded: p96 !== null || p50 !== null,
+  };
+}
+
+export function resolveCooptOpticsDefaults(meta) {
+  const clean = sanitizeRealScaleOptics(meta?.real_scale_optics);
+  if (!clean) {
+    return {
+      hasRealScaleOptics: false,
+      framingKind: null,
+      subjectFrontOffsetM: null,
+      subjectCloseUpLimitM: null,
+      recommendedWindowDistM: null,
+      recommendedWindowScale: null,
+      sourceFovYDeg: null,
+    };
+  }
+  return {
+    hasRealScaleOptics: true,
+    framingKind: clean.framing_kind,
+    subjectFrontOffsetM: clean.subject_front_offset_m,
+    subjectCloseUpLimitM: clean.subject_close_up_limit_m,
+    recommendedWindowDistM: clean.recommended_window_dist_m,
+    recommendedWindowScale: clean.recommended_window_scale,
+    sourceFovYDeg: clean.source_fov_y_deg,
+  };
+}
+
 export function tanhSoftLimit(val, knee, cap) {
   const s = Math.sign(val);
   const a = Math.abs(val);
@@ -193,6 +315,8 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
     layer_rects: rawMeta.layer_rects,
     shots: Array.isArray(rawMeta.shots) ? rawMeta.shots : null,
     renditions: Array.isArray(rawMeta.renditions) ? rawMeta.renditions : null,
+    hdr_stats: sanitizeHdrStats(rawMeta.hdr_stats),
+    real_scale_optics: sanitizeRealScaleOptics(rawMeta.real_scale_optics),
   };
 }
 

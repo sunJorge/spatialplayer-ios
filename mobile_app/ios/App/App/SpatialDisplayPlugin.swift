@@ -771,6 +771,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let isHlgStream = call.getBool("isHlgStream", true)
         let viewMode = (call.getString("viewMode") ?? "mono").lowercased() == "sbs" ? "sbs" : "mono"
         let bulletMode = (call.getString("bulletMode") ?? "full").lowercased() == "scene" ? "scene" : "full"
+        let momentId = call.getString("momentId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let environmentId = call.getString("environmentId") ?? "alpine_terrace"
         let spatialMeta = call.getObject("spatialMeta") ?? [:]
         let tierPolicy = call.getString("hardwareTierPolicy")
@@ -783,6 +784,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let muted = call.getBool("muted", false)
         let rawVolume = call.getFloat("volume", 1.0)
         let volume = rawVolume.isFinite ? min(max(rawVolume, 0.0), 1.0) : 1.0
+        let trackingEnabled = call.getBool("trackingEnabled", true)
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self,
@@ -812,13 +814,19 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             let isEvalRun = SpatialGameLoopRunner.shared.isEvalActive
+            let clipChanged = (clipId != metalView.currentActiveClipId()) || !metalView.isActiveNow()
             if isEvalRun {
-                self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "replay")
-                metalView.resetNativeTrackingState(reason: "loadClip", mode: "replay")
-            } else {
+                if clipChanged {
+                    self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "replay")
+                    metalView.resetNativeTrackingState(reason: "loadClip", mode: "replay")
+                }
+            } else if trackingEnabled {
                 self.boundPosePlugin?.ensureNativeTracking(mode: "world")
-                self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "world")
-                metalView.resetNativeTrackingState(reason: "loadClip", mode: "world")
+                if clipChanged {
+                    metalView.resetNativeTrackingState(reason: "loadClip", mode: "world")
+                }
+            } else if clipChanged {
+                metalView.resetNativeTrackingState(reason: "loadClip", mode: "manual")
             }
 
             if mode == "ldi3" {
@@ -878,7 +886,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     bulletMode: bulletMode,
                     environmentId: environmentId,
                     spatialMeta: spatialMeta,
-                    hardwareTierPolicy: tierPolicy
+                    hardwareTierPolicy: tierPolicy,
+                    momentId: momentId
                 )
                 metalView.updateViewConfig(viewMode: viewMode, bulletMode: bulletMode, hdrEnabled: nil, ipdMm: nil, lensShift: nil, k1: nil, k2: nil, reliefScale: nil, frameLock: nil)
                 vc.setWebViewTransparentForNativeHdr(true)
@@ -891,6 +900,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     "currentTimeSec": metalView.currentPlaybackTimeSec(),
                     "duration": metalView.currentDurationSec(),
                     "bulletMode": bulletMode,
+                    "momentId": momentId,
                     "numGaussians": hit.numGaussians,
                     "loadMs": hit.loadMs
                 ])
@@ -946,7 +956,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                         bulletMode: bulletMode,
                         environmentId: environmentId,
                         spatialMeta: spatialMeta,
-                        hardwareTierPolicy: tierPolicy
+                        hardwareTierPolicy: tierPolicy,
+                        momentId: momentId
                     ) { [weak self, weak vc, weak metalView] result in
                         guard let self = self, let vc = vc, let metalView = metalView else {
                             call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
@@ -969,6 +980,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                                 "currentTimeSec": metalView.currentPlaybackTimeSec(),
                                 "duration": metalView.currentDurationSec(),
                                 "bulletMode": bulletMode,
+                                "momentId": momentId,
                                 "numGaussians": summary.numGaussians,
                                 "loadMs": totalLoadMs
                             ])
@@ -1024,15 +1036,26 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let k2 = call.getFloat("k2")
         let reliefScale = call.getFloat("reliefScale")
         let frameLock = call.getBool("frameLock")
+        let showBoxFrame = call.getBool("showBoxFrame")
+        let postureMode = call.getString("postureMode")
+        let nativeGazeHud = call.getBool("nativeGazeHud")
         let windowDistM = call.getFloat("windowDistM")
         let windowScale = call.getFloat("windowScale")
         let fovDeg = call.getFloat("fovDeg")
         let lockHalfScreen = call.getBool("lockHalfScreen")
         let immersiveTheater = call.getBool("immersiveTheater")
         let manualHeadPose = call.getObject("manualHeadPose")
+        let manualOffset = call.getObject("manualOffset")
         let replayPoseSample = call.getObject("replayPoseSample")
         let replayImuSample = call.getObject("replayImuSample")
         let placementPose = call.getObject("placementPose")
+        let hdrTuning = call.getObject("hdrTuning")
+        let environmentId = call.getString("environmentId")
+        let bulletTransform = call.getObject("bulletTransform")
+        let bulletYawDeg = call.getFloat("bulletYawDeg")
+        let bulletScale = call.getFloat("bulletScale")
+        let bulletYOffsetM = call.getFloat("bulletYOffsetM")
+        let bulletOrbitActive = call.getBool("bulletOrbitActive")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1058,7 +1081,18 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 manualHeadPose: manualHeadPose,
                 replayPoseSample: replayPoseSample,
                 replayImuSample: replayImuSample,
-                placementPose: placementPose
+                placementPose: placementPose,
+                hdrTuning: hdrTuning,
+                environmentId: environmentId,
+                showBoxFrame: showBoxFrame,
+                postureMode: postureMode,
+                nativeGazeHud: nativeGazeHud,
+                manualOffset: manualOffset,
+                bulletTransform: bulletTransform,
+                bulletYawDeg: bulletYawDeg,
+                bulletScale: bulletScale,
+                bulletYOffsetM: bulletYOffsetM,
+                bulletOrbitActive: bulletOrbitActive
             )
             call.resolve([
                 "ok": true,
@@ -1070,14 +1104,24 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     @objc func resetTracking(_ call: CAPPluginCall) {
         let reason = call.getString("reason") ?? "recenter"
         let mode = call.getString("mode")
+        let postureMode = call.getString("postureMode")
         let isolateEval = call.getBool("isolateEval", false)
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
             let pose = vc?.posePlugin ?? self?.boundPosePlugin
             let metalView = vc?.hdrMetalView ?? self?.boundMetalView
-            pose?.resetNativeTracking(reason: reason, mode: mode)
-            metalView?.resetNativeTrackingState(reason: reason, mode: mode ?? "world", isolateEval: isolateEval)
+            let effMode = (mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                .flatMap { $0.isEmpty ? nil : $0 } ?? "world"
+            if !isolateEval && effMode != "manual" && effMode != "replay" {
+                pose?.ensureNativeTracking(mode: effMode)
+            }
+            metalView?.resetNativeTrackingState(
+                reason: reason,
+                mode: effMode,
+                isolateEval: isolateEval,
+                postureMode: postureMode
+            )
             call.resolve(["ok": true])
         }
     }

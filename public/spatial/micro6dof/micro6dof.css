@@ -54,9 +54,17 @@ html.native-player-active .stage-shell {
   background-color: transparent !important;
 }
 
-html.native-player-active #micro6dof-canvas {
+html.native-player-active:not(.native-v2-vr-overlay) #micro6dof-canvas {
   opacity: 0 !important;
   background: transparent !important;
+}
+html.native-player-active.native-v2-vr-overlay #micro6dof-canvas {
+  opacity: 1 !important;
+  background: transparent !important;
+}
+
+#mono-more-menu [data-redundant-in-more="1"] {
+  display: none !important;
 }
 
 #micro6dof-canvas {

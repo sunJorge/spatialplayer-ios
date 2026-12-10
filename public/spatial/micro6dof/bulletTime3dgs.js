@@ -15,6 +15,20 @@
 import * as THREE from 'three';
 import { isMobilePerfTier, clampBufferDimensions } from './deviceTier.js';
 
+export function isFlagshipNative3dgsTier(tier) {
+  if (!tier || typeof tier !== 'object') return false;
+  const id = String(tier.id || '').trim().toLowerCase();
+  if (id === 'ios_standard' || id === 'mobile_perf' || id === 'android_legacy' || id === 'qiyu_perf') {
+    return false;
+  }
+  return (
+    id === 'ios_flagship'
+    || id === 'android_flagship'
+    || id === 'desktop_hd'
+    || Boolean(tier.isAndroidFlagship)
+  );
+}
+
 const FLOOR_SHADOW_VS = `
 precision highp float;
 out vec2 vUv;
@@ -610,7 +624,7 @@ export class BulletTime3dgsController {
         uHoleFill: { value: 1.0 },
         uHdrMode: { value: 0.0 },
         uHdrEdrPeak: { value: 1.0 },
-        uHdrTuning: { value: new THREE.Vector4(0.0, 0.0, 0.14, 1.0) },
+        uHdrTuning: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.95) },
         uHdrSceneLuma: { value: new THREE.Vector2(0.88, 0.22) },
       },
       transparent: true,
@@ -628,6 +642,7 @@ export class BulletTime3dgsController {
     this._isMobileDevice = /Android|iPhone|iPad|iPod/i.test(ua);
     this._maxCacheEntries = this.deviceTier?.bulletMaxCacheEntries ?? (this._isMobileDevice ? 1 : 3);
     this._usingMobileAsset = false;
+    this._usingNativeHdAsset = false;
     this._portalCenterLocal = new THREE.Vector2(0, 0);
     this._portalHalfLocal = new THREE.Vector2(0.5, 0.35);
     this._fullPortalSpec = null;
@@ -867,11 +882,18 @@ export class BulletTime3dgsController {
     }
   }
 
-  pickMomentAsset(moment, placementMode = 'full', { urlResolver = null, qualityPreference = null } = {}) {
+  pickMomentAsset(
+    moment,
+    placementMode = 'full',
+    { urlResolver = null, qualityPreference = null, preferNativeHd = false, nativeDeviceTier = null } = {}
+  ) {
     if (qualityPreference) {
       this.setQualityPreference(qualityPreference);
     }
-    const picked = this._pickMomentAsset(moment, placementMode);
+    const picked = this._pickMomentAsset(moment, placementMode, {
+      preferNativeHd: Boolean(preferNativeHd),
+      nativeDeviceTier,
+    });
     const resolvedUrl = (picked.rawUrl && typeof urlResolver === 'function')
       ? urlResolver(picked.rawUrl)
       : (picked.rawUrl || '');
@@ -885,7 +907,7 @@ export class BulletTime3dgsController {
    */
   activateNativeMetalMoment(
     moment,
-    { placementMode = 'full', usingMobile = false, url = '', winMetrics = null, envId = 'alpine_terrace' } = {}
+    { placementMode = 'full', usingMobile = false, usingNativeHd = false, url = '', winMetrics = null, envId = 'alpine_terrace' } = {}
   ) {
     if (!moment || typeof moment !== 'object') {
       throw new Error('Bullet-time moment metadata is required');
@@ -904,6 +926,7 @@ export class BulletTime3dgsController {
     this.moment = moment;
     this.placementMode = placementMode === 'scene' ? 'scene' : 'full';
     this._usingMobileAsset = Boolean(usingMobile);
+    this._usingNativeHdAsset = Boolean(usingNativeHd);
     this._activeUrl = url || '';
     this.applyPlacementLayout(winMetrics, envId);
     this.ready = true;
@@ -925,9 +948,10 @@ export class BulletTime3dgsController {
       this.setQualityPreference(qualityPreference);
     }
 
-    const { effMode, rawUrl, usingMobile } = this._pickMomentAsset(moment, placementMode);
+    const { effMode, rawUrl, usingMobile, usingNativeHd } = this._pickMomentAsset(moment, placementMode);
     this.placementMode = effMode;
     this._usingMobileAsset = usingMobile;
+    this._usingNativeHdAsset = Boolean(usingNativeHd);
 
     if (!rawUrl) {
       this.loading = false;
@@ -1015,11 +1039,38 @@ export class BulletTime3dgsController {
   }
 
   /** Asset URL + effective placement for a moment: requested mode and quality/tier rendition, with clean fallbacks. */
-  _pickMomentAsset(moment, placementMode = 'full') {
+  _pickMomentAsset(moment, placementMode = 'full', { preferNativeHd = false, nativeDeviceTier = null } = {}) {
     const preferMobile = this.qualityPreference === 'mobile'
       ? true
       : (this.qualityPreference === 'hd' ? false : Boolean(this.deviceTier?.preferMobile3dgs));
-    const fullUrl = preferMobile ? (moment.full_mobile_url || moment.full_url) : (moment.full_url || moment.full_mobile_url);
+    const nativeTierId = typeof nativeDeviceTier === 'string' ? nativeDeviceTier.trim().toLowerCase() : '';
+    let flagshipAllowed = false;
+    if (
+      nativeTierId === 'ios_standard'
+      || nativeTierId === 'mobile_perf'
+      || nativeTierId === 'android_legacy'
+      || nativeTierId === 'qiyu_perf'
+    ) {
+      flagshipAllowed = false;
+    } else if (
+      nativeTierId === 'ios_flagship'
+      || nativeTierId === 'android_flagship'
+      || nativeTierId === 'desktop_hd'
+    ) {
+      flagshipAllowed = true;
+    } else {
+      flagshipAllowed = isFlagshipNative3dgsTier(this.deviceTier);
+    }
+    const nativeHdUrl = typeof moment?.native_hd_full_url === 'string' ? moment.native_hd_full_url.trim() : '';
+    const allowNativeHd = Boolean(
+      preferNativeHd
+      && !preferMobile
+      && flagshipAllowed
+      && nativeHdUrl
+    );
+    const fullUrl = preferMobile
+      ? (moment.full_mobile_url || moment.full_url)
+      : (allowNativeHd ? nativeHdUrl : (moment.full_url || moment.full_mobile_url));
     const subUrl = preferMobile ? (moment.subject_mobile_url || moment.subject_url) : (moment.subject_url || moment.subject_mobile_url);
     let effMode = placementMode === 'full' ? 'full' : 'scene';
     const rawUrl = effMode === 'full' ? (fullUrl || subUrl) : (subUrl || fullUrl);
@@ -1028,13 +1079,19 @@ export class BulletTime3dgsController {
     } else if (effMode === 'scene' && !subUrl && fullUrl) {
       effMode = 'full';
     }
+    const usingNativeHd = Boolean(
+      effMode === 'full'
+      && allowNativeHd
+      && nativeHdUrl
+      && rawUrl === nativeHdUrl
+    );
     const usingMobile = Boolean(
       preferMobile && (
         (effMode === 'full' && moment.full_mobile_url && rawUrl === moment.full_mobile_url)
         || (effMode === 'scene' && moment.subject_mobile_url && rawUrl === moment.subject_mobile_url)
       )
     );
-    return { effMode, rawUrl, usingMobile };
+    return { effMode, rawUrl, usingMobile, usingNativeHd };
   }
 
   _createSplatMesh(url) {
@@ -2072,11 +2129,14 @@ export class BulletTime3dgsController {
       numGaussians: this.placementMode === 'full'
         ? (this._usingMobileAsset
           ? (this.moment?.full?.mobile_num_gaussians || this.moment?.full_mobile?.num_gaussians || this.moment?.full?.num_gaussians || 0)
-          : (this.moment?.full?.num_gaussians || 0))
+          : (this._usingNativeHdAsset
+            ? (this.moment?.subject_priority_density?.num_gaussians || this.moment?.native_hd_full?.num_gaussians || this.moment?.full?.num_gaussians || 0)
+            : (this.moment?.full?.num_gaussians || 0)))
         : (this._usingMobileAsset
           ? (this.moment?.subject?.mobile_num_gaussians || this.moment?.subject_mobile?.num_gaussians || this.moment?.subject?.num_gaussians || 0)
           : (this.moment?.subject?.num_gaussians || 0)),
       usingMobileAsset: Boolean(this._usingMobileAsset),
+      usingNativeHdAsset: Boolean(this._usingNativeHdAsset),
       deviceTier: this.deviceTier?.id || 'default',
       orbitActive: this.orbitActive,
       userScale: +this.userScale.toFixed(2),
@@ -2106,6 +2166,7 @@ export class BulletTime3dgsController {
     this.fade = 0.0;
     this.placementMode = 'full';
     this._usingMobileAsset = false;
+    this._usingNativeHdAsset = false;
     this.moment = null;
     this.error = null;
     for (const entry of this._cache.values()) {

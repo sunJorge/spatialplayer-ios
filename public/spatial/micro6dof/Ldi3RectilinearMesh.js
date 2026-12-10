@@ -553,10 +553,20 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
   }
 
   setHdrTuning(tuning = {}) {
-    const b = Number.isFinite(Number(tuning?.brightness)) ? Math.max(-0.35, Math.min(0.35, Number(tuning.brightness))) : 0.0;
-    const c = Number.isFinite(Number(tuning?.contrast)) ? Math.max(-0.35, Math.min(0.35, Number(tuning.contrast))) : 0.0;
-    const s = Number.isFinite(Number(tuning?.shadowLift)) ? Math.max(-0.25, Math.min(0.40, Number(tuning.shadowLift))) : 0.12;
-    const p = Number.isFinite(Number(tuning?.peakStrength)) ? Math.max(0.45, Math.min(1.90, Number(tuning.peakStrength))) : 1.0;
+    const numOr = (v, minV, maxV, fb) => (
+      v !== null
+      && v !== undefined
+      && typeof v !== 'boolean'
+      && typeof v !== 'object'
+      && !(typeof v === 'string' && v.trim() === '')
+      && Number.isFinite(Number(v))
+        ? Math.max(minV, Math.min(maxV, Number(v)))
+        : fb
+    );
+    const b = numOr(tuning?.brightness, -0.35, 0.35, 0.0);
+    const c = numOr(tuning?.contrast, -0.35, 0.35, 0.0);
+    const s = numOr(tuning?.shadowLift, -0.25, 0.40, 0.0);
+    const p = numOr(tuning?.peakStrength, 0.45, 1.90, 0.95);
     for (const mat of this._allMaterials()) {
       if (mat.uniforms?.uHdrTuning?.value) {
         mat.uniforms.uHdrTuning.value.set(b, c, s, p);
