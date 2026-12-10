@@ -48,8 +48,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 16.0 / 255.0,
     bulletMinSortMs: 80,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 1.85,
-    macroMaxZoomSbs: 2.35,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   mobile_perf: Object.freeze({
     id: 'mobile_perf',
@@ -84,8 +84,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 14.0 / 255.0,
     bulletMinSortMs: 72,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 1.95,
-    macroMaxZoomSbs: 2.6,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   mobile_hd: Object.freeze({
     id: 'mobile_hd',
@@ -120,8 +120,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 8.0 / 255.0,
     bulletMinSortMs: 42,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 2.15,
-    macroMaxZoomSbs: 3.2,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   desktop_hd: Object.freeze({
     id: 'desktop_hd',
@@ -156,8 +156,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 8.0 / 255.0,
     bulletMinSortMs: 24,
     bulletMaxCacheEntries: 3,
-    macroMaxZoomMono: 2.25,
-    macroMaxZoomSbs: 3.4,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   ios_flagship: Object.freeze({
     id: 'ios_flagship',
@@ -192,8 +192,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 8.0 / 255.0,
     bulletMinSortMs: 36,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 2.15,
-    macroMaxZoomSbs: 3.2,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   ios_standard: Object.freeze({
     id: 'ios_standard',
@@ -228,8 +228,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 10.0 / 255.0,
     bulletMinSortMs: 48,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 2.05,
-    macroMaxZoomSbs: 2.8,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   android_flagship: Object.freeze({
     id: 'android_flagship',
@@ -265,8 +265,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 12.0 / 255.0,
     bulletMinSortMs: 48,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 2.05,
-    macroMaxZoomSbs: 2.9,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
   android_legacy: Object.freeze({
     id: 'android_legacy',
@@ -301,8 +301,8 @@ export const TIER_PROFILES = Object.freeze({
     bulletMinAlpha: 14.0 / 255.0,
     bulletMinSortMs: 72,
     bulletMaxCacheEntries: 1,
-    macroMaxZoomMono: 1.95,
-    macroMaxZoomSbs: 2.6,
+    macroMaxZoomMono: 1.0,
+    macroMaxZoomSbs: 1.0,
   }),
 });
 

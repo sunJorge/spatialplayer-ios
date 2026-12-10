@@ -434,12 +434,16 @@ public final class SpatialGameLoopRunner {
         const isFirst = \(firstBool);
 
         async function captureEvalPngDataUrl() {
+          window.__LAST_NATIVE_CAPTURE_METRICS__ = null;
           const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
           const root = document.documentElement;
           const nativeActive = root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active');
           if (nativeActive && sd && typeof sd.captureEvalFrame === 'function') {
             try {
               const capRes = await sd.captureEvalFrame({ includeOverlay: false });
+              if (capRes && capRes.metrics) {
+                window.__LAST_NATIVE_CAPTURE_METRICS__ = capRes.metrics;
+              }
               if (capRes && capRes.ok && capRes.pngBase64) {
                 return 'data:image/png;base64,' + capRes.pngBase64;
               }
@@ -501,7 +505,8 @@ public final class SpatialGameLoopRunner {
           width: sdrStats.width,
           height: sdrStats.height,
           hdrState: api.getHdrState(),
-          coverage: sdrCov
+          coverage: sdrCov,
+          nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
         // 2. Mono Neutral HDR mode
@@ -529,7 +534,8 @@ public final class SpatialGameLoopRunner {
           frameFile: oblUp.saved ? oblFile : null,
           uncoveredPixels: (oblCov && Number.isFinite(oblCov.uncoveredPixels)) ? oblCov.uncoveredPixels : 0,
           interiorPixels: (oblCov && Number.isFinite(oblCov.interiorPixels)) ? oblCov.interiorPixels : 0,
-          renderDiag: oblStats.renderDiag
+          renderDiag: oblStats.renderDiag,
+          nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
         // 4. Low position + upward gaze sweep
@@ -541,7 +547,8 @@ public final class SpatialGameLoopRunner {
         const lowStats = api.getStats();
         scenarios.mono_low_sweep_up = {
           frameFile: lowUp.saved ? lowFile : null,
-          renderDiag: lowStats.renderDiag
+          renderDiag: lowStats.renderDiag,
+          nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
         // 5. Dynamic 60Hz 6DoF walk-in + 6-frame fixed-occluder reverse-drift injection
@@ -599,7 +606,8 @@ public final class SpatialGameLoopRunner {
         scenarios.sbs_vr_stereo = {
           frameFile: sbsUp.saved ? sbsFile : null,
           bench: sbsBench,
-          stereoCoverage: sbsCov
+          stereoCoverage: sbsCov,
+          nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
         // 7. 3DGS Bullet-Time Close-Up Sharpness + FPS
@@ -639,7 +647,8 @@ public final class SpatialGameLoopRunner {
             fps: +(btDeltas.length / 1.2).toFixed(2),
             meanFrameMs: +btMean.toFixed(2),
             p95FrameMs: +btP95.toFixed(2),
-            bulletState: btState
+            bulletState: btState,
+            nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
           };
           await api.exitBulletTime();
         } catch (btErr) {

@@ -533,14 +533,14 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
   const winHpx = positiveFiniteOr(winSpec?.winH, 1024);
   const aspect = Math.max(0.25, Math.min(4.0, winWpx / winHpx));
 
-  const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 0.90);
-  const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.30);
-  const winDistM = clampNum(positiveFiniteOr(opts.windowDistM, baseWinDistM), 0.45, 3.00);
-  const scale = clampNum(positiveFiniteOr(opts.windowScale, 1.0), 0.50, 2.60);
+  const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 1.40);
+  const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.40);
+  const winDistM = clampNum(positiveFiniteOr(opts.windowDistM, baseWinDistM), 0.65, 2.50);
+  const scale = clampNum(positiveFiniteOr(opts.windowScale, 1.0), 0.60, 2.00);
   const immersiveTheater = Boolean(opts.immersiveTheater);
   const defaultLongDeg = immersiveTheater
-    ? (aspect >= 1.2 ? 68.0 : 58.0)
-    : 48.0;
+    ? (aspect >= 1.2 ? 62.0 : 52.0)
+    : 42.0;
   const longEdgeDeg = clampNum(positiveFiniteOr(opts.longEdgeDeg, defaultLongDeg), 20.0, 88.0);
 
   // Anchor physical portal dimensions to ACTUAL `winDistM` (never hardcoded 1.30m!) so closer
@@ -594,4 +594,123 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
     glowIntensity,
     boxDepthM: Math.max(0.32, Math.min(0.75, minDimM * 0.72)),
   };
+}
+
+function cubicSmoothstep01(edge0, edge1, x) {
+  const span = edge1 - edge0;
+  const t = Math.abs(span) > 1e-6 ? clampNum((x - edge0) / span, 0.0, 1.0) : (x >= edge1 ? 1.0 : 0.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+/**
+ * C1-smooth asymptotic near-field approach cushion (Real-Scale 6DoF Optics Eq. 1).
+ * Preserves constant eye FOV (`macroZoom === 1.0`) while preventing mesh/plane clipping
+ * and computing dynamic near-plane `zNearM` and CAS sharpening `closeFrac`.
+ */
+export function computeNearFieldCushion(dRaw, { isSbs = false, isBulletScene = false } = {}) {
+  const dKnee = isSbs ? 0.52 : (isBulletScene ? 0.36 : 0.42);
+  const dMin = isSbs ? 0.34 : (isBulletScene ? 0.20 : 0.24);
+  const raw = Number.isFinite(dRaw) ? dRaw : dKnee;
+  const span = Math.max(0.02, dKnee - dMin);
+  let dEff = raw;
+  let excessM = 0.0;
+  if (raw < dKnee) {
+    excessM = dKnee - raw;
+    dEff = dMin + span * Math.exp(-excessM / span);
+  }
+  const closeFrac = cubicSmoothstep01(dKnee + 0.18, dMin + 0.04, dEff);
+  const zNearM = clampNum(dEff * 0.15, 0.008, 0.045);
+  return {
+    dEff,
+    dPhys: dEff,
+    closeFrac,
+    zNearM,
+    macroZoom: 1.0,
+    dKnee,
+    dMin,
+    excessM,
+  };
+}
+
+/**
+ * Percival / Shibata dioptric VAC comfort controller for VR SBS stereo baseline (Eq. 2).
+ * Preserves 100% physical IPD for `dEff >= 0.72 m`, and bounds vergence-accommodation
+ * mismatch within ZCSBV comfort zone at ultra-close inspection.
+ */
+export function computePercivalComfortIpd(
+  ipdM,
+  dEff,
+  { zFocal = 1.80, dVergMin = 0.586, dVacKnee = 0.72, rMin = 0.42 } = {}
+) {
+  const baseIpd = positiveFiniteOr(ipdM, 0.063);
+  if (!Number.isFinite(dEff) || dEff >= dVacKnee) {
+    return baseIpd;
+  }
+  const safeDVergMin = positiveFiniteOr(dVergMin, 1.0 / (1.0 / positiveFiniteOr(zFocal, 1.80) + 1.15));
+  const smooth = cubicSmoothstep01(0.28, dVacKnee, dEff);
+  const vergRatio = Math.min(1.0, Math.max(0.0, dEff) / safeDVergMin);
+  const r = clampNum(rMin + (1.0 - rMin) * smooth * vergRatio, rMin, 1.0);
+  return baseIpd * r;
+}
+
+/**
+ * Mono constant wide-context FOV (`tan(theta_y / 2)`) independent of head Z (Eq. 4).
+ * Ensures neutral window fill stays <= 58% V / 64% H and H-FOV >= 90 deg on 16:9.
+ */
+export function computeMonoWideFovTanY(widthM, heightM, winDistM, aspect, rollRad = 0) {
+  const w = positiveFiniteOr(widthM, 1.075);
+  const h = positiveFiniteOr(heightM, 0.605);
+  const dWin = Math.max(0.20, positiveFiniteOr(winDistM, 1.40));
+  const safeAspect = Math.max(0.20, positiveFiniteOr(aspect, 16.0 / 9.0));
+  const r = Number.isFinite(rollRad) ? rollRad : 0.0;
+  const absCosR = Math.abs(Math.cos(r));
+  const absSinR = Math.abs(Math.sin(r));
+  const effW = absSinR > 0.01 ? (absCosR * w + absSinR * h) : w;
+  const effH = absSinR > 0.01 ? (absSinR * w + absCosR * h) : h;
+  const minTan32 = Math.tan((32.0 * Math.PI) / 180.0);
+  const tanWinY = (effH / 0.58) / (2.0 * dWin);
+  const tanWinX = ((effW / 0.64) / safeAspect) / (2.0 * dWin);
+  return clampNum(Math.max(minTan32, tanWinY, tanWinX), 0.6009, 0.9004);
+}
+
+/**
+ * Builds an NDC-scaled asymmetric off-axis eye frustum & OpenGL RH column-major 4x4 projection matrix (Eq. 3).
+ * In SBS mode, applies `asym = 0.04` NDC nasal/temporal peripheral asymmetry alongside `ndcShift`,
+ * guaranteeing `leftProj[8] < 0`, `rightProj[8] > 0`, `|P_L[8] - P_R[8]| >= 0.08`, and `P[9] === 0`.
+ */
+export function buildAsymmetricEyeFrustum({
+  tanHalfFovY,
+  aspect,
+  ndcShift = 0,
+  isRightEye = false,
+  isSbs = false,
+  near = 0.02,
+  far = 60.0,
+} = {}) {
+  const safeTanY = Math.max(1e-4, positiveFiniteOr(tanHalfFovY, 1.0));
+  const safeAspect = Math.max(0.1, positiveFiniteOr(aspect, 1.0));
+  const n = clampNum(Number.isFinite(near) ? near : 0.02, 0.004, 1.0);
+  const f = Math.max(n + 1.0, Number.isFinite(far) ? far : 60.0);
+  const shiftMag = Number.isFinite(ndcShift) ? ndcShift : 0.0;
+  const asym = isSbs ? 0.04 : 0.0;
+  const totalShiftNdc = shiftMag + asym;
+  const signedShiftNdc = isRightEye ? totalShiftNdc : -totalShiftNdc;
+
+  const halfWAtNear = n * safeAspect * safeTanY;
+  const halfHAtNear = n * safeTanY;
+  const left = halfWAtNear * (-1.0 + signedShiftNdc);
+  const right = halfWAtNear * (1.0 + signedShiftNdc);
+  const bottom = -halfHAtNear;
+  const top = halfHAtNear;
+
+  const rl = Math.max(right - left, 1e-6);
+  const tb = Math.max(top - bottom, 1e-6);
+  const nf = 1.0 / (n - f);
+  const elements = [
+    (2.0 * n) / rl, 0, 0, 0,
+    0, (2.0 * n) / tb, 0, 0,
+    (right + left) / rl, (top + bottom) / tb, (f + n) * nf, -1,
+    0, 0, (2.0 * f * n) * nf, 0,
+  ];
+  return { left, right, bottom, top, near: n, far: f, elements };
 }

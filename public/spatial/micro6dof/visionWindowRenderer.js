@@ -17,7 +17,11 @@ import { FULLSCREEN_QUAD_VS } from './Ldi3RectilinearShaders.js';
 import { Ldi3RectilinearMesh } from './Ldi3RectilinearMesh.js';
 import {
   applyKooimaCamera,
+  buildAsymmetricEyeFrustum,
   computeCandB2Pose,
+  computeMonoWideFovTanY,
+  computeNearFieldCushion,
+  computePercivalComfortIpd,
   computeStereoCandB2Pose,
   computeViewingEnvelope,
   computeWindowWorldMetrics,
@@ -2975,12 +2979,10 @@ export class VisionWindowRenderer {
     showCasing,
   }) {
     const m = this.winMetrics;
-    const rawDissolve = (!this.captureMode && inCloseInspectionZone)
-      ? Math.max(0.0, Math.min(1.0, (0.26 - dzToGlass) / 0.21))
-      : 0.0;
-    const glassDissolve = rawDissolve * rawDissolve * (3.0 - 2.0 * rawDissolve);
-    const usePortalStencil = (glassDissolve < 0.995) || !inCloseInspectionZone;
-    const apertureExpand = 1.0 + 1.85 * glassDissolve;
+    // Real-scale 6DoF optics: keep spatial window anchored in 3D room at all close distances (zero portal dissolution/blowout).
+    const glassDissolve = 0.0;
+    const usePortalStencil = true;
+    const apertureExpand = 1.0;
 
     // Sightline incidence angle onto rotated window plane using head gaze vs window normal
     this._gazeFwdWScratch.set(0, 0, -1).applyQuaternion(this._headQuatScratch);
@@ -3175,13 +3177,13 @@ export class VisionWindowRenderer {
     const zMax = Number(this.meta?.depth?.z_max ?? 4.2);
     const zWin = Number(ws.zWin ?? 1.2);
 
-    // Match _renderDirectPortalEye macro close-up cushion & window-local 6DoF optics 1:1
+    // Match _renderDirectPortalEye real-scale near-field cushion & window-local 6DoF optics 1:1
     const macroState = this._computeActiveMacroState(hx, hy, hz);
     const macroPushM = macroState.dPhys - macroState.dRaw;
     const effHx = hx + (macroState.normalX ?? 0) * macroPushM;
     const effHy = hy + (macroState.normalY ?? 0) * macroPushM;
     const effHz = hz + (macroState.normalZ ?? 1) * macroPushM;
-    const effTanHalfFovY = tanHalfFovY / Math.max(1.0, macroState.macroZoom);
+    const effTanHalfFovY = tanHalfFovY;
 
     this._localHeadScratch.set(
       effHx - this._winCenterWScratch.x,
@@ -3202,9 +3204,9 @@ export class VisionWindowRenderer {
       this._poseScratchL
     );
     const zFgRef = Number(pe?.zFg || this._shotZfgSmooth || this.meta?.box?.z_fg_m || zWin);
-    const subjectDepthBehindGlassW = Math.max(0.06, Math.min(0.55, (zFgRef - (pe?.zPortal || zWin)) * (pe?.scaleSz || pe?.scaleS || 1.0)));
+    const subjectDepthBehindGlassW = Math.max(0.06, Math.min(Math.max(0.55, m.winDistM * 0.55), (zFgRef - (pe?.zPortal || zWin)) * (pe?.scaleSz || pe?.scaleS || 1.0)));
     const dzToSubject = dzToGlass + subjectDepthBehindGlassW;
-    const dynNearM = Math.max(0.004, Math.min(0.025, Math.max(0.016, dzToSubject) * 0.22));
+    const dynNearM = Math.max(0.008, Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : (Math.max(0.016, dzToSubject) * 0.15)));
     const effImmersiveFade = this.captureMode ? 0.0 : (this._immersionFade ?? 0);
     const showCasing = Boolean(this.vrCalib.boxFrame) && effImmersiveFade < 0.25 && this.spatialEnv.envId !== 'vision_void';
     const rel = this._computePortalReliefState({
@@ -3221,12 +3223,12 @@ export class VisionWindowRenderer {
     });
 
     // Compute exact column-major 4x4 View*Proj for Left (or Mono) & Right eyes + LDI3 pivot scale
-    const computeEyeVp = (ex, ey, ez, shiftX) => {
+    const computeEyeVp = (ex, ey, ez, shiftX, isRightEye, isSbsEye) => {
       const cam = this._sbsCamL;
       cam.position.set(ex, ey, ez);
       cam.quaternion.copy(this._headQuatScratch);
       cam.updateMatrixWorld(true);
-      this._buildWorldProjection(cam, effTanHalfFovY, eyeAspect, shiftX, dynNearM);
+      this._buildWorldProjection(cam, effTanHalfFovY, eyeAspect, shiftX, dynNearM, isRightEye, isSbsEye);
       const vp = new THREE.Matrix4().multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
       return Array.from(vp.elements);
     };
@@ -3238,8 +3240,8 @@ export class VisionWindowRenderer {
     const rx = isSbs ? (effHx + ox) : effHx;
     const ry = isSbs ? (effHy + oy) : effHy;
     const rz = isSbs ? (effHz + oz) : effHz;
-    const leftVp = computeEyeVp(lx, ly, lz, isSbs ? lensShiftLeft : 0.0);
-    const rightVp = isSbs ? computeEyeVp(rx, ry, rz, -lensShiftLeft) : leftVp;
+    const leftVp = computeEyeVp(lx, ly, lz, isSbs ? lensShiftLeft : 0.0, false, isSbs);
+    const rightVp = isSbs ? computeEyeVp(rx, ry, rz, -lensShiftLeft, true, true) : leftVp;
 
     const s = Number.isFinite(pe?.scaleS) ? pe.scaleS : (m.widthM / Math.max(0.1, ws.winW || 1));
     const sz = Number.isFinite(pe?.scaleSz) ? pe.scaleSz : s;
@@ -3565,22 +3567,22 @@ export class VisionWindowRenderer {
     }
   }
 
-  _buildWorldProjection(camera, tanHalfFovY, aspect, ndcLensShiftX, nearM = 0.025) {
-    const near = Math.max(0.004, Math.min(0.025, Number.isFinite(nearM) ? nearM : 0.025));
-    const far = 80.0;
-    const f = 1.0 / Math.max(1e-4, tanHalfFovY);
-    const nf = 1.0 / (near - far);
+  _buildWorldProjection(camera, tanHalfFovY, aspect, ndcLensShiftX, nearM = 0.025, isRightEye = false, isSbs = false) {
+    const near = Math.max(0.008, Math.min(0.045, Number.isFinite(nearM) ? nearM : 0.025));
+    const ndcShift = isRightEye ? -(Number.isFinite(ndcLensShiftX) ? ndcLensShiftX : 0.0) : (Number.isFinite(ndcLensShiftX) ? ndcLensShiftX : 0.0);
+    const frustum = buildAsymmetricEyeFrustum({
+      tanHalfFovY,
+      aspect,
+      ndcShift,
+      isRightEye,
+      isSbs,
+      near,
+      far: 80.0,
+    });
     const m = camera.projectionMatrix.elements;
-    m[0] = f / Math.max(1e-4, aspect);
-    m[1] = 0; m[2] = 0; m[3] = 0;
-    m[4] = 0; m[5] = f; m[6] = 0; m[7] = 0;
-    m[8] = -ndcLensShiftX;
-    m[9] = 0;
-    m[10] = (far + near) * nf;
-    m[11] = -1;
-    m[12] = 0; m[13] = 0;
-    m[14] = (2 * far * near) * nf;
-    m[15] = 0;
+    for (let i = 0; i < 16; i++) {
+      m[i] = frustum.elements[i];
+    }
     camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
   }
 
@@ -3868,25 +3870,19 @@ export class VisionWindowRenderer {
    *   magnification (`1.0x -> maxZoom`) with exact C1 speed continuity — ZERO air wall, letting a single eye
    *   fill 100% of the screen on wide shots, close-ups, SBS VR, AND Bullet-Time 3DGS!
    */
-  _computeMacroCloseUp(dRaw, dKnee = 0.18, dMin = 0.052, maxZoom = 2.35) {
-    if (!Number.isFinite(dRaw) || dRaw >= dKnee) {
-      return { dPhys: Number.isFinite(dRaw) ? dRaw : dKnee, macroZoom: 1.0, excessM: 0.0 };
-    }
-    const span = Math.max(0.02, dKnee - dMin);
-    const excess = Math.max(0.0, dKnee - dRaw);
-    const t = Math.min(4.8, excess / span);
-    const dPhys = dMin + span * Math.exp(-t);
-    const totalMag = 1.0 + t + 0.42 * t * t;
-    const macroZoom = Math.min(maxZoom, Math.max(1.0, totalMag * (dPhys / dKnee)));
-    return { dPhys, macroZoom, excessM: excess };
+  _computeMacroCloseUp(dRaw, dKnee = 0.42, _dMin = 0.24, _maxZoom = 1.0) {
+    const isSbs = Math.abs(dKnee - 0.52) < 0.02;
+    const isBulletScene = !isSbs && Math.abs(dKnee - 0.36) < 0.02;
+    return computeNearFieldCushion(dRaw, { isSbs, isBulletScene });
   }
 
   _getSubjectFrontWorldZ() {
     const m = this.winMetrics;
-    const winDistM = m ? m.winDistM : (this.vrCalib.windowDistM || 0.95);
+    const winDistM = m ? m.winDistM : (this.vrCalib.windowDistM || 1.40);
     const isSbs = this.viewMode === 'sbs';
-    const maxZoomMono = this.deviceTier?.macroMaxZoomMono ?? 2.15;
-    const maxZoomSbs = this.deviceTier?.macroMaxZoomSbs ?? 3.2;
+    const isBulletScene = Boolean(this.bulletTime?.active && this.bulletTime?.ready && this.bulletTime.placementMode === 'scene');
+    const dKnee = isSbs ? 0.52 : (isBulletScene ? 0.36 : 0.42);
+    const dMin = isSbs ? 0.34 : (isBulletScene ? 0.20 : 0.24);
     if (this.bulletTime && this.bulletTime.active && this.bulletTime.ready) {
       const sub = this.bulletTime.moment?.subject;
       const anchorZ = Math.abs(this.bulletTime.anchorGroup?.position?.z || winDistM);
@@ -3900,22 +3896,24 @@ export class VisionWindowRenderer {
       const frontWorldZ = Math.max(0.35, anchorZ - frontHalfDepth);
       return {
         isBullet: true,
+        isBulletScene,
         frontWorldZ,
         frontHalfDepth,
-        dKnee: 0.28,
-        dMin: 0.14,
-        maxZoom: isSbs ? maxZoomSbs : maxZoomMono,
+        dKnee,
+        dMin,
+        maxZoom: 1.0,
         macroTravelM: Math.max(0.50, (anchorZ + 0.44) - frontWorldZ),
       };
     }
     if (!this.meta || !m) {
       return {
         isBullet: false,
+        isBulletScene: false,
         frontWorldZ: winDistM + 0.18,
         frontDepthBehindGlassW: 0.18,
-        dKnee: 0.16,
-        dMin: 0.050,
-        maxZoom: isSbs ? maxZoomSbs : maxZoomMono,
+        dKnee,
+        dMin,
+        maxZoom: 1.0,
         macroTravelM: 0.42,
       };
     }
@@ -3925,11 +3923,12 @@ export class VisionWindowRenderer {
     const frontDepthBehindGlassW = Math.max(0.05, Math.min(0.55, (zSubjectFrontLdi - pe.zPortal) * (pe.scaleSz || pe.scaleS)));
     return {
       isBullet: false,
+      isBulletScene: false,
       frontWorldZ: winDistM + frontDepthBehindGlassW,
       frontDepthBehindGlassW,
-      dKnee: 0.16,
-      dMin: 0.050,
-      maxZoom: isSbs ? maxZoomSbs : maxZoomMono,
+      dKnee,
+      dMin,
+      maxZoom: 1.0,
       macroTravelM: 0.42,
     };
   }
@@ -3966,9 +3965,13 @@ export class VisionWindowRenderer {
     const normalY = this._macroNormalScratch.y;
     const normalZ = this._macroNormalScratch.z;
     if (this.captureMode || !inCloseXY) {
-      return { ...info, inCloseXY, dRaw, dPhys: dRaw, macroZoom: 1.0, excessM: 0.0, normalX, normalY, normalZ };
+      const zNearM = Math.max(0.008, Math.min(0.045, Math.max(0.05, dRaw) * 0.15));
+      return { ...info, inCloseXY, dRaw, dPhys: dRaw, dEff: dRaw, closeFrac: 0.0, zNearM, macroZoom: 1.0, excessM: 0.0, normalX, normalY, normalZ };
     }
-    const mc = this._computeMacroCloseUp(dRaw, info.dKnee, info.dMin, info.maxZoom);
+    const mc = computeNearFieldCushion(dRaw, {
+      isSbs: this.viewMode === 'sbs',
+      isBulletScene: Boolean(info.isBulletScene),
+    });
     return { ...info, inCloseXY, dRaw, ...mc, normalX, normalY, normalZ };
   }
 
@@ -3992,7 +3995,7 @@ export class VisionWindowRenderer {
    *   OR Bullet-Time 3DGS Pass (when Bullet Time active): Hardware depth-tested SparkJS 3DGS splat + grounded floor shadow
    *   Pass E: Floating 3D VR Gaze-Dwell Capsule HUD & Reticle on top
    */
-  _renderDirectPortalEye(hx, hy, hz, eyeOffX, eyeOffY, eyeOffZ, tanHalfFovY, aspect, ndcLensShiftX, poseOut, stereoScale, parallaxGain, depthRelief, eyePxW = 512, eyePxH = 512, nativeMetalCutout = false) {
+  _renderDirectPortalEye(hx, hy, hz, eyeOffX, eyeOffY, eyeOffZ, tanHalfFovY, aspect, ndcLensShiftX, poseOut, stereoScale, parallaxGain, depthRelief, eyePxW = 512, eyePxH = 512, nativeMetalCutout = false, eyeOpt = null) {
     const r = this.renderer;
     const m = this.winMetrics;
     const isDaylight = this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge';
@@ -4009,13 +4012,13 @@ export class VisionWindowRenderer {
     const showPortalWindow = portalOpacity > 0.01;
     const drawBullet3dgs = bulletOpacity > 0.01 && this.bulletTime.ready;
 
-    // Seamless zero-air-wall C1 physical-cushion + optical macro super-zoom along the window/3DGS normal!
+    // Real-scale C1 near-field approach cushion along window/3DGS normal with constant eye FOV (`macroZoom === 1.0`).
     const macroState = this._computeActiveMacroState(hx, hy, hz);
     const macroPushM = macroState.dPhys - macroState.dRaw;
     const effHx = hx + (macroState.normalX ?? 0) * macroPushM;
     const effHy = hy + (macroState.normalY ?? 0) * macroPushM;
     const effHz = hz + (macroState.normalZ ?? 1) * macroPushM;
-    const effTanHalfFovY = tanHalfFovY / Math.max(1.0, macroState.macroZoom);
+    const effTanHalfFovY = tanHalfFovY;
     const exWorld = effHx + eyeOffX;
     const eyWorld = effHy + eyeOffY;
     const ezWorld = effHz + eyeOffZ;
@@ -4044,7 +4047,7 @@ export class VisionWindowRenderer {
       parallaxGain,
       poseOut
     );
-    const subjectDepthBehindGlassW = Math.max(0.06, Math.min(0.55, ((pe.zFg || pe.zPortal) - pe.zPortal) * (pe.scaleSz || pe.scaleS)));
+    const subjectDepthBehindGlassW = Math.max(0.06, Math.min(Math.max(0.55, m.winDistM * 0.55), ((pe.zFg || pe.zPortal) - pe.zPortal) * (pe.scaleSz || pe.scaleS)));
     const dzToSubject = dzToGlass + subjectDepthBehindGlassW;
     // Generous close-inspection XY zone so shifting laterally to aim at an eye or stepping sideways close-up
     // NEVER flips `isFrontSide = false` and NEVER makes the character disappear!
@@ -4093,17 +4096,26 @@ export class VisionWindowRenderer {
     } = rel;
     this.stencilApertureGroup.scale.set(apertureExpand, apertureExpand, 1.0);
 
-    // Dynamically tighten camera near plane when walking ultra-close (down to 4mm!) so eye/eyelash macro NEVER clips
-    const dynNearM = (showPortalWindow && isFrontSide)
-      ? Math.max(0.004, Math.min(0.025, Math.max(0.016, dzToSubject) * 0.22))
-      : (drawBullet3dgs ? Math.max(0.004, Math.min(0.020, Math.max(0.02, macroState.dPhys) * 0.20)) : 0.025);
+    // Dynamically tighten camera near plane (`clamp(d_eff * 0.15, 0.008, 0.045)`) on near-field approach
+    const dynNearM = Math.max(
+      0.008,
+      Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : Math.max(0.05, dzToSubject) * 0.15)
+    );
 
     this._eyePosScratch.set(exWorld, eyWorld, ezWorld);
     this.worldCamera.position.copy(this._eyePosScratch);
     this.worldCamera.quaternion.copy(this._headQuatScratch);
     this.worldCamera.updateMatrixWorld(true);
     this.worldCamera.matrixWorldInverse.copy(this.worldCamera.matrixWorld).invert();
-    this._buildWorldProjection(this.worldCamera, effTanHalfFovY, aspect, ndcLensShiftX, dynNearM);
+    this._buildWorldProjection(
+      this.worldCamera,
+      effTanHalfFovY,
+      aspect,
+      ndcLensShiftX,
+      dynNearM,
+      Boolean(eyeOpt?.isRightEye),
+      Boolean(eyeOpt?.isSbs)
+    );
 
     // Update shader eye uniforms
     if (this.boxFrameMat) {
@@ -4281,9 +4293,10 @@ export class VisionWindowRenderer {
 
       const isMobPerf = isMobilePerfTier(this.deviceTier);
       const baseSharp = (isMobPerf && this.viewMode === 'sbs') ? 0.0 : (isMobPerf ? 0.09 : 0.12);
+      const effCloseFrac = Number.isFinite(macroState.closeFrac) ? macroState.closeFrac : macroFrac;
       const macroSharpen = this.captureMode
         ? 0.0
-        : Math.min(0.36, baseSharp + 0.22 * macroFrac + 0.10 * Math.max(0.0, macroState.macroZoom - 1.0));
+        : Math.min(0.34, baseSharp + 0.22 * effCloseFrac);
       this.ldiMesh.setVisionPortalState({
         featherOn: usePortalStencil,
         winCenterW: this._winCenterWScratch,
@@ -4432,12 +4445,12 @@ export class VisionWindowRenderer {
     this._sbsCamL.position.set(hx - ox, hy - oy, hz - oz);
     this._sbsCamL.quaternion.copy(this._headQuatScratch);
     this._sbsCamL.updateMatrixWorld(true);
-    this._buildWorldProjection(this._sbsCamL, effTanHalfFovY, eyeAspect, ndcLensShiftLeft, 0.025);
+    this._buildWorldProjection(this._sbsCamL, effTanHalfFovY, eyeAspect, ndcLensShiftLeft, 0.025, false, true);
 
     this._sbsCamR.position.set(hx + ox, hy + oy, hz + oz);
     this._sbsCamR.quaternion.copy(this._headQuatScratch);
     this._sbsCamR.updateMatrixWorld(true);
-    this._buildWorldProjection(this._sbsCamR, effTanHalfFovY, eyeAspect, -ndcLensShiftLeft, 0.025);
+    this._buildWorldProjection(this._sbsCamR, effTanHalfFovY, eyeAspect, -ndcLensShiftLeft, 0.025, true, true);
 
     r.setScissorTest(false);
     r.setViewport(0, 0, bufW, bufH);
@@ -4741,29 +4754,15 @@ export class VisionWindowRenderer {
         this._updateCapsuleVisuals(null);
 
         const canvasAspect = bufW / Math.max(1, bufH);
-        // Apple Vision Frameless Dimensional Portal: sweeping wide spatial portal while leaving the sunlit
-        // 3D terrace clearly visible around all sides at neutral pose (and expanding naturally as you lean closer),
-        // keeping vertical FOV natural (~42-46 deg) so close-up faces NEVER suffer wide-angle edge stretching!
-        // Unify camera framing across BOTH 3DGS modes (`full` "背景融入" AND `scene` "主体置入")
-        // with smooth lerp during Bullet-Time fade so toggling 融入 <-> 置入 has 0.0px jump or zoom shift!
+        // Real-Scale 6DoF Mono Wide-Context FOV: constant wide field independent of head Z
+        // so leaning in sharpens the focal subject naturally via 1/d perspective + CAS while preserving peripheral room context.
         const btPullback = this.bulletTime.fade;
-        const fillT = (this.captureMode ? 0.0 : this._immersionFade) * (1.0 - btPullback);
-        const fillY = 0.82 + (0.90 - 0.82) * fillT;
-        const fillX = 0.86 + (0.92 - 0.86) * fillT;
         const hm = this.humanWinMetrics || m;
         const refW = m.widthM + (hm.widthM - m.widthM) * btPullback;
         const refH = m.heightM + (hm.heightM - m.heightM) * btPullback;
         const rollRad = (this.placementPose?.rollDeg || 0) * DEG2RAD;
-        const absCosR = Math.abs(Math.cos(rollRad));
-        const absSinR = Math.abs(Math.sin(rollRad));
-        const effRefW = absSinR > 0.01 ? (absCosR * refW + absSinR * refH) : refW;
-        const effRefH = absSinR > 0.01 ? (absSinR * refW + absCosR * refH) : refH;
         const refDist = m.winDistM + (hm.winDistM - m.winDistM) * btPullback;
-        const tanWinY = (effRefH / fillY) / (2.0 * refDist);
-        const tanWinX = ((effRefW / fillX) / Math.max(0.2, canvasAspect)) / (2.0 * refDist);
-        // Allow up to 0.56 (~58.5 deg V-FOV) for tall 4:3/portrait clips (or up to 0.68 when rolled sideways)
-        const maxMonoTanY = absSinR > 0.15 ? 0.68 : 0.56;
-        const tanHalfFovY = Math.min(maxMonoTanY, Math.max(tanWinY, tanWinX));
+        const tanHalfFovY = computeMonoWideFovTanY(refW, refH, refDist, canvasAspect, rollRad);
 
         const useWebGpuEdrMono = Boolean(this._hdrEdrActive && this.hdrEdrPresenter?.isActive() && this._hasHalfFloatRt);
         const nonHdrBulletMono = Boolean(bulletReadyOnly && this.bulletTime.fade > 0.5 && !(this._hdrRenderMode > 0));
@@ -4784,9 +4783,9 @@ export class VisionWindowRenderer {
           const effHxBt = hx + (macroBt.normalX ?? 0) * pushBt;
           const effHyBt = hy + (macroBt.normalY ?? 0) * pushBt;
           const effHzBt = hz + (macroBt.normalZ ?? 1) * pushBt;
-          const btTanY = tanHalfFovY / Math.max(1.0, macroBt.macroZoom);
-          const dynNearBt = Math.max(0.004, Math.min(0.020, Math.max(0.02, macroBt.dPhys) * 0.20));
-          const btMacroFrac = Math.max(0.0, Math.min(1.0, (0.48 - macroBt.dPhys) / 0.30));
+          const btTanY = tanHalfFovY;
+          const dynNearBt = Math.max(0.008, Math.min(0.045, Number.isFinite(macroBt.zNearM) ? macroBt.zNearM : 0.025));
+          const btMacroFrac = Number.isFinite(macroBt.closeFrac) ? macroBt.closeFrac : 0.0;
           const btOpacity = Math.min(1.0, (this.bulletTime.fade - 0.5) * 2.0);
 
           this.worldCamera.position.set(effHxBt, effHyBt, effHzBt);
@@ -4972,13 +4971,10 @@ export class VisionWindowRenderer {
     }
 
     const ipdM = (this.vrCalib.ipdMm || 63) * 0.001;
-    // Smooth binocular macro IPD comfort taper: 100% full 63mm IPD at normal viewing distances,
-    // gently tapering as you zoom into a single eye so both SBS eyes remain cleanly fusible with zero diplopia!
+    // Percival / Shibata dioptric VAC comfort controller: preserves 100% physical IPD for dEff >= 0.72m
+    // and bounds vergence-accommodation mismatch inside ZCSBV at ultra-close inspection.
     const macroSbs = this._computeActiveMacroState(hx, hy, hz);
-    const ipdTaper = this.captureMode
-      ? 1.0
-      : ((1.0 / Math.pow(Math.max(1.0, macroSbs.macroZoom), 0.85)) * Math.min(1.0, Math.max(0.30, macroSbs.dPhys / 0.24)));
-    const effIpdM = ipdM * ipdTaper;
+    const effIpdM = this.captureMode ? ipdM : computePercivalComfortIpd(ipdM, macroSbs.dPhys);
     const stereoScale = this.vrCalib.stereoScale ?? 1.0;
     const parallaxGain = this.vrCalib.parallaxGain ?? 1.00;
     const depthRelief = this.vrCalib.depthRelief ?? 1.00;
@@ -5060,19 +5056,19 @@ export class VisionWindowRenderer {
       const effHxSbs = hx + (macroSbs.normalX ?? 0) * pushSbs;
       const effHySbs = hy + (macroSbs.normalY ?? 0) * pushSbs;
       const effHzSbs = hz + (macroSbs.normalZ ?? 1) * pushSbs;
-      const sbsMacroTanY = effTanHalfFovY / Math.max(1.0, macroSbs.macroZoom);
-      const dynNearSbs = Math.max(0.004, Math.min(0.020, Math.max(0.02, macroSbs.dPhys) * 0.20));
-      const btMacroFrac = Math.max(0.0, Math.min(1.0, (0.48 - macroSbs.dPhys) / 0.30));
+      const sbsMacroTanY = effTanHalfFovY;
+      const dynNearSbs = Math.max(0.008, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
+      const btMacroFrac = Number.isFinite(macroSbs.closeFrac) ? macroSbs.closeFrac : 0.0;
 
       this._sbsCamL.position.set(effHxSbs - ox, effHySbs - oy, effHzSbs - oz);
       this._sbsCamL.quaternion.copy(this._headQuatScratch);
       this._sbsCamL.updateMatrixWorld(true);
-      this._buildWorldProjection(this._sbsCamL, sbsMacroTanY, eyeAspect, ndcLensShiftLeft, dynNearSbs);
+      this._buildWorldProjection(this._sbsCamL, sbsMacroTanY, eyeAspect, ndcLensShiftLeft, dynNearSbs, false, true);
 
       this._sbsCamR.position.set(effHxSbs + ox, effHySbs + oy, effHzSbs + oz);
       this._sbsCamR.quaternion.copy(this._headQuatScratch);
       this._sbsCamR.updateMatrixWorld(true);
-      this._buildWorldProjection(this._sbsCamR, sbsMacroTanY, eyeAspect, -ndcLensShiftLeft, dynNearSbs);
+      this._buildWorldProjection(this._sbsCamR, sbsMacroTanY, eyeAspect, -ndcLensShiftLeft, dynNearSbs, true, true);
 
       this.worldCamera.position.copy(this._sbsCamL.position);
       this.worldCamera.quaternion.copy(this._sbsCamL.quaternion);
@@ -5157,18 +5153,18 @@ export class VisionWindowRenderer {
       const effHxSbs = hx + (macroSbs.normalX ?? 0) * pushSbs;
       const effHySbs = hy + (macroSbs.normalY ?? 0) * pushSbs;
       const effHzSbs = hz + (macroSbs.normalZ ?? 1) * pushSbs;
-      const sbsMacroTanY = effTanHalfFovY / Math.max(1.0, macroSbs.macroZoom);
-      const dynNearSbs = Math.max(0.004, Math.min(0.020, Math.max(0.02, macroSbs.dPhys) * 0.20));
+      const sbsMacroTanY = effTanHalfFovY;
+      const dynNearSbs = Math.max(0.008, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
 
       this._sbsCamL.position.set(effHxSbs - ox, effHySbs - oy, effHzSbs - oz);
       this._sbsCamL.quaternion.copy(this._headQuatScratch);
       this._sbsCamL.updateMatrixWorld(true);
-      this._buildWorldProjection(this._sbsCamL, sbsMacroTanY, eyeAspect, ndcLensShiftLeft, dynNearSbs);
+      this._buildWorldProjection(this._sbsCamL, sbsMacroTanY, eyeAspect, ndcLensShiftLeft, dynNearSbs, false, true);
 
       this._sbsCamR.position.set(effHxSbs + ox, effHySbs + oy, effHzSbs + oz);
       this._sbsCamR.quaternion.copy(this._headQuatScratch);
       this._sbsCamR.updateMatrixWorld(true);
-      this._buildWorldProjection(this._sbsCamR, sbsMacroTanY, eyeAspect, -ndcLensShiftLeft, dynNearSbs);
+      this._buildWorldProjection(this._sbsCamR, sbsMacroTanY, eyeAspect, -ndcLensShiftLeft, dynNearSbs, true, true);
 
       // Keep worldCamera synced to left eye so syncBulletTimeSort() stays exact
       this.worldCamera.position.copy(this._sbsCamL.position);
@@ -5196,7 +5192,7 @@ export class VisionWindowRenderer {
 
       // Pre-Pass (OUTSIDE rtStereo!): Render L+R 3DGS into `_rtBullet` before binding `rtStereo`!
       this._headPosScratch.set(effHxSbs, effHySbs, effHzSbs);
-      const btMacroFrac = Math.max(0.0, Math.min(1.0, (0.48 - macroSbs.dPhys) / 0.30));
+      const btMacroFrac = Number.isFinite(macroSbs.closeFrac) ? macroSbs.closeFrac : 0.0;
       const btPrep = this.bulletTime.renderStereoSbsPair(
         this._sbsCamL, this._sbsCamR,
         halfW, rightW, bufH,
@@ -5277,7 +5273,8 @@ export class VisionWindowRenderer {
         this._poseScratchL,
         stereoScale, parallaxGain, depthRelief,
         halfW, bufH,
-        useNativeMetalSbs
+        useNativeMetalSbs,
+        { isRightEye: false, isSbs: true }
       );
 
       // Right eye (viewport halfW..bufW)
@@ -5290,7 +5287,8 @@ export class VisionWindowRenderer {
         this._poseScratchR,
         stereoScale, parallaxGain, depthRelief,
         rightW, bufH,
-        useNativeMetalSbs
+        useNativeMetalSbs,
+        { isRightEye: true, isSbs: true }
       );
     }
 

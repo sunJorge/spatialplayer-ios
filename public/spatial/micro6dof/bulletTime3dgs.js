@@ -1099,9 +1099,9 @@ export class BulletTime3dgsController {
       // Unified same-framing 3D layout shared by BOTH `full` ("背景融入") AND `scene` ("主体置入"):
       // Toggling between 融入 and 置入 keeps the subject at the EXACT same 3D world spot, size, and height —
       // only the background room & built-in Apple Vision spatial portal edge dissolve in/out seamlessly!
-      const sceneWinDistM = Math.min(winDistM, 0.94);
-      const sceneWinH = Math.min(winHeightM, 0.96);
-      const sceneWinW = Math.min(winWidthM, 1.18);
+      const sceneWinDistM = Math.max(0.90, Math.min(1.80, winDistM));
+      const sceneWinH = winHeightM;
+      const sceneWinW = winWidthM;
       const rawH = Math.max(0.20, Number(sub.height_m) || 0.88);
       const rawW = Math.max(0.20, Number(sub.width_m) || 0.45);
       const rawD = (Array.isArray(sub.bounds_min_cv) && Array.isArray(sub.bounds_max_cv))
@@ -1226,7 +1226,7 @@ export class BulletTime3dgsController {
       // Fallback when moment has no subject metadata
       const zCore = Math.max(0.24, Number(sub?.z_core_median_m) || 0.54);
       const isLandscape = winWidthM > winHeightM * 1.15;
-      const fullDistM = Math.min(winDistM, 0.96);
+      const fullDistM = Math.max(0.90, Math.min(1.80, winDistM));
       const scaleFull = (fullDistM * (isLandscape ? 0.90 : 0.72)) / zCore * this.userScale;
       if (this._activeMesh) {
         this._activeMesh.position.set(0, 0, zCore);

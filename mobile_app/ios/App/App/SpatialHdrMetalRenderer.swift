@@ -84,6 +84,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         private var currentState: String = "idle"
         private var hasValidSample: Bool = false
         private var resetSeq: UInt64 = 0
+        private var manualOverrideActive: Bool = false
+        private var manualPos: SIMD3<Float> = .zero
+        private var manualQuat: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+
+        func setManualOverride(pos: SIMD3<Float>, quat: simd_quatf) {
+            var qn = quat
+            if simd_length(qn.vector) < 1e-4 {
+                qn = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            } else {
+                qn = simd_normalize(qn)
+            }
+            lock.lock()
+            manualOverrideActive = true
+            manualPos = pos
+            manualQuat = qn
+            hasValidSample = true
+            currentDof = 6
+            currentState = "manual"
+            lock.unlock()
+        }
 
         func ingestPose(
             monoMs: Double,
@@ -95,7 +115,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             qz: Double,
             qw: Double,
             trackingState: String,
-            dof: Int
+            dof: Int,
+            clearManual: Bool = false
         ) {
             let rawPos = SIMD3<Float>(Float(px), Float(py), Float(pz))
             var rawQuat = simd_quatf(ix: Float(qx), iy: Float(qy), iz: Float(qz), r: Float(qw))
@@ -106,11 +127,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
 
             lock.lock()
+            if clearManual {
+                manualOverrideActive = false
+            }
             let nowSec = monoMs * 0.001
             currentDof = dof
             currentState = trackingState
 
-            if !originSet && (trackingState == "normal" || trackingState == "ok" || trackingState == "3dof" || trackingState == "replay") {
+            if !originSet && (trackingState == "normal" || trackingState == "ok" || trackingState == "3dof" || trackingState == "replay" || trackingState == "tracking") {
                 originPos = rawPos
                 let fwd = rawQuat.act(SIMD3<Float>(0, 0, -1))
                 let yaw = atan2f(-fwd.x, -fwd.z)
@@ -178,6 +202,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             lastPoseMonoSec = 0.0
             lastImuMonoSec = 0.0
             hasValidSample = false
+            manualOverrideActive = false
+            manualPos = .zero
+            manualQuat = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
             currentState = "reset_\(reason)"
             resetSeq &+= 1
             lock.unlock()
@@ -193,6 +220,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     dof: currentDof,
                     trackingState: currentState,
                     hasSample: hasValidSample,
+                    resetSeq: resetSeq
+                )
+            }
+            if manualOverrideActive {
+                return Snapshot(
+                    headPos: manualPos,
+                    headQuat: manualQuat,
+                    dof: 6,
+                    trackingState: "manual",
+                    hasSample: true,
                     resetSeq: resetSeq
                 )
             }
@@ -1532,7 +1569,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3x3 rs = float3x3(mr[0] * sc.x, mr[1] * sc.y, mr[2] * sc.z);
         float3x3 cov3D = rs * transpose(rs);
 
-        float limX = 1.35f / max(abs(u.projMat[0][0]), 0.1f);
+        float limX = (1.35f + abs(u.projMat[2][0])) / max(abs(u.projMat[0][0]), 0.1f);
         float limY = 1.35f / max(abs(u.projMat[1][1]), 0.1f);
         float tx = clamp(viewPos.x / (-viewPos.z), -limX, limX);
         float ty = clamp(viewPos.y / (-viewPos.z), -limY, limY);
@@ -2056,7 +2093,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2K2: Float = 0.0
     private var v2ReliefScale: Float = 1.0
     private var v2FrameLock: Bool = false
+    private var v2WindowDistM: Float = 1.40
+    private var v2WindowScale: Float = 1.00
+    private var v2FovDeg: Float = 92.0
+    private var v2LockHalfScreen: Bool = false
+    private var v2ImmersiveTheater: Bool = false
     private var v2SpatialMeta: [String: Any] = [:]
+    private var lastOpticsSnapshot: [String: Any] = [:]
 
     private var gazeZoneIdx: Int = -1
     private var gazeDwellStartSec: Double = 0.0
@@ -2957,7 +3000,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         k1: Float?,
         k2: Float?,
         reliefScale: Float?,
-        frameLock: Bool?
+        frameLock: Bool?,
+        windowDistM: Float? = nil,
+        windowScale: Float? = nil,
+        fovDeg: Float? = nil,
+        lockHalfScreen: Bool? = nil,
+        immersiveTheater: Bool? = nil,
+        manualHeadPose: [String: Any]? = nil,
+        replayPoseSample: [String: Any]? = nil,
+        replayImuSample: [String: Any]? = nil
     ) {
         if let vm = viewMode {
             v2ViewMode = (vm == "sbs") ? "sbs" : "mono"
@@ -2977,7 +3028,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             v2IpdMm = min(max(ipd, 48.0), 78.0)
         }
         if let ls = lensShift, ls.isFinite {
-            v2LensShift = min(max(ls, -0.35), 0.35)
+            v2LensShift = min(max(ls, -0.45), 0.45)
         }
         if let k1v = k1, k1v.isFinite {
             v2K1 = min(max(k1v, -0.60), 0.60)
@@ -2990,6 +3041,62 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let fl = frameLock {
             v2FrameLock = fl
+        }
+        if let wd = windowDistM, wd.isFinite {
+            v2WindowDistM = min(max(wd, 0.65), 2.50)
+        }
+        if let ws = windowScale, ws.isFinite {
+            v2WindowScale = min(max(ws, 0.60), 2.00)
+        }
+        if let fd = fovDeg, fd.isFinite {
+            v2FovDeg = min(max(fd, 74.0), 110.0)
+        }
+        if let lhs = lockHalfScreen {
+            v2LockHalfScreen = lhs
+        }
+        if let im = immersiveTheater {
+            v2ImmersiveTheater = im
+        }
+        if let mp = manualHeadPose {
+            let mx = floatParam(mp, "x", 0.0)
+            let my = floatParam(mp, "y", 0.0)
+            let mz = floatParam(mp, "z", 0.0)
+            let qx = floatParam(mp, "qx", 0.0)
+            let qy = floatParam(mp, "qy", 0.0)
+            let qz = floatParam(mp, "qz", 0.0)
+            let qw = floatParam(mp, "qw", 1.0)
+            poseFusion.setManualOverride(
+                pos: SIMD3<Float>(mx, my, mz),
+                quat: simd_quatf(ix: qx, iy: qy, iz: qz, r: qw)
+            )
+        }
+        if let rp = replayPoseSample {
+            let rx = Double(floatParam(rp, "x", 0.0))
+            let ry = Double(floatParam(rp, "y", 0.0))
+            let rz = Double(floatParam(rp, "z", 0.0))
+            let qx = Double(floatParam(rp, "qx", 0.0))
+            let qy = Double(floatParam(rp, "qy", 0.0))
+            let qz = Double(floatParam(rp, "qz", 0.0))
+            let qw = Double(floatParam(rp, "qw", 1.0))
+            let tsMs = (rp["tsMs"] as? NSNumber)?.doubleValue ?? (CACurrentMediaTime() * 1000.0)
+            let tr = (rp["tracking"] as? String) ?? "tracking"
+            let dof = (rp["dof"] as? NSNumber)?.intValue ?? 6
+            poseFusion.ingestPose(
+                monoMs: tsMs,
+                px: rx, py: ry, pz: rz,
+                qx: qx, qy: qy, qz: qz, qw: qw,
+                trackingState: tr,
+                dof: dof,
+                clearManual: true
+            )
+        }
+        if let ri = replayImuSample {
+            let tMs = (ri["tMs"] as? NSNumber)?.doubleValue ?? (CACurrentMediaTime() * 1000.0)
+            let wx = Double(floatParam(ri, "wx", 0.0))
+            let wy = Double(floatParam(ri, "wy", 0.0))
+            let wz = Double(floatParam(ri, "wz", 0.0))
+            let linAccMag = Double(floatParam(ri, "linAccMag", 0.0))
+            poseFusion.ingestImu(tMs: tMs, wx: wx, wy: wy, wz: wz, linAccMag: linAccMag)
         }
         emitPlayerStateIfNeeded(force: true)
     }
@@ -3217,6 +3324,154 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         ))
     }
 
+    // OpenGL Right-Handed [-1, 1] clip-Z off-axis projection (all Metal shaders remap (z + w) * 0.5).
+    private static func perspectiveOffAxisRH(
+        left: Float,
+        right: Float,
+        bottom: Float,
+        top: Float,
+        near: Float,
+        far: Float
+    ) -> simd_float4x4 {
+        let rl = max(right - left, 1e-5)
+        let tb = max(top - bottom, 1e-5)
+        let nf = 1.0 / (near - far)
+        return simd_float4x4(columns: (
+            SIMD4<Float>((2.0 * near) / rl, 0, 0, 0),
+            SIMD4<Float>(0, (2.0 * near) / tb, 0, 0),
+            SIMD4<Float>((right + left) / rl, (top + bottom) / tb, (far + near) * nf, -1),
+            SIMD4<Float>(0, 0, 2.0 * far * near * nf, 0)
+        ))
+    }
+
+    private static func buildAsymmetricEyeFrustum(
+        tanHalfY: Float,
+        aspect: Float,
+        ndcShift: Float,
+        isRightEye: Bool,
+        isSbs: Bool,
+        near: Float,
+        far: Float
+    ) -> simd_float4x4 {
+        let safeTanY = max(tanHalfY, 1e-4)
+        let safeAspect = max(aspect, 0.1)
+        let n = min(max(near, 0.004), 1.0)
+        let f = max(far, n + 1.0)
+        let asym: Float = isSbs ? 0.04 : 0.0
+        let totalShiftNdc = (ndcShift.isFinite ? ndcShift : 0.0) + asym
+        let signedShiftNdc = isRightEye ? totalShiftNdc : -totalShiftNdc
+        let halfWAtNear = n * safeAspect * safeTanY
+        let halfHAtNear = n * safeTanY
+        let left = halfWAtNear * (-1.0 + signedShiftNdc)
+        let right = halfWAtNear * (1.0 + signedShiftNdc)
+        return perspectiveOffAxisRH(left: left, right: right, bottom: -halfHAtNear, top: halfHAtNear, near: n, far: f)
+    }
+
+    private static func buildKooimaProjection(
+        pa: SIMD3<Float>,
+        pb: SIMD3<Float>,
+        pc: SIMD3<Float>,
+        eyePos: SIMD3<Float>,
+        near: Float,
+        far: Float
+    ) -> (proj: simd_float4x4, view: simd_float4x4) {
+        let vr = simd_normalize(pb - pa)
+        let vu = simd_normalize(pc - pa)
+        let vn = simd_normalize(simd_cross(vr, vu))
+        let va = pa - eyePos
+        let vb = pb - eyePos
+        let vc = pc - eyePos
+        let d = max(0.05, -simd_dot(va, vn))
+        let l = (simd_dot(va, vr) / d) * near
+        let r = (simd_dot(vb, vr) / d) * near
+        let b = (simd_dot(va, vu) / d) * near
+        let t = (simd_dot(vc, vu) / d) * near
+        let proj = perspectiveOffAxisRH(left: l, right: r, bottom: b, top: t, near: near, far: far)
+        let mRotT = simd_float4x4(columns: (
+            SIMD4<Float>(vr.x, vu.x, vn.x, 0),
+            SIMD4<Float>(vr.y, vu.y, vn.y, 0),
+            SIMD4<Float>(vr.z, vu.z, vn.z, 0),
+            SIMD4<Float>(0, 0, 0, 1)
+        ))
+        var tInv = matrix_identity_float4x4
+        tInv.columns.3 = SIMD4<Float>(-eyePos.x, -eyePos.y, -eyePos.z, 1.0)
+        return (proj, mRotT * tInv)
+    }
+
+    private static func cubicSmoothstep01(edge0: Float, edge1: Float, x: Float) -> Float {
+        let span = edge1 - edge0
+        let t = abs(span) > 1e-6 ? min(max((x - edge0) / span, 0.0), 1.0) : (x >= edge1 ? 1.0 : 0.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func computeNearFieldCushion(
+        rawDistM: Float,
+        isSbs: Bool,
+        isBulletScene: Bool
+    ) -> (effDistM: Float, closeFrac: Float, zNearM: Float) {
+        let dKnee: Float = isSbs ? 0.52 : (isBulletScene ? 0.36 : 0.42)
+        let dMin: Float = isSbs ? 0.34 : (isBulletScene ? 0.20 : 0.24)
+        let raw = rawDistM.isFinite ? rawDistM : dKnee
+        let span = max(0.02, dKnee - dMin)
+        let effDistM: Float = (raw >= dKnee)
+            ? raw
+            : (dMin + span * expf(-(dKnee - raw) / span))
+        let closeFrac = cubicSmoothstep01(edge0: dKnee + 0.18, edge1: dMin + 0.04, x: effDistM)
+        let zNearM = min(max(effDistM * 0.15, 0.008), 0.045)
+        return (effDistM, closeFrac, zNearM)
+    }
+
+    private static func computePercivalComfortIpd(ipdMm: Float, effDistM: Float) -> Float {
+        let baseIpd = (ipdMm.isFinite && ipdMm > 0.0) ? ipdMm : 63.0
+        let dVacKnee: Float = 0.72
+        if !effDistM.isFinite || effDistM >= dVacKnee {
+            return baseIpd
+        }
+        let dVergMin: Float = 0.586
+        let rMin: Float = 0.42
+        let smooth = cubicSmoothstep01(edge0: 0.28, edge1: dVacKnee, x: effDistM)
+        let vergRatio = min(1.0, max(0.0, effDistM) / dVergMin)
+        let r = min(max(rMin + (1.0 - rMin) * smooth * vergRatio, rMin), 1.0)
+        return baseIpd * r
+    }
+
+    private static func computeWindowWorldMetrics(
+        srcW: Float,
+        srcH: Float,
+        winDistOverride: Float?,
+        winScaleOverride: Float?,
+        immersiveTheater: Bool,
+        spatialMeta: [String: Any]
+    ) -> (winDistM: Float, winW: Float, winH: Float, winHalfW: Float, winHalfH: Float) {
+        let aspect = min(max(srcW / max(srcH, 1.0), 0.25), 4.0)
+        let vwDict = spatialMeta["vision_window"] as? [String: Any] ?? [:]
+        let metaWinDistRaw = (vwDict["window_dist_m"] as? NSNumber)?.floatValue ?? 0.0
+        let baseDist: Float = (metaWinDistRaw.isFinite && metaWinDistRaw > 0.0) ? metaWinDistRaw : 1.40
+        let rawDist = winDistOverride ?? baseDist
+        let winDistM = min(max((rawDist.isFinite && rawDist > 0.0) ? rawDist : 1.40, 0.65), 2.50)
+        let rawScale = winScaleOverride ?? 1.00
+        let scale = min(max((rawScale.isFinite && rawScale > 0.0) ? rawScale : 1.00, 0.60), 2.00)
+        let longEdgeDeg: Float = immersiveTheater ? (aspect >= 1.2 ? 62.0 : 52.0) : 42.0
+        let longEdgeM = 2.0 * winDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
+        let winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
+        let winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
+        return (winDistM, winW, winH, winW * 0.5, winH * 0.5)
+    }
+
+    private static func computeMonoWideFovTanY(
+        winW: Float,
+        winH: Float,
+        winDistM: Float,
+        aspect: Float
+    ) -> Float {
+        let minTan32 = tanf(32.0 * .pi / 180.0)
+        let safeDist = max(winDistM, 0.20)
+        let safeAspect = max(aspect, 0.20)
+        let tanWinY = (winH / 0.58) / (2.0 * safeDist)
+        let tanWinX = ((winW / 0.64) / safeAspect) / (2.0 * safeDist)
+        return min(max(max(minTan32, max(tanWinY, tanWinX)), 0.6009), 0.9004)
+    }
+
     private static func viewMatrixFrom(eyePos: SIMD3<Float>, headQuat: simd_quatf) -> simd_float4x4 {
         let rInv = simd_float4x4(headQuat.inverse)
         var tInv = matrix_identity_float4x4
@@ -3308,17 +3563,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let eyeW = isSbs ? Float(max(1, drawW / 2)) : Float(max(1, drawW))
         let eyeH = Float(max(1, drawH))
         let eyeAspect = eyeW / eyeH
-        let fovYRad: Float = isSbs ? (64.0 * .pi / 180.0) : (52.0 * .pi / 180.0)
-        let proj = SpatialHdrMetalView.perspectiveRH(fovYRad: fovYRad, aspect: eyeAspect, near: 0.05, far: 120.0)
-
-        let halfIpd: Float = isSbs ? (v2IpdMm * 0.0005) : 0.0
-        let rightDir = pose.headQuat.act(SIMD3<Float>(1, 0, 0))
-        let leftEyeW = pose.headPos - rightDir * halfIpd
-        let rightEyeW = pose.headPos + rightDir * halfIpd
-        let leftView = SpatialHdrMetalView.viewMatrixFrom(eyePos: leftEyeW, headQuat: pose.headQuat)
-        let rightView = SpatialHdrMetalView.viewMatrixFrom(eyePos: rightEyeW, headQuat: pose.headQuat)
-        let leftVp = proj * leftView
-        let rightVp = proj * rightView
 
         func matArr(_ m: simd_float4x4) -> [NSNumber] {
             return [
@@ -3365,8 +3609,116 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let maxDepth = posFloat(v2SpatialMeta, "max_depth_m", posFloat(v2SpatialMeta, "maxDepth", 50.0))
         let decode12Bit = boolParam(v2SpatialMeta, "decode_12bit", boolParam(v2SpatialMeta, "decode12Bit", true))
 
+        let winMetrics = SpatialHdrMetalView.computeWindowWorldMetrics(
+            srcW: srcW,
+            srcH: srcH,
+            winDistOverride: v2WindowDistM,
+            winScaleOverride: v2WindowScale,
+            immersiveTheater: v2ImmersiveTheater,
+            spatialMeta: v2SpatialMeta
+        )
+        let winDistM = winMetrics.winDistM
+        let winHalfW = winMetrics.winHalfW
+        let winHalfH = winMetrics.winHalfH
+
         var winWorld = matrix_identity_float4x4
-        winWorld.columns.3 = SIMD4<Float>(0, 0, -zFgRef, 1.0)
+        winWorld.columns.3 = SIMD4<Float>(0, 0, -winDistM, 1.0)
+
+        let subjectOffsetZ: Float = is3dgs ? 0.0 : 0.16
+        let rawDistM = pose.headPos.z + winDistM + subjectOffsetZ
+        let cushion = SpatialHdrMetalView.computeNearFieldCushion(
+            rawDistM: rawDistM,
+            isSbs: isSbs,
+            isBulletScene: is3dgs && (v2BulletMode == "scene")
+        )
+        let pushZ = cushion.effDistM - rawDistM
+        let effHeadPos = SIMD3<Float>(pose.headPos.x, pose.headPos.y, pose.headPos.z + pushZ)
+        let zNearM = cushion.zNearM
+
+        let effIpdMm = isSbs ? SpatialHdrMetalView.computePercivalComfortIpd(ipdMm: v2IpdMm, effDistM: cushion.effDistM) : 0.0
+        let halfIpd: Float = isSbs ? (effIpdMm * 0.0005) : 0.0
+        let rightDir = pose.headQuat.act(SIMD3<Float>(1, 0, 0))
+        let leftEyeW = effHeadPos - rightDir * halfIpd
+        let rightEyeW = effHeadPos + rightDir * halfIpd
+
+        let useDistortion = isSbs && (abs(v2K1) > 1e-4 || abs(v2K2) > 1e-4)
+        let distortZoom: Float = useDistortion
+            ? max(1.0, 1.0 + max(0.0, v2K1) * 0.85 + max(0.0, v2K2) * 0.72)
+            : 1.0
+        let monoTanHalfY = SpatialHdrMetalView.computeMonoWideFovTanY(
+            winW: winMetrics.winW,
+            winH: winMetrics.winH,
+            winDistM: winDistM,
+            aspect: eyeAspect
+        )
+        let sbsTanHalfY = tanf(min(max(v2FovDeg, 74.0), 110.0) * 0.5 * .pi / 180.0) * distortZoom
+        let tanHalfY = isSbs ? sbsTanHalfY : monoTanHalfY
+        let effShiftNdc: Float = (isSbs && !v2LockHalfScreen) ? v2LensShift : 0.0
+
+        let fishTankLocked = boolParam(v2SpatialMeta, "fishTankLocked", false)
+        let leftProj: simd_float4x4
+        let rightProj: simd_float4x4
+        let leftView: simd_float4x4
+        let rightView: simd_float4x4
+        if fishTankLocked {
+            let pa = SIMD3<Float>(-winHalfW, -winHalfH, -winDistM)
+            let pb = SIMD3<Float>(winHalfW, -winHalfH, -winDistM)
+            let pc = SIMD3<Float>(-winHalfW, winHalfH, -winDistM)
+            let kL = SpatialHdrMetalView.buildKooimaProjection(pa: pa, pb: pb, pc: pc, eyePos: leftEyeW, near: zNearM, far: 120.0)
+            leftProj = kL.proj
+            leftView = kL.view
+            if isSbs {
+                let kR = SpatialHdrMetalView.buildKooimaProjection(pa: pa, pb: pb, pc: pc, eyePos: rightEyeW, near: zNearM, far: 120.0)
+                rightProj = kR.proj
+                rightView = kR.view
+            } else {
+                rightProj = leftProj
+                rightView = leftView
+            }
+        } else {
+            leftProj = SpatialHdrMetalView.buildAsymmetricEyeFrustum(
+                tanHalfY: tanHalfY,
+                aspect: eyeAspect,
+                ndcShift: effShiftNdc,
+                isRightEye: false,
+                isSbs: isSbs,
+                near: zNearM,
+                far: 120.0
+            )
+            rightProj = isSbs
+                ? SpatialHdrMetalView.buildAsymmetricEyeFrustum(
+                    tanHalfY: tanHalfY,
+                    aspect: eyeAspect,
+                    ndcShift: effShiftNdc,
+                    isRightEye: true,
+                    isSbs: true,
+                    near: zNearM,
+                    far: 120.0
+                )
+                : leftProj
+            leftView = SpatialHdrMetalView.viewMatrixFrom(eyePos: leftEyeW, headQuat: pose.headQuat)
+            rightView = SpatialHdrMetalView.viewMatrixFrom(eyePos: rightEyeW, headQuat: pose.headQuat)
+        }
+        let leftVp = leftProj * leftView
+        let rightVp = rightProj * rightView
+
+        let leftProjArr = matArr(leftProj).map { $0.doubleValue }
+        let rightProjArr = matArr(rightProj).map { $0.doubleValue }
+        let monoFovYDeg = Double(2.0 * atanf(monoTanHalfY) * 180.0 / .pi)
+        let opticsSnap: [String: Any] = [
+            "leftProjMat": leftProjArr,
+            "rightProjMat": rightProjArr,
+            "effIpdMm": Double(effIpdMm),
+            "dPhysM": Double(cushion.effDistM),
+            "monoFovYDeg": monoFovYDeg,
+            "winDistM": Double(winDistM),
+            "zNearM": Double(zNearM),
+            "headPos": [Double(effHeadPos.x), Double(effHeadPos.y), Double(effHeadPos.z)],
+            "headQuat": [Double(pose.headQuat.imag.x), Double(pose.headQuat.imag.y), Double(pose.headQuat.imag.z), Double(pose.headQuat.real)]
+        ]
+        stateLock.lock()
+        lastOpticsSnapshot = opticsSnap
+        stateLock.unlock()
 
         let fx: Float
         let fy: Float
@@ -3386,8 +3738,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let intrNumArr: [NSNumber] = [NSNumber(value: fx), NSNumber(value: fy), NSNumber(value: cx), NSNumber(value: cy)]
 
-        let winHalfW = min(max((srcW * 0.5 / max(fx, 1.0)) * zFgRef * 0.94, 0.28), 1.35)
-        let winHalfH = min(max((srcH * 0.5 / max(fy, 1.0)) * zFgRef * 0.94, 0.28), 1.35)
         let minHalf = min(winHalfW, winHalfH)
         let rawCornerRatio = floatParam(vwDict, "corner_radius_ratio", floatParam(winDict, "corner_radius_ratio", 0.04))
         let rawFeatherRatio = floatParam(vwDict, "feather_window_ratio", floatParam(winDict, "feather_ratio", floatParam(winDict, "vr180_feather_frac", 0.03)))
@@ -3406,12 +3756,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "leftVp": matArr(leftVp),
             "rightVp": matArr(rightVp),
             "leftViewMat": matArr(leftView),
-            "leftProjMat": matArr(proj),
+            "leftProjMat": matArr(leftProj),
             "rightViewMat": matArr(rightView),
-            "rightProjMat": matArr(proj),
+            "rightProjMat": matArr(rightProj),
             "leftEyeWorld": [NSNumber(value: leftEyeW.x), NSNumber(value: leftEyeW.y), NSNumber(value: leftEyeW.z)],
             "rightEyeWorld": [NSNumber(value: rightEyeW.x), NSNumber(value: rightEyeW.y), NSNumber(value: rightEyeW.z)],
-            "headWorld": [NSNumber(value: pose.headPos.x), NSNumber(value: pose.headPos.y), NSNumber(value: pose.headPos.z)],
+            "headWorld": [NSNumber(value: effHeadPos.x), NSNumber(value: effHeadPos.y), NSNumber(value: effHeadPos.z)],
             "modelMat": matArr(matrix_identity_float4x4),
             "winWorldMat": matArr(winWorld),
             "srcWidth": NSNumber(value: srcW),
@@ -3432,8 +3782,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "daylightMode": NSNumber(value: daylightMode),
             "k1": NSNumber(value: v2K1),
             "k2": NSNumber(value: v2K2),
-            "lensShiftLeft": NSNumber(value: v2LensShift),
+            "distortZoom": NSNumber(value: distortZoom),
+            "lensShiftLeft": NSNumber(value: effShiftNdc),
             "eyeAspect": NSNumber(value: eyeAspect),
+            "usePortalStencil": true,
+            "glassDissolve": NSNumber(value: 0.0),
+            "apertureExpand": NSNumber(value: 1.0),
             "renderRoomBackdrop": true,
             "nativeGazeHud": isSbs
         ]
@@ -3453,7 +3807,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var splatModel = matrix_identity_float4x4
         splatModel.columns.1.y = -1.0
         splatModel.columns.2.z = -1.0
-        splatModel.columns.3 = SIMD4<Float>(0, 0, -1.55, 1.0)
+        let sceneWinDistM = min(max(winDistM, 0.90), 1.80)
+        splatModel.columns.3 = SIMD4<Float>(0, 0, -sceneWinDistM, 1.0)
         out["splatModelMat"] = matArr(splatModel)
 
         let skipMetaKeys: Set<String> = [
@@ -4514,6 +4869,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let hdrActive = isHdrActiveNow()
         let fpsNow = measuredFps
         let modeStr = currentRenderModeName()
+        stateLock.lock()
+        let opticsSnapCopy = lastOpticsSnapshot
+        stateLock.unlock()
         cmdBuf.addCompletedHandler { _ in
             let encoded = SpatialHdrMetalView.encodePngFromReadbackBuffer(
                 buffer: rbBuf,
@@ -4526,7 +4884,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             DispatchQueue.main.async {
                 switch encoded {
                 case .success(let tuple):
-                    let metrics: [String: Any] = [
+                    var metrics: [String: Any] = [
                         "hdrActive": hdrActive,
                         "edrHeadroom": Double(liveHeadroom),
                         "fps": fpsNow,
@@ -4534,6 +4892,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "maxP3Luma": tuple.maxLuma,
                         "meanShadowLuma": tuple.meanShadowLuma
                     ]
+                    for (ok, ov) in opticsSnapCopy {
+                        metrics[ok] = ov
+                    }
                     for (_, cb) in captures {
                         cb(.success((pngData: tuple.pngData, width: drawW, height: drawH, metrics: metrics)))
                     }

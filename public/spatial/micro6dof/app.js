@@ -2,7 +2,7 @@ import { normalizeMetadata, clampPhysPose, computeCandB2Pose } from './poseEnvel
 import { VisionWindowRenderer } from './visionWindowRenderer.js';
 import { bindMicro6dofControls } from './micro6dofControls.js';
 import { SPATIAL_ENV_CATALOG, SPATIAL_ENV_IDS, normalizeSpatialEnvId } from './visionSpatialEnv.js';
-import { SixDofPoseController, quatToEulerDeg } from './sixDofPoseController.js';
+import { SixDofPoseController, computeOpticalLensShiftLeft, quatToEulerDeg } from './sixDofPoseController.js';
 import {
   Micro6dofVrBoxUi,
   DEFAULT_VR_CALIB,
@@ -2263,6 +2263,17 @@ async function probeNativeCapabilities() {
 function buildNativeV2ViewConfigPayload() {
   const calib = vrBoxUi.getCalib();
   const effectiveHdr = Boolean(state.hdrCapable && state.hdrEnabled);
+  const bufW = (renderer?.canvas?.width || window.innerWidth || 1920);
+  const dpr = renderer?._lastDpr || window.devicePixelRatio || 1;
+  const computedLensShift = computeOpticalLensShiftLeft(
+    calib.ipdMm,
+    bufW,
+    dpr,
+    calib.lensDistancePx,
+    poseController?.displayMetrics || renderer?.displayMetrics || null,
+    Boolean(calib.lockHalfScreen)
+  );
+  const lensShift = Number.isFinite(calib.lensShift) ? calib.lensShift : computedLensShift;
   return {
     viewMode: state.viewMode,
     bulletMode: state.bulletPlacementMode || 'full',
@@ -2272,11 +2283,15 @@ function buildNativeV2ViewConfigPayload() {
     immersiveTheater: Boolean(state.immersiveTheater),
     placementPose: { ...state.placementPose },
     ipdMm: calib.ipdMm,
-    lensShift: calib.lensShift,
+    lensShift,
     k1: calib.k1,
     k2: calib.k2,
     reliefScale: calib.depthRelief ?? 1.0,
     frameLock: Boolean(calib.boxFrame),
+    windowDistM: calib.windowDistM,
+    windowScale: calib.windowScale,
+    fovDeg: calib.fovDeg,
+    lockHalfScreen: Boolean(calib.lockHalfScreen),
   };
 }
 
@@ -2286,6 +2301,77 @@ function syncNativePlayerV2ViewConfig() {
     const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
     if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
       dispPlugin.setViewConfig(buildNativeV2ViewConfigPayload()).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativeV2ManualHeadPose(snap) {
+  if (!state.nativePlayerV2Active || !snap) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
+      dispPlugin.setViewConfig({
+        manualHeadPose: {
+          x: Number(snap.x) || 0,
+          y: Number(snap.y) || 0,
+          z: Number(snap.z) || 0,
+          qx: Number(snap.quat?.[0]) || 0,
+          qy: Number(snap.quat?.[1]) || 0,
+          qz: Number(snap.quat?.[2]) || 0,
+          qw: Number.isFinite(snap.quat?.[3]) ? snap.quat[3] : 1,
+          yawDeg: Number(snap.yawDeg) || 0,
+          pitchDeg: Number(snap.pitchDeg) || 0,
+          rollDeg: Number(snap.rollDeg) || 0,
+          mode: 'manual',
+        },
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativeV2ReplayPoseSample(ev) {
+  if (!state.nativePlayerV2Active || !ev || typeof ev !== 'object') return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
+      const p = Array.isArray(ev.position) ? ev.position : [ev.x ?? 0, ev.y ?? 0, ev.z ?? 0];
+      const q = Array.isArray(ev.orientation) ? ev.orientation : [ev.qx ?? 0, ev.qy ?? 0, ev.qz ?? 0, ev.qw ?? 1];
+      dispPlugin.setViewConfig({
+        replayPoseSample: {
+          x: Number(p[0]) || 0,
+          y: Number(p[1]) || 0,
+          z: Number(p[2]) || 0,
+          qx: Number(q[0]) || 0,
+          qy: Number(q[1]) || 0,
+          qz: Number(q[2]) || 0,
+          qw: Number.isFinite(q[3]) ? q[3] : 1,
+          tsMs: Number.isFinite(ev.t) ? ev.t : (Number.isFinite(ev.cameraTimestampMs) ? ev.cameraTimestampMs : performance.now()),
+          seq: Number.isFinite(ev.seq) ? ev.seq : 0,
+          tracking: ev.trackingState || 'tracking',
+          relocalized: Boolean(ev.relocalized),
+          dof: Number.isFinite(ev.dof) ? ev.dof : 6,
+          mode: 'replay',
+        },
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativeV2ReplayImuSample(ev) {
+  if (!state.nativePlayerV2Active || !ev || typeof ev !== 'object') return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
+      const om = Array.isArray(ev.omega) ? ev.omega : (Array.isArray(ev.rotationRate) ? ev.rotationRate : [0, 0, 0]);
+      dispPlugin.setViewConfig({
+        replayImuSample: {
+          tMs: Number.isFinite(ev.t) ? ev.t : performance.now(),
+          wx: Number(om[0]) || 0,
+          wy: Number(om[1]) || 0,
+          wz: Number(om[2]) || 0,
+          linAccMag: Number.isFinite(ev.linAccMag) ? ev.linAccMag : 0,
+        },
+      }).catch(() => {});
     }
   } catch (_) {}
 }
@@ -2308,7 +2394,7 @@ function syncNativePlayerV2PlaybackState(opts = {}) {
 }
 
 function pushNativeResetTracking(reason = 'recenter', mode = null) {
-  if (!canUseNativePlayerV2()) return;
+  if (!state.nativePlayerV2Active && !canUseNativePlayerV2()) return;
   try {
     const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
     if (dispPlugin && typeof dispPlugin.resetTracking === 'function') {
@@ -3220,6 +3306,7 @@ function setHeadPose(opts = {}, shouldRender = true) {
   state.headQuat[1] = snap.quat[1];
   state.headQuat[2] = snap.quat[2];
   state.headQuat[3] = snap.quat[3];
+  pushNativeV2ManualHeadPose(snap);
   if (shouldRender && state.ready) {
     renderCurrentFrame(false);
   }
@@ -5197,11 +5284,13 @@ window.__MICRO6DOF_TEST__ = {
   triggerDeviceSelfProbeUpload,
   injectNativePoseSample: (ev) => {
     poseController.ingestNativePoseSample(ev);
+    pushNativeV2ReplayPoseSample(ev);
     if (state.ready) renderCurrentFrame(false);
     return getHeadPose();
   },
   injectNativeImuSample: (ev) => {
     poseController.ingestNativeImuSample(ev);
+    pushNativeV2ReplayImuSample(ev);
     if (state.ready) renderCurrentFrame(false);
     return getHeadPose();
   },

@@ -20,7 +20,7 @@
 import { extractHorizontalYawRad, quatConjugate, quatMultiply, quatNormalize, quatRotateVec3 } from '../v2/poseMath.js';
 import { SPATIAL_ENV_CATALOG } from './visionSpatialEnv.js';
 
-const CALIB_STORAGE_KEY = 'micro6dof_vrbox_calib_v9';
+const CALIB_STORAGE_KEY = 'micro6dof_vrbox_calib_v10';
 export const PLACEMENT_STORAGE_KEY = 'micro6dof_spatial_placement_v1';
 const DOCK_W = 1024;
 const DOCK_H = 256;
@@ -483,23 +483,23 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 110,
       k1: 0.14,
       k2: 0.04,
-      windowDistM: 0.90,
-      windowScale: 1.32,
+      windowDistM: 1.40,
+      windowScale: 1.00,
     }),
   }),
   Object.freeze({
     id: 'vrbox_92',
-    label: 'VR盒子近距最佳 90°',
+    label: 'VR盒子近距最佳 92°',
     shortLabel: 'VR近距最佳',
     calib: Object.freeze({
       ipdMm: 63,
       lensDistancePx: 0,
       lockHalfScreen: false,
-      fovDeg: 90,
+      fovDeg: 92,
       k1: 0.0,
       k2: 0.0,
-      windowDistM: 0.90,
-      windowScale: 1.28,
+      windowDistM: 1.40,
+      windowScale: 1.00,
     }),
   }),
   Object.freeze({
@@ -513,8 +513,8 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 94,
       k1: 0.06,
       k2: 0.02,
-      windowDistM: 0.90,
-      windowScale: 1.32,
+      windowDistM: 1.40,
+      windowScale: 1.00,
     }),
   }),
 ]);
@@ -523,11 +523,11 @@ export const DEFAULT_VR_CALIB = Object.freeze({
   ipdMm: 63,
   lensDistancePx: 0,
   lockHalfScreen: false,
-  fovDeg: 90,
+  fovDeg: 92,
   k1: 0,
   k2: 0,
-  windowDistM: 0.90,
-  windowScale: 1.28,
+  windowDistM: 1.40,
+  windowScale: 1.00,
   stereoScale: 1.0,
   depthRelief: 1.00,
   parallaxGain: 1.00,
@@ -578,10 +578,10 @@ export function sanitizeVrCalib(raw, base = DEFAULT_VR_CALIB) {
     ipdMm: Math.round(clampNum(src.ipdMm, 55, 72, b.ipdMm)),
     lensDistancePx: Math.round(clampNum(src.lensDistancePx, 0, 700, b.lensDistancePx)),
     lockHalfScreen: src.lockHalfScreen !== undefined ? Boolean(src.lockHalfScreen) : Boolean(b.lockHalfScreen),
-    fovDeg: Math.round(clampNum(src.fovDeg, 70, 110, b.fovDeg)),
+    fovDeg: Math.round(clampNum(src.fovDeg, 74, 110, b.fovDeg)),
     k1: +clampNum(src.k1, -0.15, 0.45, b.k1).toFixed(2),
     k2: +clampNum(src.k2, -0.15, 0.25, b.k2).toFixed(2),
-    windowDistM: +clampNum(src.windowDistM, 0.50, 2.20, b.windowDistM).toFixed(2),
+    windowDistM: +clampNum(src.windowDistM, 0.65, 2.50, b.windowDistM).toFixed(2),
     windowScale: +clampNum(src.windowScale, 0.60, 2.00, b.windowScale).toFixed(2),
     stereoScale: +clampNum(src.stereoScale, 0.50, 2.00, b.stereoScale).toFixed(2),
     depthRelief: +clampNum(src.depthRelief, 1.00, 2.60, b.depthRelief ?? DEFAULT_VR_CALIB.depthRelief).toFixed(2),
@@ -2044,7 +2044,7 @@ export class Micro6dofVrBoxUi {
         // Top preset strip
         const pY = 86;
         rects.push({ key: 'drw:preQiyu', x: 28, y: pY, w: 248, h: 58, label: '奇遇一代 4K 110°', action: 'applyOpticalPreset', payload: 'qiyu_4k_110', active: this.calib.lockHalfScreen && this.calib.fovDeg === 110, font: '700 18px sans-serif' });
-        rects.push({ key: 'drw:preBox92', x: 290, y: pY, w: 236, h: 58, label: 'VR盒子近距最佳 90°', action: 'applyOpticalPreset', payload: 'vrbox_92', active: !this.calib.lockHalfScreen && this.calib.fovDeg === 90 && this.calib.k1 === 0, font: '700 18px sans-serif' });
+        rects.push({ key: 'drw:preBox92', x: 290, y: pY, w: 236, h: 58, label: 'VR盒子近距最佳 92°', action: 'applyOpticalPreset', payload: 'vrbox_92', active: !this.calib.lockHalfScreen && this.calib.fovDeg === 92 && this.calib.k1 === 0, font: '700 18px sans-serif' });
         rects.push({ key: 'drw:preLarge', x: 540, y: pY, w: 224, h: 58, label: '大屏手机盒子 94°', action: 'applyOpticalPreset', payload: 'large_phone_box', active: !this.calib.lockHalfScreen && this.calib.fovDeg === 94, font: '700 18px sans-serif' });
         rects.push({ key: 'drw:preReset', x: 778, y: pY, w: 218, h: 58, label: '长盯恢复默认', action: 'resetCalib', confirmLong: true, bgColor: 'rgba(239, 68, 68, 0.22)', font: '700 18px sans-serif' });
 

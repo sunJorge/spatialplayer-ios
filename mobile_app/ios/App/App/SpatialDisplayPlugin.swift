@@ -1003,6 +1003,14 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let k2 = call.getFloat("k2")
         let reliefScale = call.getFloat("reliefScale")
         let frameLock = call.getBool("frameLock")
+        let windowDistM = call.getFloat("windowDistM")
+        let windowScale = call.getFloat("windowScale")
+        let fovDeg = call.getFloat("fovDeg")
+        let lockHalfScreen = call.getBool("lockHalfScreen")
+        let immersiveTheater = call.getBool("immersiveTheater")
+        let manualHeadPose = call.getObject("manualHeadPose")
+        let replayPoseSample = call.getObject("replayPoseSample")
+        let replayImuSample = call.getObject("replayImuSample")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1019,7 +1027,15 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 k1: k1,
                 k2: k2,
                 reliefScale: reliefScale,
-                frameLock: frameLock
+                frameLock: frameLock,
+                windowDistM: windowDistM,
+                windowScale: windowScale,
+                fovDeg: fovDeg,
+                lockHalfScreen: lockHalfScreen,
+                immersiveTheater: immersiveTheater,
+                manualHeadPose: manualHeadPose,
+                replayPoseSample: replayPoseSample,
+                replayImuSample: replayImuSample
             )
             call.resolve(["ok": true])
         }
