@@ -334,7 +334,21 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
             let effHdr = (metrics["hdrModeEnabled"] as? Bool) ?? false
             self.applyEdrPreferenceOnLayerTree(self.bridge?.webView?.layer, enabled: effHdr)
-            if !effHdr {
+            if let vc = self.bridge?.viewController as? SpatialBridgeViewController,
+               let metalView = vc.hdrMetalView,
+               metalView.isNativeV2Active() {
+                metalView.updateViewConfig(
+                    viewMode: nil,
+                    bulletMode: nil,
+                    hdrEnabled: effHdr,
+                    ipdMm: nil,
+                    lensShift: nil,
+                    k1: nil,
+                    k2: nil,
+                    reliefScale: nil,
+                    frameLock: nil
+                )
+            } else if !effHdr {
                 self.splatLoadGeneration &+= 1
                 self.activeSplatDownloadTask?.cancel()
                 self.activeSplatDownloadTask = nil
@@ -1082,6 +1096,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                         "metrics": frame.metrics
                     ])
                 case .failure(let err):
+                    NSLog("[SpatialDisplay] captureEvalFrame failed: \(err.localizedDescription)")
                     call.resolve([
                         "ok": false,
                         "error": err.localizedDescription

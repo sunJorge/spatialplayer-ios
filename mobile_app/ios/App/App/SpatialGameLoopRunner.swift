@@ -377,9 +377,11 @@ public final class SpatialGameLoopRunner {
         let token = "ios_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_"))"
         let wrapped = """
         (function(){
+          window.__GCP_EVAL_ACTIVE_TOKEN__ = '\(token)';
           window.__GCP_EVAL_RES = window.__GCP_EVAL_RES || {};
           window.__GCP_EVAL_RES['\(token)'] = { done: false };
           Promise.resolve().then(async function(){
+            const __myEvalToken = '\(token)';
             \(script)
           }).then(function(val){
             window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: true, val: val };
@@ -433,7 +435,7 @@ public final class SpatialGameLoopRunner {
         var lastStage = ""
         let stageSem = DispatchSemaphore(value: 0)
         DispatchQueue.main.async {
-            webView.evaluateJavaScript("String(window.__EVAL_STAGE__ || '')") { val, _ in
+            webView.evaluateJavaScript("(function(){ window.__GCP_EVAL_ACTIVE_TOKEN__ = '__CANCELLED__'; return String(window.__EVAL_STAGE__ || ''); })()") { val, _ in
                 if let s = val as? String { lastStage = s }
                 stageSem.signal()
             }
@@ -452,8 +454,15 @@ public final class SpatialGameLoopRunner {
         const postBase = \(qPostBase);
         const targetClip = \(qClip);
         const isFirst = \(firstBool);
+        const myEvalToken = typeof __myEvalToken === 'string' ? __myEvalToken : '';
+        function assertEvalActive() {
+          if (myEvalToken && window.__GCP_EVAL_ACTIVE_TOKEN__ !== myEvalToken) {
+            throw new Error('EVAL_CANCELLED:' + targetClip);
+          }
+        }
 
         async function captureEvalPngDataUrl() {
+          assertEvalActive();
           window.__LAST_NATIVE_CAPTURE_METRICS__ = null;
           const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
           const root = document.documentElement;
@@ -461,6 +470,7 @@ public final class SpatialGameLoopRunner {
           if (nativeActive && sd && typeof sd.captureEvalFrame === 'function') {
             try {
               const capRes = await sd.captureEvalFrame({ includeOverlay: false });
+              assertEvalActive();
               if (capRes && capRes.metrics) {
                 window.__LAST_NATIVE_CAPTURE_METRICS__ = capRes.metrics;
               }
@@ -469,10 +479,12 @@ public final class SpatialGameLoopRunner {
               }
             } catch (_e) {}
           }
+          assertEvalActive();
           return await api.captureRafPngDataUrl(4500);
         }
 
         async function uploadPng(relName, dataUrl) {
+          assertEvalActive();
           if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,')) return { saved: false };
           const binStr = atob(dataUrl.slice('data:image/png;base64,'.length));
           const u8 = new Uint8Array(binStr.length);
@@ -482,13 +494,16 @@ public final class SpatialGameLoopRunner {
             headers: { 'Content-Type': 'image/png' },
             body: u8
           });
+          assertEvalActive();
           return { saved: r.ok, bytes: u8.length, file: relName };
         }
 
         async function settleFrames(n = 8) {
           for (let i = 0; i < n; i++) {
+            assertEvalActive();
             await new Promise(r => requestAnimationFrame(r));
           }
+          assertEvalActive();
         }
 
         if (isFirst) {

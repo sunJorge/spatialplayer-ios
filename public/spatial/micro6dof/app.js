@@ -5093,16 +5093,24 @@ async function runRealtimeBench(durationSec = 2.0) {
     await window.__MICRO6DOF_TEST__.waitReady(15000);
   }
   const durMs = Math.max(250, Number(durationSec) * 1000);
-  const wasPaused = video.paused;
-  video.loop = true;
-  try {
-    await video.play();
-    armRvfc();
-  } catch (_) {}
+  const usingNativeMedia = Boolean(state.nativePlayerV2Active || state.nativeHdrMetalActive);
+  const wasPaused = usingNativeMedia ? !state.nativeHdrPlaying : video.paused;
+  if (!usingNativeMedia) {
+    video.loop = true;
+    try {
+      await video.play();
+      armRvfc();
+    } catch (_) {}
+  } else if (!state.nativeHdrPlaying) {
+    state.nativeHdrPlaying = true;
+    pushNativeHdrPlaybackUpdate({ playing: true });
+  }
 
   await new Promise((r) => setTimeout(r, 150));
 
-  const q0 = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : { droppedVideoFrames: 0 };
+  const q0 = (!usingNativeMedia && video.getVideoPlaybackQuality)
+    ? video.getVideoPlaybackQuality()
+    : { droppedVideoFrames: 0 };
   const deltas = [];
   state._benchActive = true;
   const t0 = performance.now();
@@ -5126,9 +5134,16 @@ async function runRealtimeBench(durationSec = 2.0) {
 
   state._benchActive = false;
   const totalSec = Math.max(0.001, (performance.now() - t0) / 1000);
-  const q1 = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : { droppedVideoFrames: 0 };
+  const q1 = (!usingNativeMedia && video.getVideoPlaybackQuality)
+    ? video.getVideoPlaybackQuality()
+    : { droppedVideoFrames: 0 };
 
-  if (wasPaused) video.pause();
+  if (!usingNativeMedia) {
+    if (wasPaused) video.pause();
+  } else if (wasPaused) {
+    state.nativeHdrPlaying = false;
+    pushNativeHdrPlaybackUpdate({ playing: false });
+  }
   updatePlayButtonHud();
 
   const sorted = [...deltas].sort((a, b) => a - b);

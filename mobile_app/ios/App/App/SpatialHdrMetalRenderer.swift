@@ -2775,6 +2775,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return isActive && renderMode != .idle
     }
 
+    public func isNativeV2Active() -> Bool {
+        return nativeV2Configured
+    }
+
     public func currentEffectiveEdrCap() -> Float {
         return lastEffectiveEdrCap
     }
