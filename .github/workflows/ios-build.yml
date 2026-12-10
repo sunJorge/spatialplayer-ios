@@ -227,6 +227,12 @@ jobs:
       - name: Build iOS Simulator App & Run Smoke Test
         run: |
           set -euo pipefail
+          SIM_UDID=$(node --input-type=module -e "import { execFileSync } from 'node:child_process'; import { selectBestIphoneSimulator } from './tools/ios_sim_smoke.mjs'; const j = JSON.parse(execFileSync('xcrun', ['simctl', 'list', 'devices', 'available', '-j'], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024 })); console.log(selectBestIphoneSimulator(j).udid);" || true)
+          if [[ -n "${SIM_UDID:-}" ]]; then
+            echo "Pre-booting iOS Simulator $SIM_UDID in parallel with xcodebuild..."
+            xcrun simctl boot "$SIM_UDID" >/dev/null 2>&1 || true
+          fi
+
           xcodebuild build \
             -project mobile_app/ios/App/App.xcodeproj \
             -scheme App \
@@ -237,6 +243,10 @@ jobs:
             -clonedSourcePackagesDirPath "$HOME/.cache/spatialplayer-spm" \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO
+
+          if [[ -n "${SIM_UDID:-}" ]]; then
+            xcrun simctl bootstatus "$SIM_UDID" -b
+          fi
 
           node tools/ios_sim_smoke.mjs \
             --app "$RUNNER_TEMP/sim_dd/Build/Products/Debug-iphonesimulator/App.app" \
