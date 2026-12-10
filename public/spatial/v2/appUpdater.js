@@ -213,15 +213,22 @@ export async function verifyManifestSignatureEd25519(
 }
 
 function parseSemverParts(ver) {
-  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i.exec(String(ver || '').trim());
-  return m ? [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0)] : null;
+  const m = /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/i.exec(String(ver || '').trim());
+  return m ? { core: [Number(m[1] || 0), Number(m[2] || 0), Number(m[3] || 0)], pre: m[4] ? m[4].split('.') : [] } : null;
 }
 
 export function compareSemver(a, b) {
-  const pa = parseSemverParts(a) || [0, 0, 0];
-  const pb = parseSemverParts(b) || [0, 0, 0];
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  const pa = parseSemverParts(a) || { core: [0, 0, 0], pre: [] };
+  const pb = parseSemverParts(b) || { core: [0, 0, 0], pre: [] };
+  for (let i = 0; i < 3; i++) if (pa.core[i] !== pb.core[i]) return pa.core[i] > pb.core[i] ? 1 : -1;
+  if (!pa.pre.length || !pb.pre.length) return pa.pre.length === pb.pre.length ? 0 : (pa.pre.length ? -1 : 1);
+  for (let i = 0, len = Math.max(pa.pre.length, pb.pre.length); i < len; i++) {
+    if (i >= pa.pre.length || i >= pb.pre.length) return i >= pa.pre.length ? -1 : 1;
+    const ai = pa.pre[i], bi = pb.pre[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai), bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) > Number(bi) ? 1 : -1;
+    return aNum !== bNum ? (aNum ? -1 : 1) : (ai < bi ? -1 : 1);
   }
   return 0;
 }

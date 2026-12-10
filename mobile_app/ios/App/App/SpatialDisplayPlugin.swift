@@ -1032,6 +1032,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let manualHeadPose = call.getObject("manualHeadPose")
         let replayPoseSample = call.getObject("replayPoseSample")
         let replayImuSample = call.getObject("replayImuSample")
+        let placementPose = call.getObject("placementPose")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1056,22 +1057,27 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 immersiveTheater: immersiveTheater,
                 manualHeadPose: manualHeadPose,
                 replayPoseSample: replayPoseSample,
-                replayImuSample: replayImuSample
+                replayImuSample: replayImuSample,
+                placementPose: placementPose
             )
-            call.resolve(["ok": true])
+            call.resolve([
+                "ok": true,
+                "poseState": metalView.currentPoseStateSnapshot()
+            ])
         }
     }
 
     @objc func resetTracking(_ call: CAPPluginCall) {
         let reason = call.getString("reason") ?? "recenter"
         let mode = call.getString("mode")
+        let isolateEval = call.getBool("isolateEval", false)
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
             let pose = vc?.posePlugin ?? self?.boundPosePlugin
             let metalView = vc?.hdrMetalView ?? self?.boundMetalView
             pose?.resetNativeTracking(reason: reason, mode: mode)
-            metalView?.resetNativeTrackingState(reason: reason, mode: mode ?? "world")
+            metalView?.resetNativeTrackingState(reason: reason, mode: mode ?? "world", isolateEval: isolateEval)
             call.resolve(["ok": true])
         }
     }

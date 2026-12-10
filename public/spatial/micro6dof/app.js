@@ -2539,7 +2539,7 @@ function pushNativeHdrPlaybackUpdate(opts = {}) {
 }
 
 function canUseNativeMetal3dgs() {
-  if (captureMode || !state.hdrCapable || !state.hdrEnabled || !state.ready || !renderer) return false;
+  if (captureMode || qs.get('nativePlayer') === '0' || !state.hdrCapable || !state.hdrEnabled || !state.ready || !renderer) return false;
   if (state.hdrEngineKind === 'webgpu_edr') return false;
   const dm = typeof poseController !== 'undefined' && poseController ? poseController.displayMetrics : null;
   const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
@@ -2741,6 +2741,7 @@ async function syncActiveHdrEngine(opts = {}) {
   const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   const canNativeMetal = Boolean(
     !captureMode &&
+    qs.get('nativePlayer') !== '0' &&
     !state.bulletActive &&
     state.ready &&
     state.meta &&
@@ -2921,6 +2922,7 @@ async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } 
     effectiveHdr &&
     !webgpuOk &&
     !captureMode &&
+    qs.get('nativePlayer') !== '0' &&
     !state.bulletActive &&
     dm?.nativeHdrMetalSupported
   );
@@ -5299,15 +5301,19 @@ window.__MICRO6DOF_TEST__ = {
   getPostureMode: () => poseController.getPostureMode(),
   captureRafPngDataUrl,
   triggerDeviceSelfProbeUpload,
-  injectNativePoseSample: (ev) => {
+  injectNativePoseSample: (ev, opts = {}) => {
     poseController.ingestNativePoseSample(ev);
-    pushNativeV2ReplayPoseSample(ev);
+    if (!opts?.skipNativeBridge) {
+      pushNativeV2ReplayPoseSample(ev);
+    }
     if (state.ready) renderCurrentFrame(false);
     return getHeadPose();
   },
-  injectNativeImuSample: (ev) => {
+  injectNativeImuSample: (ev, opts = {}) => {
     poseController.ingestNativeImuSample(ev);
-    pushNativeV2ReplayImuSample(ev);
+    if (!opts?.skipNativeBridge) {
+      pushNativeV2ReplayImuSample(ev);
+    }
     if (state.ready) renderCurrentFrame(false);
     return getHeadPose();
   },

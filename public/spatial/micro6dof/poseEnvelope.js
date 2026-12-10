@@ -80,10 +80,16 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
   };
 
   const rawWin = rawMeta.window ?? {};
-  const cropX0 = finiteOr(rawWin.crop_x0, 0);
-  const cropY0 = finiteOr(rawWin.crop_y0, 0);
-  const cropX1 = finiteOr(rawWin.crop_x1, srcW);
-  const cropY1 = finiteOr(rawWin.crop_y1, srcH);
+  const rawCropX0 = finiteOr(rawWin.crop_x0, 0);
+  const rawCropY0 = finiteOr(rawWin.crop_y0, 0);
+  const rawCropX1 = finiteOr(rawWin.crop_x1, srcW);
+  const rawCropY1 = finiteOr(rawWin.crop_y1, srcH);
+  const validCropX = rawCropX0 >= 0 && rawCropX1 > rawCropX0 && rawCropX1 <= srcW;
+  const validCropY = rawCropY0 >= 0 && rawCropY1 > rawCropY0 && rawCropY1 <= srcH;
+  const cropX0 = validCropX ? rawCropX0 : 0;
+  const cropX1 = validCropX ? rawCropX1 : srcW;
+  const cropY0 = validCropY ? rawCropY0 : 0;
+  const cropY1 = validCropY ? rawCropY1 : srcH;
   const winW = Math.max(1, finiteOr(rawWin.win_width, cropX1 - cropX0));
   const winH = Math.max(1, finiteOr(rawWin.win_height, cropY1 - cropY0));
   const zWin = positiveFiniteOr(rawWin.z_win_m ?? cam.z_win_m ?? rawWin.distance_m, zFg);
@@ -111,9 +117,17 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
     ? rawVw.env_color.map((c) => finiteOr(c, 5 / 255))
     : [5 / 255, 5 / 255, 7 / 255];
 
+  const rawVwWindowScale = rawVw.window_scale ?? rawWin.window_scale;
+  const rawVwLongEdgeDeg = rawVw.long_edge_deg ?? rawWin.long_edge_deg;
   const visionWindow = {
     screen_dist_m: positiveFiniteOr(rawVw.screen_dist_m, 1.30),
     window_dist_m: positiveFiniteOr(rawVw.window_dist_m, 1.20),
+    window_scale: Number.isFinite(Number(rawVwWindowScale)) && Number(rawVwWindowScale) > 0
+      ? clampNum(Number(rawVwWindowScale), 0.60, 2.00)
+      : 1.0,
+    long_edge_deg: Number.isFinite(Number(rawVwLongEdgeDeg)) && Number(rawVwLongEdgeDeg) > 0
+      ? clampNum(Number(rawVwLongEdgeDeg), 20.0, 88.0)
+      : null,
     corner_radius_ratio: finiteOr(rawVw.corner_radius_ratio ?? rawWin.corner_radius_ratio, 0.04),
     feather_window_ratio: finiteOr(
       rawVw.feather_window_ratio ?? rawWin.feather_ratio ?? rawWin.vr180_feather_frac,
@@ -536,12 +550,14 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
   const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 1.40);
   const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.40);
   const winDistM = clampNum(positiveFiniteOr(opts.windowDistM, baseWinDistM), 0.65, 2.50);
-  const scale = clampNum(positiveFiniteOr(opts.windowScale, 1.0), 0.60, 2.00);
+  const metaScale = positiveFiniteOr(visionWindow?.window_scale, 1.0);
+  const scale = clampNum(positiveFiniteOr(opts.windowScale, metaScale), 0.60, 2.00);
   const immersiveTheater = Boolean(opts.immersiveTheater);
   const defaultLongDeg = immersiveTheater
     ? (aspect >= 1.2 ? 62.0 : 52.0)
     : 42.0;
-  const longEdgeDeg = clampNum(positiveFiniteOr(opts.longEdgeDeg, defaultLongDeg), 20.0, 88.0);
+  const metaLongDeg = positiveFiniteOr(visionWindow?.long_edge_deg, defaultLongDeg);
+  const longEdgeDeg = clampNum(positiveFiniteOr(opts.longEdgeDeg, metaLongDeg), 20.0, 88.0);
 
   // Anchor physical portal dimensions to ACTUAL `winDistM` (never hardcoded 1.30m!) so closer
   // windows stay naturally proportioned (~77deg H-FOV) instead of exploding into 107deg billboards

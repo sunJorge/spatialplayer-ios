@@ -100,6 +100,7 @@ public final class SpatialGameLoopRunner {
 
         var evalTag = "ios_game_loop"
         var clipIds: [String] = []
+        var disableNativePlayer = false
         var fatalErrorMsg: String? = nil
         var clipReports: [[String: Any]] = []
         var deviceMeta: [String: Any] = buildBaseDeviceMeta()
@@ -147,6 +148,11 @@ public final class SpatialGameLoopRunner {
            let cfgJson = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
             if let t = cfgJson["tag"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 evalTag = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let np = cfgJson["nativePlayer"] as? Bool, np == false {
+                disableNativePlayer = true
+            } else if let npNum = cfgJson["nativePlayer"] as? NSNumber, npNum.intValue == 0 {
+                disableNativePlayer = true
             }
             if let arr = cfgJson["clips"] as? [String] {
                 for rawId in arr {
@@ -200,7 +206,8 @@ public final class SpatialGameLoopRunner {
         let baseUrl = "http://127.0.0.1:\(port)"
         let encodedServer = baseUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? baseUrl
         let encodedClip = firstClip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? firstClip
-        let launchQuery = "server=\(encodedServer)&clip=\(encodedClip)&eval=1"
+        let nativePlayerSuffix = disableNativePlayer ? "&nativePlayer=0" : ""
+        let launchQuery = "server=\(encodedServer)&clip=\(encodedClip)&eval=1\(nativePlayerSuffix)"
 
         // 3. Inject launch query into SpatialBridgeViewController (cold or warm) and wait for WKWebView
         guard let wv = waitForWebViewAndInjectQuery(launchQuery, expectedPort: port, timeoutSec: 25.0) else {
@@ -328,13 +335,22 @@ public final class SpatialGameLoopRunner {
                         if hasEvalUrl && !isLoading {
                             readyWv = wv
                         } else if !isLoading,
-                                  !curUrl.isEmpty,
-                                  curUrl != "about:blank",
                                   Date().timeIntervalSince(lastNavAttempt) >= 2.5 {
                             lastNavAttempt = Date()
                             let targetPath = "/micro6dof.html?\(query)"
-                            let jsNav = "window.location.replace(\(Self.jsonStringLiteral(targetPath)));"
-                            wv.evaluateJavaScript(jsNav, completionHandler: nil)
+                            if curUrl.isEmpty || curUrl == "about:blank" {
+                                let baseUrl = vc.bridge?.config.localURL ?? URL(string: "capacitor://localhost")!
+                                if var comp = URLComponents(url: baseUrl, resolvingAgainstBaseURL: false) {
+                                    comp.path = "/micro6dof.html"
+                                    comp.percentEncodedQuery = query
+                                    if let targetUrl = comp.url {
+                                        wv.load(URLRequest(url: targetUrl))
+                                    }
+                                }
+                            } else {
+                                let jsNav = "window.location.replace(\(Self.jsonStringLiteral(targetPath)));"
+                                wv.evaluateJavaScript(jsNav, completionHandler: nil)
+                            }
                         }
                     }
                 }
@@ -400,9 +416,12 @@ public final class SpatialGameLoopRunner {
                 armSem.signal()
             }
         }
-        _ = armSem.wait(timeout: .now() + 5.0)
+        let armWaitRes = armSem.wait(timeout: .now() + 5.0)
         if let err = armError {
             return .failure(err)
+        }
+        if armWaitRes == .timedOut {
+            return .failure(NSError(domain: "SpatialGameLoopRunner", code: -9, userInfo: [NSLocalizedDescriptionKey: "Timed out arming JS eval script"]))
         }
 
         let deadline = Date().addingTimeInterval(timeoutSec)
@@ -460,14 +479,16 @@ public final class SpatialGameLoopRunner {
             throw new Error('EVAL_CANCELLED:' + targetClip);
           }
         }
+        const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
+        function isNativeActiveNow() {
+          const root = document.documentElement;
+          return Boolean(root && (root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active')));
+        }
 
         async function captureEvalPngDataUrl() {
           assertEvalActive();
           window.__LAST_NATIVE_CAPTURE_METRICS__ = null;
-          const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
-          const root = document.documentElement;
-          const nativeActive = root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active');
-          if (nativeActive && sd && typeof sd.captureEvalFrame === 'function') {
+          if (isNativeActiveNow() && sd && typeof sd.captureEvalFrame === 'function') {
             try {
               const capRes = await sd.captureEvalFrame({ includeOverlay: false });
               assertEvalActive();
@@ -554,13 +575,17 @@ public final class SpatialGameLoopRunner {
         await api.setHdrEnabled(true);
         await api.applyHdrSimpleMode('balanced', { persist: false });
         api.setPose(0, 0, 0);
+        if (isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function') {
+          try { await sd.setViewConfig({ manualHeadPose: { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1 } }); } catch (_e) {}
+        }
         await settleFrames(8);
         const hdrPng = await captureEvalPngDataUrl();
         const hdrFile = targetClip + '__mono_neutral_hdr.png';
         const hdrUp = await uploadPng(hdrFile, hdrPng);
         scenarios.mono_neutral_hdr = {
           frameFile: hdrUp.saved ? hdrFile : null,
-          hdrState: api.getHdrState()
+          hdrState: api.getHdrState(),
+          nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
         // 3. Oblique Yaw +-22 deg sweep
@@ -597,16 +622,37 @@ public final class SpatialGameLoopRunner {
         // 5. Dynamic 60Hz 6DoF walk-in + 6-frame fixed-occluder reverse-drift injection
         window.__EVAL_STAGE__ = targetClip + ':5_occluder_replay';
         api.recenter();
+        const nativePoseEnabled = Boolean(isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function');
+        if (nativePoseEnabled && typeof sd.resetTracking === 'function') {
+          try { await sd.resetTracking({ reason: 'recenter', mode: 'world', isolateEval: true }); } catch (_e) {}
+        }
+        const occSampleOpts = nativePoseEnabled ? { skipNativeBridge: true } : undefined;
         let simZ = 0.0;
+        let nativeZBeforeOcc = 0.0;
+        let nativeMaxBackDeltaM = 0.0;
+        let nativeOccDamped = 0;
+        let nativeRelocAbsorbed = 0;
+        let nativeTrackingState = 'unknown';
         for (let i = 0; i < 15; i++) {
           await new Promise(r => requestAnimationFrame(r));
           const nowT = performance.now();
           simZ -= 0.006;
-          api.injectNativeImuSample({ linAcc: [0, 0, -0.65], linAccMag: 0.65, imuHz: 200, t: nowT });
+          api.injectNativeImuSample({ linAcc: [0, 0, -0.65], linAccMag: 0.65, imuHz: 200, t: nowT }, occSampleOpts);
           api.injectNativePoseSample({
             position: [0, 0, simZ], orientation: [0, 0, 0, 1],
             trackingState: 'tracking', trackingFailureReason: 'none', poseHz: 60, t: nowT
-          });
+          }, occSampleOpts);
+          if (nativePoseEnabled) {
+            try {
+              const res = await sd.setViewConfig({
+                replayImuSample: { tMs: nowT, wx: 0, wy: 0, wz: 0, linAccMag: 0.65 },
+                replayPoseSample: { x: 0, y: 0, z: simZ, qx: 0, qy: 0, qz: 0, qw: 1, tsMs: nowT, tracking: 'tracking', dof: 6 }
+              });
+              if (res && res.poseState && Array.isArray(res.poseState.pos)) {
+                nativeZBeforeOcc = Number(res.poseState.pos[2]) || 0;
+              }
+            } catch (_e) {}
+          }
         }
         const zBeforeOcc = Number(api.getHeadPose().z) || 0;
         let maxBackDeltaM = 0;
@@ -614,22 +660,52 @@ public final class SpatialGameLoopRunner {
           await new Promise(r => requestAnimationFrame(r));
           const nowT = performance.now();
           simZ += 0.005;
-          api.injectNativeImuSample({ linAcc: [0.01, 0.01, 0.01], linAccMag: 0.017, imuHz: 200, t: nowT });
+          api.injectNativeImuSample({ linAcc: [0.01, 0.01, 0.01], linAccMag: 0.017, imuHz: 200, t: nowT }, occSampleOpts);
           api.injectNativePoseSample({
             position: [0, 0, simZ], orientation: [0, 0, 0, 1],
             trackingState: 'tracking', trackingFailureReason: 'none', poseHz: 60, t: nowT
-          });
+          }, occSampleOpts);
           const zNow = Number(api.getHeadPose().z) || 0;
           if (zNow - zBeforeOcc > maxBackDeltaM) maxBackDeltaM = zNow - zBeforeOcc;
+          if (nativePoseEnabled) {
+            try {
+              const res = await sd.setViewConfig({
+                replayImuSample: { tMs: nowT, wx: 0, wy: 0, wz: 0, linAccMag: 0.017 },
+                replayPoseSample: { x: 0, y: 0, z: simZ, qx: 0, qy: 0, qz: 0, qw: 1, tsMs: nowT, tracking: 'tracking', dof: 6 }
+              });
+              const ps = res && res.poseState ? res.poseState : null;
+              if (ps && Array.isArray(ps.pos)) {
+                const nzNow = Number(ps.pos[2]) || 0;
+                if (nzNow - nativeZBeforeOcc > nativeMaxBackDeltaM) nativeMaxBackDeltaM = nzNow - nativeZBeforeOcc;
+                nativeOccDamped = Number(ps.occluderDampedCount) || nativeOccDamped;
+                nativeRelocAbsorbed = Number(ps.relocAbsorbedCount) || nativeRelocAbsorbed;
+                if (ps.trackingState) nativeTrackingState = String(ps.trackingState);
+              }
+            } catch (_e) {}
+          }
+        }
+        if (nativePoseEnabled) {
+          try { await sd.setViewConfig({ manualHeadPose: { clear: true } }); } catch (_e) {}
         }
         const occStats = api.getStats();
         const notices = api.getVrStatusNotices ? api.getVrStatusNotices() : null;
         const autoAlign = api.getVrAutoAlignState ? api.getVrAutoAlignState() : null;
+        const jsMaxBackDriftMm = +(maxBackDeltaM * 1000).toFixed(2);
+        const jsOccluderDampedCount = occStats.occluderDampedCount || 0;
+        const jsRelocAbsorbedCount = occStats.relocAbsorbedCount || 0;
+        const nativeMaxBackDriftMm = nativePoseEnabled ? +(nativeMaxBackDeltaM * 1000).toFixed(2) : null;
         scenarios.mono_6dof_occluder_replay = {
-          zBeforeOccM: +zBeforeOcc.toFixed(5),
-          maxBackDriftMm: +(maxBackDeltaM * 1000).toFixed(2),
-          occluderDampedCount: occStats.occluderDampedCount || 0,
-          relocAbsorbedCount: occStats.relocAbsorbedCount || 0,
+          zBeforeOccM: +(nativePoseEnabled ? nativeZBeforeOcc : zBeforeOcc).toFixed(5),
+          maxBackDriftMm: nativePoseEnabled ? nativeMaxBackDriftMm : jsMaxBackDriftMm,
+          occluderDampedCount: nativePoseEnabled ? nativeOccDamped : jsOccluderDampedCount,
+          relocAbsorbedCount: nativePoseEnabled ? nativeRelocAbsorbed : jsRelocAbsorbedCount,
+          jsMaxBackDriftMm,
+          jsOccluderDampedCount,
+          jsRelocAbsorbedCount,
+          nativeMaxBackDriftMm,
+          nativeOccluderDampedCount: nativePoseEnabled ? nativeOccDamped : null,
+          nativeRelocAbsorbedCount: nativePoseEnabled ? nativeRelocAbsorbed : null,
+          nativeTrackingState: nativePoseEnabled ? nativeTrackingState : null,
           autoAlignState: autoAlign ? autoAlign.state : null,
           noticeShownCount: notices ? (notices.shownCount || 0) : 0
         };
@@ -683,18 +759,37 @@ public final class SpatialGameLoopRunner {
             };
             requestAnimationFrame(tick);
           });
+          // Capture post-sweep frame & Metal nativeMetrics (FPS, p95FrameMs, droppedFrames)
+          await captureEvalPngDataUrl();
+          const postMetrics = window.__LAST_NATIVE_CAPTURE_METRICS__ || null;
           btDeltas.sort((a, b) => a - b);
           const btMean = btDeltas.reduce((acc, v) => acc + v, 0) / Math.max(1, btDeltas.length);
           const btP95 = btDeltas[Math.min(btDeltas.length - 1, Math.floor(btDeltas.length * 0.95))] || 0;
           const btState = api.getBulletTimeState ? api.getBulletTimeState() : null;
+          const rafFps = +(btDeltas.length / 1.2).toFixed(2);
+          const nativeFpsVal = (postMetrics && Number.isFinite(Number(postMetrics.fps)) && Number(postMetrics.fps) > 0)
+            ? +Number(postMetrics.fps).toFixed(2)
+            : null;
+          const btNativeNow = isNativeActiveNow();
           btResult = {
             available: true,
             frameFile: btUp.saved ? btFile : null,
-            fps: +(btDeltas.length / 1.2).toFixed(2),
+            fps: nativeFpsVal ?? rafFps,
+            rafFps,
+            nativeFps: nativeFpsVal,
+            nativeRenderer: Boolean(btNativeNow),
+            activeBackend: (postMetrics && postMetrics.activeBackend)
+              ? String(postMetrics.activeBackend)
+              : (btNativeNow ? 'metal_hdr' : 'webgl2'),
             meanFrameMs: +btMean.toFixed(2),
-            p95FrameMs: +btP95.toFixed(2),
+            p95FrameMs: (postMetrics && Number.isFinite(Number(postMetrics.p95FrameMs)))
+              ? +Number(postMetrics.p95FrameMs).toFixed(2)
+              : +btP95.toFixed(2),
+            droppedFrames: (postMetrics && Number.isFinite(Number(postMetrics.droppedFrames)))
+              ? Number(postMetrics.droppedFrames)
+              : null,
             bulletState: btState,
-            nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
+            nativeMetrics: postMetrics
           };
           await api.exitBulletTime();
         } catch (btErr) {
