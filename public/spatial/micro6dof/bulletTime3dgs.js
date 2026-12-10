@@ -994,6 +994,18 @@ export class BulletTime3dgsController {
     }
   }
 
+  setDeviceTier(tier) {
+    if (!tier || typeof tier !== 'object') return;
+    this.deviceTier = tier;
+    this._maxCacheEntries = Math.max(1, Number(tier?.bulletMaxCacheEntries ?? this._maxCacheEntries ?? 1));
+    if (this._spark) {
+      this._spark.maxStdDev = tier?.bulletMaxStdDev ?? this._spark.maxStdDev;
+      this._spark.minPixelRadius = tier?.bulletMinPixelRadius ?? this._spark.minPixelRadius;
+      this._spark.maxPixelRadius = tier?.bulletMaxPixelRadius ?? this._spark.maxPixelRadius;
+      this._spark.minAlpha = tier?.bulletMinAlpha ?? this._spark.minAlpha;
+    }
+  }
+
   /** Asset URL + effective placement for a moment: requested mode and quality/tier rendition, with clean fallbacks. */
   _pickMomentAsset(moment, placementMode = 'full') {
     const preferMobile = this.qualityPreference === 'mobile'
@@ -1613,30 +1625,45 @@ export class BulletTime3dgsController {
   _applyTierSparkBudgets(isSbs, macroFrac) {
     const tier = this.deviceTier;
     const isMobilePerf = isMobilePerfTier(tier);
+    const hasCappedBudgets = isMobilePerf
+      || Boolean(tier?.isAndroidFlagship)
+      || tier?.id === 'ios_standard'
+      || (Number(tier?.bulletCloseupRtScale ?? 1) < 0.999)
+      || (Number(tier?.bulletSbsRtScale ?? 1) < 0.999);
+    const mCl = Math.max(0.0, Math.min(1.0, Number.isFinite(macroFrac) ? macroFrac : 0.0));
     let effRtScale = tier?.bulletRtScale ?? 1.0;
-    if (isMobilePerf) {
+    if (hasCappedBudgets) {
       if (isSbs) {
         effRtScale = tier.bulletSbsRtScale ?? 0.58;
-        this._spark.maxStdDev = Math.sqrt(2.6);
-        this._spark.minPixelRadius = tier.bulletSbsMinPixelRadius ?? 0.82;
-        this._spark.maxPixelRadius = Math.min(tier.bulletMaxPixelRadius ?? 112, 64);
-        this._spark.minAlpha = 20.0 / 255.0;
+        if (this._spark) {
+          this._spark.maxStdDev = isMobilePerf
+            ? Math.sqrt(2.6)
+            : Math.min(tier.bulletMaxStdDev ?? Math.sqrt(4.0), Math.sqrt(4.0));
+          this._spark.minPixelRadius = tier.bulletSbsMinPixelRadius ?? tier.bulletMinPixelRadius ?? 0.82;
+          this._spark.maxPixelRadius = isMobilePerf
+            ? Math.min(tier.bulletMaxPixelRadius ?? 112, 64)
+            : Math.min(tier.bulletMaxPixelRadius ?? 192, 160);
+          this._spark.minAlpha = isMobilePerf ? (20.0 / 255.0) : (tier.bulletMinAlpha ?? (12.0 / 255.0));
+        }
       } else {
         if (!this._closeupRtActive && macroFrac > 0.32) this._closeupRtActive = true;
         else if (this._closeupRtActive && macroFrac < 0.16) this._closeupRtActive = false;
-        effRtScale = this._closeupRtActive ? (tier.bulletCloseupRtScale ?? 0.78) : (tier.bulletRtScale ?? 0.80);
-        const baseStd = tier.bulletMaxStdDev ?? Math.sqrt(4.0);
-        const closeStd = Math.sqrt(3.4);
-        const mCl = Math.max(0.0, Math.min(1.0, macroFrac));
-        this._spark.maxStdDev = baseStd + (closeStd - baseStd) * mCl;
-        this._spark.minPixelRadius = tier.bulletMinPixelRadius ?? 0.42;
-        this._spark.maxPixelRadius = Math.round((tier.bulletMaxPixelRadius ?? 112) - 20 * mCl);
-        this._spark.minAlpha = (tier.bulletMinAlpha ?? (14.0 / 255.0)) + (4.0 / 255.0) * mCl;
+        effRtScale = this._closeupRtActive
+          ? (tier.bulletCloseupRtScale ?? tier.bulletRtScale ?? 0.78)
+          : (tier.bulletRtScale ?? 0.80);
+        if (this._spark) {
+          const baseStd = tier.bulletMaxStdDev ?? Math.sqrt(4.0);
+          const closeStd = isMobilePerf ? Math.sqrt(3.4) : Math.min(baseStd, Math.sqrt(4.0));
+          this._spark.maxStdDev = baseStd + (closeStd - baseStd) * mCl;
+          this._spark.minPixelRadius = tier.bulletMinPixelRadius ?? 0.42;
+          this._spark.maxPixelRadius = Math.round((tier.bulletMaxPixelRadius ?? 192) - (isMobilePerf ? 20 : 24) * mCl);
+          this._spark.minAlpha = (tier.bulletMinAlpha ?? (12.0 / 255.0)) + (4.0 / 255.0) * mCl;
+        }
       }
-    } else if (this._spark) {
-      // HD tiers (iPhone 12 / Desktop): adapt EWA blurAmount smoothly from 0.22 down to 0.13 on close-up
+    }
+    if (!isMobilePerf && this._spark) {
+      // HD tiers (iPhone 12 / Desktop / Android Flagship): adapt EWA blurAmount smoothly from 0.22 down to 0.13 on close-up
       // so individual facial/eye splats stay crisp instead of smearing like watercolor!
-      const mCl = Math.max(0.0, Math.min(1.0, Number.isFinite(macroFrac) ? macroFrac : 0.0));
       this._spark.blurAmount = +(0.22 - 0.09 * mCl).toFixed(3);
     }
     return { isMobilePerf, effRtScale };
@@ -1696,17 +1723,22 @@ export class BulletTime3dgsController {
 
   _setEdgeAaCompositeUniforms(camera, isMobilePerf, uOff = 0.0, uScale = 1.0, macroFrac = 0.0, isSbs = false) {
     const eu = this.edgeAaMat.uniforms;
+    const isAndroidFlagship = Boolean(this.deviceTier?.isAndroidFlagship);
     const halfTx = 0.5 / Math.max(1, this._rtBulletW);
     const halfTy = 0.5 / Math.max(1, this._rtBulletH);
     eu.uUvRect.value.set(uOff, 0.0, uScale, 1.0);
     eu.uUvClamp.value.set(uOff + halfTx, halfTy, uOff + uScale - halfTx, 1.0 - halfTy);
     eu.uFullPortalFeather.value = this.placementMode === 'full' ? 1.0 : 0.0;
-    // Full-scene neighbor hole fill runs in BOTH Mono and SBS on HD tiers (e.g. iPhone 12 / Desktop);
-    // legacy mobile_perf skips only dual-eye SBS to stay locked at 60 fps.
-    eu.uHoleFill.value = (this.holeFill === false || (isMobilePerf && isSbs)) ? 0.0 : 1.0;
-    eu.uMobilePerf.value = isMobilePerf ? 1.0 : 0.0;
-    eu.uDaylightMode.value = this._lastDaylightMode;
     const mCl = Math.max(0.0, Math.min(1.0, Number.isFinite(macroFrac) ? macroFrac : 0.0));
+    // Full-scene neighbor hole fill runs in BOTH Mono and SBS on HD iOS/Desktop tiers;
+    // legacy mobile_perf skips SBS and Android flagship skips heavy multi-tap hole fill in SBS/close-up to keep 60fps.
+    eu.uHoleFill.value = (
+      this.holeFill === false
+      || (isMobilePerf && isSbs)
+      || (isAndroidFlagship && (isSbs || mCl > 0.25))
+    ) ? 0.0 : 1.0;
+    eu.uMobilePerf.value = (isMobilePerf || isAndroidFlagship) ? 1.0 : 0.0;
+    eu.uDaylightMode.value = this._lastDaylightMode;
     // Gentle single-pass perceptual sRGB CAS (zero double-sharpen grain on 3DGS splats; crisp eyes on close-up!)
     eu.uMacroSharpen.value = (isMobilePerf && isSbs)
       ? (mCl > 0.25 ? Math.min(0.20, (mCl - 0.25) * 0.26) : 0.0)

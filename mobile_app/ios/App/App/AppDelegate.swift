@@ -34,6 +34,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication,
+                     open url: URL,
+                     options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        if url.scheme?.lowercased() == "firebase-game-loop" {
+            let vc = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .compactMap { $0.windows.first?.rootViewController as? SpatialBridgeViewController }
+                .first
+            return SpatialGameLoopRunner.shared.handleLaunchUrl(
+                url,
+                viewController: vc,
+                completionScheme: "firebase-game-loop-complete://"
+            )
+        }
+        return ApplicationDelegateProxy.shared.application(application, open: url, options: options)
+    }
+
+    func application(_ application: UIApplication,
                      configurationForConnecting connectingSceneSession: UISceneSession,
                      options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let config = UISceneConfiguration(name: "Default Configuration",

@@ -20,6 +20,8 @@
 		A11200042C00000100000001 /* SpatialPosePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200032C00000100000001 /* SpatialPosePlugin.swift */; };
 		A11200062C00000100000001 /* SpatialDisplayPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200052C00000100000001 /* SpatialDisplayPlugin.swift */; };
 		A11200082C00000100000001 /* SpatialHdrMetalRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */; };
+		A112000A2C00000100000001 /* EvalLoopbackClipServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200092C00000100000001 /* EvalLoopbackClipServer.swift */; };
+		A112000C2C00000100000001 /* SpatialGameLoopRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = A112000B2C00000100000001 /* SpatialGameLoopRunner.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,6 +40,8 @@
 		A11200032C00000100000001 /* SpatialPosePlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialPosePlugin.swift; sourceTree = "<group>"; };
 		A11200052C00000100000001 /* SpatialDisplayPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialDisplayPlugin.swift; sourceTree = "<group>"; };
 		A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialHdrMetalRenderer.swift; sourceTree = "<group>"; };
+		A11200092C00000100000001 /* EvalLoopbackClipServer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EvalLoopbackClipServer.swift; sourceTree = "<group>"; };
+		A112000B2C00000100000001 /* SpatialGameLoopRunner.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialGameLoopRunner.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -77,6 +81,8 @@
 				A11200032C00000100000001 /* SpatialPosePlugin.swift */,
 				A11200052C00000100000001 /* SpatialDisplayPlugin.swift */,
 				A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */,
+				A11200092C00000100000001 /* EvalLoopbackClipServer.swift */,
+				A112000B2C00000100000001 /* SpatialGameLoopRunner.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
 				504EC3071FED79650016851F /* AppDelegate.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
@@ -176,6 +182,8 @@
 				A11200042C00000100000001 /* SpatialPosePlugin.swift in Sources */,
 				A11200062C00000100000001 /* SpatialDisplayPlugin.swift in Sources */,
 				A11200082C00000100000001 /* SpatialHdrMetalRenderer.swift in Sources */,
+				A112000A2C00000100000001 /* EvalLoopbackClipServer.swift in Sources */,
+				A112000C2C00000100000001 /* SpatialGameLoopRunner.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -695,10 +695,19 @@ const state = {
   usingHdrStream: false,
   hdrCalibResult: null,
   hdrEngineKind: 'none', // 'webgpu_edr' | 'ios_metal_edr' | 'sdr_fallback' | 'none'
+  nativeCapabilities: { kernelApiVersion: 1, rendererBackend: 'webgl_fallback' },
+  nativePlayerV2Active: false,
+  nativePlayerV2Mode: null, // 'ldi3' | 'splat3dgs' | null
+  _nativeV2ListenersRegistered: false,
+  _nativeV2ListenerHandles: [],
+  _setViewModeSeq: 0,
+  _setHdrEnabledSeq: 0,
   nativeHdrMetalActive: false,
   nativeHdr3dgsActive: false,
   nativeHdrPlaying: false,
   nativeHdrTimeSec: 0,
+  nativePlayerDurationSec: 0,
+  nativeHdrDurationSec: 0,
   _nativeHdrFrameInFlight: false,
   _lastNativeHdrTimePollMs: 0,
   trackingPreference: (isQiyuNative && !window.__QIYU_NATIVE__?.hasPose6Dof) ? 'imu_3dof' : 'world', // 'world' | 'imu_3dof'
@@ -983,6 +992,7 @@ const vrBoxUi = new Micro6dofVrBoxUi({
     if (renderer) renderer.setVrCalib(nextCalib);
     syncPoseTranslationGain(nextCalib);
     updateBoxFrameButton();
+    syncNativePlayerV2ViewConfig();
     if (state.ready) renderCurrentFrame(false);
   },
   onAction(actionId, payload) {
@@ -1142,6 +1152,11 @@ function syncOtaStatusDisplay(customStatus = null, btnLabel = null) {
       }
     } else {
       statusText = '内置包';
+    }
+  } else if (otaUpdater && typeof otaUpdater.getSummary === 'function') {
+    const s = otaUpdater.getSummary();
+    if (s?.rolledBackThisBoot && s.lastFailedBundle?.version && !String(statusText).includes('已回滚故障包')) {
+      statusText = `${statusText} · 已回滚故障包 v${s.lastFailedBundle.version}`;
     }
   }
   state.diagInfo.bundleStatus = statusText;
@@ -1602,11 +1617,21 @@ function scheduleBulletPrewarm() {
   const clipId = state.clipId;
   const run = () => {
     if (!renderer || state.clipId !== clipId || state.bulletActive) return;
-    const moment = pickNearestBulletMoment(video.currentTime || 0);
+    const curSec = state.nativeHdrMetalActive ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0);
+    const moment = pickNearestBulletMoment(curSec);
     if (!moment) return;
     if (canUseNativeMetal3dgs()) {
       // Never load 250MB SparkJS WASM when Native Metal 3DGS EDR will handle Bullet Time!
       // Instead silently warm iOS ProxyMediaRamCache over 127.0.0.1 if using the native loopback proxy.
+      if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
+        const picked = renderer.bulletTime.pickMomentAsset(moment, state.bulletPlacementMode || 'full', { urlResolver: apiUrl });
+        if (picked?.resolvedUrl) {
+          fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
+        }
+      }
+      return;
+    }
+    if (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) {
       if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
         const picked = renderer.bulletTime.pickMomentAsset(moment, state.bulletPlacementMode || 'full', { urlResolver: apiUrl });
         if (picked?.resolvedUrl) {
@@ -1634,7 +1659,8 @@ async function enterBulletTime(opts = {}) {
     moment = moments.find((m) => m.id === opts.momentId) || null;
   }
   if (!moment) {
-    moment = pickNearestBulletMoment(video.currentTime);
+    const curSec = state.nativeHdrMetalActive ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0);
+    moment = pickNearestBulletMoment(curSec);
   }
   const hasFullOf = (m) => Boolean(m && (m.full_url || m.full_mobile_url));
   const hasSubOf = (m) => Boolean(m && (m.subject_url || m.subject_mobile_url));
@@ -1660,10 +1686,18 @@ async function enterBulletTime(opts = {}) {
   const prevMomentId = state.bulletMomentId;
   const prevMode = state.bulletPlacementMode;
   const hadReadyModel = Boolean(renderer.getBulletTimeState()?.ready);
-  const useNative3dgs = canUseNativeMetal3dgs();
+  const useNativeV2 = canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false;
+  const useNative3dgs = !useNativeV2 && canUseNativeMetal3dgs();
   if (!prevActive) {
     state._wasPlayingBeforeBullet = state.nativeHdrMetalActive ? Boolean(state.nativeHdrPlaying) : !video.paused;
-    if (state.nativeHdrMetalActive) {
+    if (state.nativePlayerV2Active) {
+      if (useNativeV2) {
+        state.nativeHdrPlaying = false;
+        syncNativePlayerV2PlaybackState({ playing: false });
+      } else {
+        await disableNativePlayerV2({ resumeWebgl: false });
+      }
+    } else if (state.nativeHdrMetalActive) {
       if (useNative3dgs) {
         // Pause native Metal AVPlayer in-place while .spz loads so Metal layer stays live with zero black flash!
         state.nativeHdrPlaying = false;
@@ -1688,10 +1722,27 @@ async function enterBulletTime(opts = {}) {
 
   try {
     let res = null;
-    if (useNative3dgs) {
+    if (useNativeV2) {
+      try {
+        const v2Res = await configureNativePlayerV2({
+          mode: 'splat3dgs',
+          moment,
+          placementMode: targetMode,
+        });
+        if (v2Res && v2Res.active !== false) {
+          res = { placementMode: v2Res.bulletMode || targetMode, ready: true, nativePlayerV2: true };
+        }
+      } catch (err) {
+        console.warn('[micro6dof] Native v2 3DGS failed, falling back to WebGL2:', err);
+      }
+    }
+    if (!res && useNative3dgs) {
       res = await activateNativeHdr3dgsForMoment(moment, targetMode);
     }
     if (!res) {
+      if (state.nativePlayerV2Active) {
+        await disableNativePlayerV2({ resumeWebgl: false });
+      }
       if (state.nativeHdr3dgsActive) {
         await disableNativeHdr3dgs();
       }
@@ -1725,11 +1776,41 @@ async function enterBulletTime(opts = {}) {
       state.bulletPlacementMode = prevMode;
       const shouldResume = Boolean(state._wasPlayingBeforeBullet);
       state._wasPlayingBeforeBullet = false;
-      if (state.hdrCapable && state.hdrEnabled) {
-        if (shouldResume) state.nativeHdrPlaying = true;
-        syncActiveHdrEngine().catch(() => {});
-      } else if (shouldResume && video.paused) {
-        video.play().catch(() => {});
+      let restoredByV2OrLoad = false;
+      if (!state.bulletActive && !video.getAttribute('src') && state.clipId) {
+        if (canUseNativePlayerV2()) {
+          try {
+            const v2Res = await configureNativePlayerV2({
+              mode: 'ldi3',
+              preserveTimeSec: state.nativeHdrTimeSec || 0,
+              preservePlaying: shouldResume,
+            });
+            if (v2Res) {
+              restoredByV2OrLoad = true;
+            }
+          } catch (_) {}
+        }
+        if (!restoredByV2OrLoad) {
+          if (state.nativePlayerV2Active) {
+            await disableNativePlayerV2({ resumeWebgl: false }).catch(() => {});
+          }
+          try {
+            await loadClip(state.clipId, {
+              preserveTimeSec: state.nativeHdrTimeSec || 0,
+              preservePlaying: false,
+              skipNativeV2: true,
+            });
+            restoredByV2OrLoad = true;
+          } catch (_) {}
+        }
+      }
+      if (!restoredByV2OrLoad) {
+        if (state.hdrCapable && state.hdrEnabled) {
+          if (shouldResume) state.nativeHdrPlaying = true;
+          syncActiveHdrEngine().catch(() => {});
+        } else if (shouldResume && video.paused) {
+          video.play().catch(() => {});
+        }
       }
     } else {
       state.bulletMomentId = prevMomentId;
@@ -1745,6 +1826,7 @@ async function enterBulletTime(opts = {}) {
 function exitBulletTime(immediate = false) {
   if (!renderer) return null;
   const wasActive = state.bulletActive;
+  const wasNativeV2 = Boolean(state.nativePlayerV2Active);
   const wasNative3dgs = Boolean(state.nativeHdr3dgsActive);
   const shouldResumeVideo = Boolean(wasActive && state._wasPlayingBeforeBullet);
   const res = renderer.exitBulletTime(immediate);
@@ -1752,6 +1834,28 @@ function exitBulletTime(immediate = false) {
   state._wasPlayingBeforeBullet = false;
   syncSubjectCloseUpLimit();
   updateBulletUi();
+
+  if ((wasNativeV2 || (!video.getAttribute('src') && state.clipId && canUseNativePlayerV2())) && wasActive) {
+    state.nativeHdr3dgsActive = false;
+    state.nativeHdrPlaying = shouldResumeVideo;
+    if (renderer && typeof renderer.setNativeHdr3dgsActive === 'function') {
+      renderer.setNativeHdr3dgsActive(false);
+    }
+    configureNativePlayerV2({
+      mode: 'ldi3',
+      preserveTimeSec: state.nativeHdrTimeSec || 0,
+      preservePlaying: shouldResumeVideo,
+    })
+      .then((v2Res) => {
+        if (!v2Res) {
+          return disableNativePlayerV2({ resumeWebgl: true });
+        }
+        return v2Res;
+      })
+      .catch(() => disableNativePlayerV2({ resumeWebgl: true }).catch(() => {}));
+    renderCurrentFrame(false);
+    return res;
+  }
 
   const wantsHdrResume = Boolean(wasActive && state.hdrCapable && state.hdrEnabled);
   if (wasNative3dgs) {
@@ -1844,6 +1948,7 @@ function setImmersiveTheater(enabled, { immediate = false, user = false } = {}) 
   if (renderer) {
     renderer.setImmersiveTheater(next, immediate);
   }
+  syncNativePlayerV2ViewConfig();
   syncSubjectCloseUpLimit();
   updateImmersiveButton();
   if (state.ready) {
@@ -2035,6 +2140,7 @@ function applyHdrTuning(partial = {}, { persist = true, toast = false } = {}) {
   if (renderer && typeof renderer.setHdrTuning === 'function') {
     renderer.setHdrTuning(clean);
   }
+  syncNativePlayerV2ViewConfig();
   if (persist && !captureMode) {
     persistDualPref(HDR_TUNING_STORAGE_KEY, JSON.stringify(clean));
   }
@@ -2077,7 +2183,265 @@ function resetHdrTuning({ persist = true, toast = true } = {}) {
   return applyHdrTuning({ ...DEFAULT_HDR_TUNING }, { persist, toast });
 }
 
+function canUseNativePlayerV2() {
+  if (captureMode || qs.get('nativePlayer') === '0') return false;
+  const caps = state.nativeCapabilities || {};
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  return Boolean(
+    Number(caps.kernelApiVersion || 1) >= 2 &&
+    caps.rendererBackend &&
+    caps.rendererBackend !== 'webgl_fallback' &&
+    dispPlugin &&
+    typeof dispPlugin.configureNativePlayer === 'function'
+  );
+}
+
+async function probeNativeCapabilities() {
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  let caps = { kernelApiVersion: 1, rendererBackend: 'webgl_fallback' };
+  if (dispPlugin && typeof dispPlugin.getCapabilities === 'function') {
+    try {
+      const res = await dispPlugin.getCapabilities();
+      if (res && typeof res === 'object') {
+        caps = {
+          ...res,
+          kernelApiVersion: Number(res.kernelApiVersion || 1),
+          rendererBackend: res.rendererBackend || 'webgl_fallback',
+        };
+      }
+    } catch (_) {
+      caps = { kernelApiVersion: 1, rendererBackend: 'webgl_fallback' };
+    }
+  }
+  state.nativeCapabilities = caps;
+  if (canUseNativePlayerV2() && !state._nativeV2ListenersRegistered && dispPlugin && typeof dispPlugin.addListener === 'function') {
+    state._nativeV2ListenersRegistered = true;
+    try {
+      const h1 = await dispPlugin.addListener('nativePlayerState', (ev) => {
+        if (!ev || typeof ev !== 'object' || !state.nativePlayerV2Active) return;
+        if (ev.playerFailed || ev.error) {
+          console.warn('[micro6dof] Native v2 player failed, falling back to WebGL2:', ev.error || ev);
+          disableNativePlayerV2({ resumeWebgl: true }).catch(() => {});
+          return;
+        }
+        if (typeof ev.playing === 'boolean') {
+          state.nativeHdrPlaying = ev.playing;
+          updatePlayButtonHud();
+        }
+        if (Number.isFinite(ev.currentTimeSec) && ev.currentTimeSec >= 0) {
+          state.nativeHdrTimeSec = ev.currentTimeSec;
+          if (renderer?.setCurrentVideoTime) renderer.setCurrentVideoTime(ev.currentTimeSec);
+        }
+        const evDuration = Number.isFinite(ev.duration) ? ev.duration : ev.durationSec;
+        if (Number.isFinite(evDuration) && evDuration > 0) {
+          state.nativePlayerDurationSec = evDuration;
+          state.nativeHdrDurationSec = evDuration;
+        }
+        if (Number.isFinite(ev.screenBrightness)) {
+          state.liveScreenBrightness = ev.screenBrightness;
+        }
+        if (Number.isFinite(ev.effectiveEdrCap)) {
+          state.liveEffectiveEdrCap = ev.effectiveEdrCap;
+        }
+      });
+      if (h1) state._nativeV2ListenerHandles.push(h1);
+    } catch (_) {}
+    try {
+      const h2 = await dispPlugin.addListener('nativeGazeAction', (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        const actionId = ev.actionId || ev.action;
+        if (actionId) {
+          handleVrAction(actionId, ev.payload ?? null);
+        }
+      });
+      if (h2) state._nativeV2ListenerHandles.push(h2);
+    } catch (_) {}
+  }
+  return caps;
+}
+
+function buildNativeV2ViewConfigPayload() {
+  const calib = vrBoxUi.getCalib();
+  const effectiveHdr = Boolean(state.hdrCapable && state.hdrEnabled);
+  return {
+    viewMode: state.viewMode,
+    bulletMode: state.bulletPlacementMode || 'full',
+    hdrEnabled: effectiveHdr,
+    hdrTuning: { ...state.hdrTuning },
+    environmentId: state.envId || 'alpine_terrace',
+    immersiveTheater: Boolean(state.immersiveTheater),
+    placementPose: { ...state.placementPose },
+    ipdMm: calib.ipdMm,
+    lensShift: calib.lensShift,
+    k1: calib.k1,
+    k2: calib.k2,
+    reliefScale: calib.depthRelief ?? 1.0,
+    frameLock: Boolean(calib.boxFrame),
+  };
+}
+
+function syncNativePlayerV2ViewConfig() {
+  if (!state.nativePlayerV2Active) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
+      dispPlugin.setViewConfig(buildNativeV2ViewConfigPayload()).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function syncNativePlayerV2PlaybackState(opts = {}) {
+  if (!state.nativePlayerV2Active) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setPlaybackState === 'function') {
+      dispPlugin.setPlaybackState({
+        playing: Boolean(state.nativeHdrPlaying),
+        currentTimeSec: Number.isFinite(state.nativeHdrTimeSec) ? state.nativeHdrTimeSec : 0,
+        loop: true,
+        muted: Boolean(video.muted),
+        volume: Number.isFinite(video.volume) ? video.volume : 1.0,
+        ...opts,
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativeResetTracking(reason = 'recenter', mode = null) {
+  if (!canUseNativePlayerV2()) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.resetTracking === 'function') {
+      dispPlugin.resetTracking({
+        reason,
+        mode: mode || poseController.nativeMode || state.trackingPreference || 'world',
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+async function disableNativePlayerV2({ resumeWebgl = false } = {}) {
+  const wasActive = Boolean(state.nativePlayerV2Active);
+  state.nativePlayerV2Active = false;
+  state.nativePlayerV2Mode = null;
+  state.nativeHdrMetalActive = false;
+  state.nativeHdr3dgsActive = false;
+  state.nativeHdrPlaying = false;
+  state.nativePlayerDurationSec = 0;
+  state.nativeHdrDurationSec = 0;
+  try {
+    document.documentElement.classList.remove('native-player-active');
+    document.documentElement.classList.remove('native-hdr-metal-active');
+  } catch (_) {}
+  if (renderer && typeof renderer.setNativePlayerV2Active === 'function') {
+    renderer.setNativePlayerV2Active(false);
+  }
+  if (wasActive) {
+    try {
+      const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+      if (dispPlugin && typeof dispPlugin.configureNativePlayer === 'function') {
+        await dispPlugin.configureNativePlayer({ enabled: false });
+      }
+    } catch (_) {}
+  }
+  if (resumeWebgl && state.clipId && !captureMode) {
+    await loadClip(state.clipId, { preserveTimeSec: state.nativeHdrTimeSec || 0, preservePlaying: false, skipNativeV2: true }).catch(() => {});
+  }
+}
+
+async function configureNativePlayerV2({
+  mode = 'ldi3',
+  moment = null,
+  placementMode = null,
+  preserveTimeSec = null,
+  preservePlaying = null,
+} = {}) {
+  if (!canUseNativePlayerV2() || !state.meta) return null;
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  const meta = state.meta;
+  const encClipId = encodeURIComponent(state.clipId || '');
+  const primaryFileName = meta.video_file || 'spatial_micro6dof.mp4';
+  const mobileFileName = meta.mobile_video_file || meta.media?.mobile_60fps || 'spatial_micro6dof_mobile.mp4';
+  const preferMobile = Boolean(state.usingMobileStream || (meta.mobile_video_url && shouldUseMobile60fpsStream()));
+  const primaryRemoteUrl = apiUrl(meta.video_url || `/spatial_library/${encClipId}/${encodeURIComponent(primaryFileName)}`);
+  const mobileRemoteUrl = meta.mobile_video_url ? apiUrl(meta.mobile_video_url) : '';
+  const hdrRemoteUrl = meta.hdr_video_url ? apiUrl(meta.hdr_video_url) : '';
+  const effectiveHdr = Boolean(state.hdrCapable && state.hdrEnabled);
+  const pickedSpz = (mode === 'splat3dgs' && moment && renderer?.bulletTime?.pickMomentAsset)
+    ? renderer.bulletTime.pickMomentAsset(moment, placementMode || state.bulletPlacementMode || 'full', { urlResolver: apiUrl })
+    : null;
+  const effBulletMode = pickedSpz?.effMode || placementMode || state.bulletPlacementMode || 'full';
+  const wantPlaying = preservePlaying !== null ? Boolean(preservePlaying) : Boolean(state.nativeHdrPlaying);
+  const startSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : (state.nativeHdrTimeSec || 0);
+  const isHlg = Boolean(effectiveHdr && hdrRemoteUrl && !preferMobile);
+  const res = await dispPlugin.configureNativePlayer({
+    enabled: true,
+    clipId: state.clipId,
+    mode,
+    videoUrl: (preferMobile && mobileRemoteUrl) ? mobileRemoteUrl : primaryRemoteUrl,
+    hdrVideoUrl: isHlg ? hdrRemoteUrl : '',
+    spzUrl: pickedSpz?.resolvedUrl || '',
+    panoUrl: '',
+    isHlgStream: isHlg,
+    viewMode: state.viewMode,
+    bulletMode: effBulletMode,
+    environmentId: state.envId || 'alpine_terrace',
+    spatialMeta: meta,
+    hardwareTierPolicy: (typeof renderer?.deviceTier === 'string' ? renderer.deviceTier : renderer?.deviceTier?.id) || null,
+    playing: wantPlaying,
+    currentTimeSec: startSec,
+    muted: Boolean(video.muted),
+    volume: Number.isFinite(video.volume) ? video.volume : 1.0,
+  });
+  if (!res || res.ok === false || res.active === false || res.usingNativeRenderer === false) {
+    return null;
+  }
+  state.nativePlayerV2Active = true;
+  state.nativePlayerV2Mode = mode;
+  state.nativeHdrMetalActive = true;
+  state.nativeHdr3dgsActive = mode === 'splat3dgs';
+  state.nativeHdrPlaying = typeof res.playing === 'boolean' ? res.playing : wantPlaying;
+  if (Number.isFinite(res.currentTimeSec) && res.currentTimeSec >= 0) {
+    state.nativeHdrTimeSec = res.currentTimeSec;
+  } else {
+    state.nativeHdrTimeSec = startSec;
+  }
+  const resDuration = Number.isFinite(res.duration) ? res.duration : res.durationSec;
+  if (Number.isFinite(resDuration) && resDuration > 0) {
+    state.nativePlayerDurationSec = resDuration;
+    state.nativeHdrDurationSec = resDuration;
+  }
+  state.usingHdrStream = isHlg;
+  state.hdrEngineKind = state.nativeCapabilities?.rendererBackend || 'native_v2';
+  try {
+    video.pause();
+  } catch (_) {}
+  try {
+    document.documentElement.classList.add('native-hdr-metal-active');
+    document.documentElement.classList.add('native-player-active');
+  } catch (_) {}
+  if (renderer) {
+    if (typeof renderer.setNativePlayerV2Active === 'function') renderer.setNativePlayerV2Active(true);
+    if (typeof renderer.setNativeHdrMetalActive === 'function') renderer.setNativeHdrMetalActive(false);
+    if (typeof renderer.setNativeHdr3dgsActive === 'function') renderer.setNativeHdr3dgsActive(mode === 'splat3dgs');
+    if (typeof renderer.setHdrRenderMode === 'function') {
+      const dm = typeof poseController !== 'undefined' && poseController ? poseController.displayMetrics : null;
+      const edrHeadroom = Number.isFinite(Number(dm?.potentialEdrHeadroom)) ? Number(dm.potentialEdrHeadroom) : 3.5;
+      renderer.setHdrRenderMode(!effectiveHdr ? 0 : (isHlg ? 1 : 2), { edrHeadroom });
+    }
+  }
+  syncNativePlayerV2ViewConfig();
+  updatePlayButtonHud();
+  updateAudioButtonHud();
+  updateHdrUi();
+  return res;
+}
+
 function pushNativeHdrPlaybackUpdate(opts = {}) {
+  if (state.nativePlayerV2Active) {
+    syncNativePlayerV2PlaybackState(opts);
+    return;
+  }
   if (!state.nativeHdrMetalActive) return;
   try {
     const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
@@ -2210,6 +2574,14 @@ async function disableNativeHdrMetal({ resumeHtmlVideo = false } = {}) {
 }
 
 async function syncActiveHdrEngine(opts = {}) {
+  if (state.nativePlayerV2Active) {
+    syncNativePlayerV2ViewConfig();
+    const effHdr = Boolean(state.hdrCapable && state.hdrEnabled);
+    if (renderer && typeof renderer.setHdrRenderMode === 'function') {
+      renderer.setHdrRenderMode(!effHdr ? 0 : (state.usingHdrStream ? 1 : 2));
+    }
+    return { engine: state.hdrEngineKind || 'native_v2', active: effHdr, nativePlayerV2: true };
+  }
   const effectiveHdr = Boolean(state.hdrCapable && state.hdrEnabled);
   const dm = typeof poseController !== 'undefined' && poseController ? poseController.displayMetrics : null;
   const edrHeadroom = Number.isFinite(Number(dm?.potentialEdrHeadroom))
@@ -2399,6 +2771,7 @@ function refreshHdrCapability() {
 }
 
 async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } = {}) {
+  const seq = ++state._setHdrEnabledSeq;
   const want = Boolean(enabled);
   if (want && !state.hdrCapable) {
     updateHdrUi();
@@ -2421,6 +2794,27 @@ async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } 
       await dispPlugin.setHdrMode({ enabled: effectiveHdr });
     }
   } catch (_) {}
+  if (seq !== state._setHdrEnabledSeq) {
+    return { ok: false, reason: 'SUPERSEDED', hdrCapable: state.hdrCapable, hdrEnabled: Boolean(state.hdrCapable && state.hdrEnabled) };
+  }
+
+  if (state.nativePlayerV2Active) {
+    syncNativePlayerV2ViewConfig();
+    if (renderer && typeof renderer.setHdrRenderMode === 'function') {
+      renderer.setHdrRenderMode(!effectiveHdr ? 0 : (state.usingHdrStream ? 1 : 2));
+    }
+    updateHdrUi();
+    return {
+      ok: true,
+      hdrCapable: state.hdrCapable,
+      hdrEnabled: effectiveHdr,
+      usingHdrStream: state.usingHdrStream,
+      hdrRenderMode: renderer?.getHdrRenderMode?.() ?? 0,
+      hdrEngineKind: state.hdrEngineKind,
+      nativeHdrMetalActive: state.nativeHdrMetalActive,
+      nativePlayerV2Active: true,
+    };
+  }
 
   const dm = typeof poseController !== 'undefined' && poseController ? poseController.displayMetrics : null;
   let webgpuOk = false;
@@ -2430,6 +2824,9 @@ async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } 
     } catch (_) {
       webgpuOk = false;
     }
+  }
+  if (seq !== state._setHdrEnabledSeq) {
+    return { ok: false, reason: 'SUPERSEDED', hdrCapable: state.hdrCapable, hdrEnabled: Boolean(state.hdrCapable && state.hdrEnabled) };
   }
   const hasHdrAsset = Boolean(state.meta?.hdr_video_url);
   const preferMobile = Boolean(state.meta?.mobile_video_url) && shouldUseMobile60fpsStream();
@@ -2450,6 +2847,9 @@ async function setHdrEnabled(enabled, { persist = true, reloadIfNeeded = true } 
     await loadClip(state.clipId, { preserveTimeSec: keepTime, preservePlaying: keepPlaying });
   } else {
     await syncActiveHdrEngine();
+  }
+  if (seq !== state._setHdrEnabledSeq) {
+    return { ok: false, reason: 'SUPERSEDED', hdrCapable: state.hdrCapable, hdrEnabled: Boolean(state.hdrCapable && state.hdrEnabled) };
   }
   updateHdrUi();
   if (state.viewMode === 'sbs' && typeof vrBoxUi !== 'undefined' && vrBoxUi) {
@@ -2491,8 +2891,25 @@ function updateVrButton() {
   btnVrSbs.textContent = isSbs ? '退出 VR SBS' : 'VR 盒子 SBS';
 }
 
+function getEffectiveClipDurationSec() {
+  if (Number.isFinite(video.duration) && video.duration > 0) return video.duration;
+  if (Number.isFinite(state.nativePlayerDurationSec) && state.nativePlayerDurationSec > 0) {
+    return state.nativePlayerDurationSec;
+  }
+  if (Number.isFinite(state.nativeHdrDurationSec) && state.nativeHdrDurationSec > 0) {
+    return state.nativeHdrDurationSec;
+  }
+  if (Number.isFinite(state.meta?.duration_sec) && state.meta.duration_sec > 0) {
+    return state.meta.duration_sec;
+  }
+  const frames = Number(state.meta?.num_frames || 0);
+  const fps = Number(state.meta?.fps || 0);
+  if (frames > 0 && fps > 0) return frames / fps;
+  return 0;
+}
+
 function armRvfc() {
-  if (typeof video.requestVideoFrameCallback !== 'function') return;
+  if (state.nativePlayerV2Active || typeof video.requestVideoFrameCallback !== 'function') return;
   if (state._rvfcHandle !== null) {
     try {
       video.cancelVideoFrameCallback(state._rvfcHandle);
@@ -2548,7 +2965,7 @@ function buildVrGazeMetaState(sampled) {
     currentTimeSec: state.nativeHdrMetalActive
       ? (Number.isFinite(state.nativeHdrTimeSec) ? state.nativeHdrTimeSec : 0)
       : (Number.isFinite(video.currentTime) ? video.currentTime : 0),
-    durationSec: Number.isFinite(video.duration) ? video.duration : (state.meta?.duration_sec || 0),
+    durationSec: getEffectiveClipDurationSec(),
     clipId: state.clipId,
     clipTitle: state.meta?.title || state.clipId || '',
     clips: state.libraryClips,
@@ -2640,8 +3057,9 @@ function renderStandbyFrame(dtSec = 1 / 60) {
 function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
   if (!renderer) return null;
   const bulletOnlyReady = Boolean(state.meta && state.bulletActive && renderer.bulletTime?.ready);
-  if (!state.meta || (video.readyState < 2 && !bulletOnlyReady)) {
-    if (state.viewMode === 'sbs' && !captureMode) {
+  const nativeV2Ready = Boolean(state.meta && state.nativePlayerV2Active);
+  if (!state.meta || (video.readyState < 2 && !bulletOnlyReady && !nativeV2Ready)) {
+    if (state.viewMode === 'sbs' && !captureMode && !state.nativePlayerV2Active) {
       renderStandbyFrame(dtSec);
     }
     return null;
@@ -2682,7 +3100,7 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     vrStatusNotices.update(now, { videoDriven: !state.nativeHdrMetalActive && !state.bulletActive });
   }
 
-  const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
+  const hasRvfc = !state.nativePlayerV2Active && typeof video.requestVideoFrameCallback === 'function';
   if (hasRvfc && !video.paused && state._rvfcHandle === null) {
     armRvfc();
   }
@@ -2693,48 +3111,51 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     renderer.setCurrentVideoTime(curVidTime);
   }
   const fallbackFrameAdvanced = (!hasRvfc || state._rvfcHandle === null)
+    && !state.nativePlayerV2Active
     && !video.paused
     && Math.abs(curVidTime - state._lastUploadedVideoTime) > 1e-4;
   const portalVisible = !renderer.bulletTime || renderer.bulletTime.fade < 0.55;
-  const shouldUpload = !state.nativeHdrMetalActive && portalVisible && (forceTexUpload || state.videoDirty || fallbackFrameAdvanced);
+  const shouldUpload = !state.nativeHdrMetalActive && !state.nativePlayerV2Active && portalVisible && (forceTexUpload || state.videoDirty || fallbackFrameAdvanced);
   const pose = renderer.renderSixDofFrame(sampled.pos, sampled.quat, shouldUpload, gazeState);
   if (shouldUpload) {
     state.videoDirty = false;
     state._lastUploadedVideoTime = curVidTime;
   }
   if ((state.nativeHdrMetalActive || state.nativeHdr3dgsActive) && typeof renderer.getLastNativeHdrFrameState === 'function') {
-    const nf = renderer.getLastNativeHdrFrameState();
-    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
-    if (nf && !state._nativeHdrFrameInFlight && dispPlugin && typeof dispPlugin.updateNativeHdrFrame === 'function') {
-      state._nativeHdrFrameInFlight = true;
-      dispPlugin.updateNativeHdrFrame({ state: nf })
-        .catch(() => {})
-        .finally(() => { state._nativeHdrFrameInFlight = false; });
-    }
-    if (now - state._lastNativeHdrTimePollMs > 500 && dispPlugin && typeof dispPlugin.getNativeHdrTime === 'function') {
-      state._lastNativeHdrTimePollMs = now;
-      dispPlugin.getNativeHdrTime()
-        .then((res) => {
-          if (res && res.playerFailed && state.nativeHdrMetalActive && !state.nativeHdr3dgsActive) {
-            console.warn('[micro6dof] Native Metal AVPlayer failed; restoring WebGL2 playback');
-            disableNativeHdrMetal({ resumeHtmlVideo: true }).catch(() => {});
-            return;
-          }
-          if (res && Number.isFinite(res.currentTimeSec) && state.nativeHdrMetalActive) {
-            state.nativeHdrTimeSec = res.currentTimeSec;
-            if (renderer.setCurrentVideoTime) renderer.setCurrentVideoTime(res.currentTimeSec);
-          }
-          if (res && Number.isFinite(res.screenBrightness)) {
-            state.liveScreenBrightness = res.screenBrightness;
-          }
-          if (res && Number.isFinite(res.effectiveEdrCap)) {
-            state.liveEffectiveEdrCap = res.effectiveEdrCap;
-          }
-          if (state.hdrTuneOpen) {
-            updateHdrAmbientStatus();
-          }
-        })
-        .catch(() => {});
+    if (!state.nativePlayerV2Active) {
+      const nf = renderer.getLastNativeHdrFrameState();
+      const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+      if (nf && !state._nativeHdrFrameInFlight && dispPlugin && typeof dispPlugin.updateNativeHdrFrame === 'function') {
+        state._nativeHdrFrameInFlight = true;
+        dispPlugin.updateNativeHdrFrame({ state: nf })
+          .catch(() => {})
+          .finally(() => { state._nativeHdrFrameInFlight = false; });
+      }
+      if (now - state._lastNativeHdrTimePollMs > 500 && dispPlugin && typeof dispPlugin.getNativeHdrTime === 'function') {
+        state._lastNativeHdrTimePollMs = now;
+        dispPlugin.getNativeHdrTime()
+          .then((res) => {
+            if (res && res.playerFailed && state.nativeHdrMetalActive && !state.nativeHdr3dgsActive) {
+              console.warn('[micro6dof] Native Metal AVPlayer failed; restoring WebGL2 playback');
+              disableNativeHdrMetal({ resumeHtmlVideo: true }).catch(() => {});
+              return;
+            }
+            if (res && Number.isFinite(res.currentTimeSec) && state.nativeHdrMetalActive) {
+              state.nativeHdrTimeSec = res.currentTimeSec;
+              if (renderer.setCurrentVideoTime) renderer.setCurrentVideoTime(res.currentTimeSec);
+            }
+            if (res && Number.isFinite(res.screenBrightness)) {
+              state.liveScreenBrightness = res.screenBrightness;
+            }
+            if (res && Number.isFinite(res.effectiveEdrCap)) {
+              state.liveEffectiveEdrCap = res.effectiveEdrCap;
+            }
+            if (state.hdrTuneOpen) {
+              updateHdrAmbientStatus();
+            }
+          })
+          .catch(() => {});
+      }
     }
   }
   if (pose) {
@@ -2876,6 +3297,7 @@ function setEnvironment(rawEnvId) {
   state.envId = next;
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
+  syncNativePlayerV2ViewConfig();
   if (envSelect) envSelect.value = next;
   if (state.ready) renderCurrentFrame(false);
   return next;
@@ -3163,6 +3585,7 @@ function applyPlacementPose(partial, { persist = true, alignManualView = false, 
   if (renderer) {
     renderer.setPlacementPose(clean);
   }
+  syncNativePlayerV2ViewConfig();
   if (persist && !captureMode) {
     flushPlacementPersist();
   }
@@ -3249,6 +3672,7 @@ async function setViewMode(mode) {
     vrBoxUi.showToast('奇遇一体机已锁定 VR 模式');
     return 'sbs';
   }
+  const seq = ++state._setViewModeSeq;
   state.viewMode = next;
   if (next === 'sbs') {
     if (state.dragPlaceMode) setDragPlaceMode(false);
@@ -3258,10 +3682,12 @@ async function setViewMode(mode) {
   setHudHidden(false);
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setViewMode(next);
+  syncNativePlayerV2ViewConfig();
   updateVrButton();
 
   if (next === 'sbs') {
     await vrBoxUi.enterVr({ captureMode });
+    if (seq !== state._setViewModeSeq || state.viewMode !== 'sbs') return state.viewMode;
     if (!captureMode && vrAutoAlign.enabled) vrAutoAlign.arm(performance.now(), 'enter');
     state._vrPutOnHintShown = false;
     state._vrEnteredAtMs = performance.now();
@@ -3271,26 +3697,44 @@ async function setViewMode(mode) {
     }
     const wasManual = poseController.source === 'manual';
     await engageVrSensors();
+    if (seq !== state._setViewModeSeq || state.viewMode !== 'sbs') {
+      if (wasManual && poseController.source !== 'manual') {
+        if (poseController.source === 'native') {
+          await poseController.stopNative().catch(() => {});
+        } else if (poseController.source === 'web_gyro') {
+          poseController.stopWebGyro();
+        }
+        updateSensorButton();
+        updatePoseHud(true);
+      }
+      return state.viewMode;
+    }
     if (wasManual && poseController.source !== 'manual') {
       state._sensorsAutoEngagedBySbs = true;
     }
   } else {
     await vrBoxUi.exitVr();
+    if (seq !== state._setViewModeSeq || state.viewMode !== 'mono') return state.viewMode;
     vrAutoAlign.disarm();
     syncScreenWakeLock();
-    if (state._sensorsAutoEngagedBySbs) {
+    if (state._sensorsAutoEngagedBySbs || poseController.source !== 'manual') {
+      const shouldStopAuto = Boolean(state._sensorsAutoEngagedBySbs);
       state._sensorsAutoEngagedBySbs = false;
-      if (poseController.source === 'native') {
-        await poseController.stopNative().catch(() => {});
-      } else if (poseController.source === 'web_gyro') {
-        poseController.stopWebGyro();
+      if (shouldStopAuto) {
+        if (poseController.source === 'native') {
+          await poseController.stopNative().catch(() => {});
+        } else if (poseController.source === 'web_gyro') {
+          poseController.stopWebGyro();
+        }
       }
       updateSensorButton();
       updatePoseHud(true);
     }
+    if (seq !== state._setViewModeSeq || state.viewMode !== 'mono') return state.viewMode;
   }
   syncNativeScreenBrightness();
   syncScreenWakeLock();
+  syncNativePlayerV2ViewConfig();
   if (state.ready) renderCurrentFrame(false);
   return state.viewMode;
 }
@@ -3356,6 +3800,7 @@ function recenterAll({ lieDown = null, postureMode = null, anchorYawRad = null, 
   }
   vrBoxUi.onRecenter();
   vrAutoAlign.onRecenter();
+  pushNativeResetTracking('recenter', poseController.nativeMode);
   state.physPose.dxM = 0;
   state.physPose.dyM = 0;
   state.physPose.dzM = 0;
@@ -3460,6 +3905,16 @@ async function runLanServerScan() {
 }
 
 async function captureRafPngDataUrl(timeoutMs = 3000) {
+  if (state.nativePlayerV2Active) {
+    try {
+      const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+      if (dispPlugin && typeof dispPlugin.captureEvalFrame === 'function') {
+        const res = await dispPlugin.captureEvalFrame({ includeOverlay: true });
+        if (typeof res === 'string' && res.startsWith('data:image/')) return res;
+        if (res && typeof res.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')) return res.dataUrl;
+      }
+    } catch (_) {}
+  }
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       if (state._pendingRafPngResolve === finish) {
@@ -3560,7 +4015,7 @@ function handleVrAction(actionId, payload = null) {
       }
       break;
     case 'seekDelta': {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : (state.meta?.duration_sec || 0);
+      const dur = getEffectiveClipDurationSec();
       if (!state.ready || dur <= 0) return;
       const baseT = state.nativeHdrMetalActive ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0);
       const nextT = Math.max(0, Math.min(dur - 0.05, baseT + (Number(payload) || 0)));
@@ -3574,7 +4029,7 @@ function handleVrAction(actionId, payload = null) {
       break;
     }
     case 'seekFraction': {
-      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : (state.meta?.duration_sec || 0);
+      const dur = getEffectiveClipDurationSec();
       if (!state.ready || dur <= 0) return;
       const frac = Math.max(0, Math.min(1, Number(payload) || 0));
       const nextT = frac * Math.max(0, dur - 0.05);
@@ -4074,13 +4529,26 @@ function chooseInitialClipForDevice(clips) {
   return clips[0].clip_id || clips[0].id;
 }
 
-async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null } = {}) {
+async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null, skipNativeV2 = false } = {}) {
   if (!renderer) {
     throw state.error || new Error('WebGL2 renderer unavailable');
   }
   if (!clipId) {
     throw new Error('No micro6dof clip specified or found in library');
   }
+
+  poseController.resetTracking({ reason: 'loadClip', mode: state.trackingPreference || 'world' });
+  pushNativeResetTracking('loadClip', state.trackingPreference || 'world');
+  state.physPose.dxM = 0;
+  state.physPose.dyM = 0;
+  state.physPose.dzM = 0;
+  state.headPos[0] = 0;
+  state.headPos[1] = 0;
+  state.headPos[2] = 0;
+  state.headQuat[0] = 0;
+  state.headQuat[1] = 0;
+  state.headQuat[2] = 0;
+  state.headQuat[3] = 1;
 
   const loadSeq = ++activeLoadSeq;
   if (activeLoadAbort) {
@@ -4092,17 +4560,21 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   state.ready = false;
   state.error = null;
   state.clipId = clipId;
-  if (state.nativeHdr3dgsActive) {
-    await disableNativeHdr3dgs();
-  }
-  if (state.nativeHdrMetalActive) {
-    await disableNativeHdrMetal({ resumeHtmlVideo: false });
+  if (!state.nativePlayerV2Active) {
+    if (state.nativeHdr3dgsActive) {
+      await disableNativeHdr3dgs();
+    }
+    if (state.nativeHdrMetalActive) {
+      await disableNativeHdrMetal({ resumeHtmlVideo: false });
+    }
   }
   renderer.exitBulletTime(true);
   state.bulletActive = false;
   state.bulletMomentId = '';
   state._wasPlayingBeforeBullet = false;
   state._lastUploadedVideoTime = -1;
+  state.nativePlayerDurationSec = 0;
+  state.nativeHdrDurationSec = 0;
   updateBulletUi();
   clearError();
 
@@ -4158,6 +4630,46 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   state.usingMobileStream = preferMobile;
   state.usingHdrStream = false;
   state.hdrCalibResult = null;
+
+  if (!skipNativeV2 && canUseNativePlayerV2()) {
+    try {
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    } catch (_) {}
+    const v2Playing = preservePlaying !== null ? Boolean(preservePlaying) : autorun;
+    const v2StartSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : 0;
+    try {
+      const v2Res = await configureNativePlayerV2({
+        mode: 'ldi3',
+        preserveTimeSec: v2StartSec,
+        preservePlaying: v2Playing,
+      });
+      if (loadSeq !== activeLoadSeq || ac.signal.aborted) return null;
+      if (v2Res && v2Res.active !== false) {
+        if (activeLoadAbort === ac) activeLoadAbort = null;
+        const clipAspectV2 = (meta.src_width || 1) / Math.max(1, meta.src_height || 1);
+        const isLandscapeV2 = clipAspectV2 >= 1.25;
+        const orientKeyV2 = isLandscapeV2 ? 'landscape' : 'portrait';
+        const orientOverrideV2 = state.immersiveUserOverrideByOrient[orientKeyV2];
+        const wantImmV2 = initialImmersiveParam !== null
+          ? initialImmersiveParam === '1'
+          : (orientOverrideV2 !== null ? orientOverrideV2 : isLandscapeV2);
+        setImmersiveTheater(wantImmV2, { immediate: true, user: false });
+        updatePlayButtonHud();
+        updateAudioButtonHud();
+        state.ready = true;
+        renderCurrentFrame(false);
+        notifyReadyWaiters(null);
+        return meta;
+      }
+    } catch (err) {
+      console.warn('[micro6dof] Native v2 player configure failed; falling back to WebGL2:', err);
+    }
+    if (state.nativePlayerV2Active) {
+      await disableNativePlayerV2({ resumeWebgl: false }).catch(() => {});
+    }
+  }
   const encClipId = encodeURIComponent(clipId);
   const primaryFileName = rawMeta.video_file || meta.video_file || 'spatial_micro6dof.mp4';
   const mobileFileName = rawMeta.mobile_video_file || rawMeta.media?.mobile_60fps || 'spatial_micro6dof_mobile.mp4';
@@ -4641,6 +5153,9 @@ window.__MICRO6DOF_TEST__ = {
     hdrEngineKind: state.hdrEngineKind,
     nativeHdrMetalActive: Boolean(state.nativeHdrMetalActive),
     nativeHdr3dgsActive: Boolean(state.nativeHdr3dgsActive),
+    nativePlayerV2Active: Boolean(state.nativePlayerV2Active),
+    nativePlayerV2Mode: state.nativePlayerV2Mode,
+    nativeCapabilities: { ...state.nativeCapabilities },
     hdrTuning: { ...state.hdrTuning },
     hdrDiagnostics: renderer?.getHdrDiagnostics?.() || null,
     hdrCalibResult: state.hdrCalibResult,
@@ -4781,6 +5296,9 @@ window.__MICRO6DOF_TEST__ = {
       hdrEngineKind: state.hdrEngineKind,
       nativeHdrMetalActive: Boolean(state.nativeHdrMetalActive),
       nativeHdr3dgsActive: Boolean(state.nativeHdr3dgsActive),
+      nativePlayerV2Active: Boolean(state.nativePlayerV2Active),
+      nativePlayerV2Mode: state.nativePlayerV2Mode,
+      nativeCapabilities: { ...state.nativeCapabilities },
       vrCalib: vrBoxUi.getCalib(),
       placementPose: { ...state.placementPose },
       stereoState: stereo,
@@ -5723,6 +6241,7 @@ async function runIosSimSmoke() {
         renderer.setDisplayMetrics(poseController.displayMetrics);
       }
     }
+    await probeNativeCapabilities();
     refreshHdrCapability();
     if (initialReplayPreset) {
       poseController.startReplayTrace(initialReplayPreset, { loop: true });

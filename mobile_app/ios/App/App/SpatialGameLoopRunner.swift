@@ -1,0 +1,664 @@
+import Foundation
+import UIKit
+import WebKit
+import Metal
+import Darwin
+
+/**
+ * SpatialGameLoopRunner — Firebase Test Lab iOS Game Loop (`firebase-game-loop://`) orchestrator.
+ *
+ * - Validates staged clips in `Documents/spatial_eval_clips/` strictly against `^(ct_|n3dv_|synth_|bench_)`
+ *   (GEMINI.md §0 personal-privacy redline).
+ * - Starts `EvalLoopbackClipServer` on 127.0.0.1 and drives all 7 spatial scenarios across each clip
+ *   (capturing native Metal PNG frames via `SpatialDisplay.captureEvalFrame` when Metal is active).
+ * - Writes `eval_report.json` (`schema: "gcp_real_device_eval/1"`, `platform: "ios"`) + `frames/*.png`
+ *   to `Documents/GameLoopResults/`, then opens `firebase-game-loop-complete://` on completion or fast-fail.
+ */
+public final class SpatialGameLoopRunner {
+
+    public static let shared = SpatialGameLoopRunner()
+
+    private let stateLock = NSLock()
+    private var isRunning: Bool = false
+    private var loopbackServer: EvalLoopbackClipServer?
+    private weak var activeViewController: SpatialBridgeViewController?
+    private var completionSchemeUrl: String = "firebase-game-loop-complete://"
+
+    private init() {}
+
+    @discardableResult
+    public func handleLaunchUrl(
+        _ url: URL,
+        viewController: SpatialBridgeViewController?,
+        completionScheme: String = "firebase-game-loop-complete://"
+    ) -> Bool {
+        guard url.scheme?.lowercased() == "firebase-game-loop" else {
+            return false
+        }
+
+        stateLock.lock()
+        if isRunning {
+            if let vc = viewController {
+                activeViewController = vc
+            }
+            stateLock.unlock()
+            return true
+        }
+        isRunning = true
+        activeViewController = viewController
+        completionSchemeUrl = completionScheme
+        stateLock.unlock()
+
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let scenarioStr = comps?.queryItems?.first(where: { $0.name == "scenario" })?.value ?? "1"
+        let scenarioNum = Int(scenarioStr) ?? 1
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runEvaluationPipeline(scenarioNumber: scenarioNum)
+        }
+        return true
+    }
+
+    private func documentsDirectory() -> URL {
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    }
+
+    private func readMachFootprintMb() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
+        let kr = withUnsafeMutablePointer(to: &info) { ptr -> kern_return_t in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return 0.0 }
+        return (Double(info.phys_footprint) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
+    }
+
+    private static func deviceMachineIdentifier() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let mirror = Mirror(reflecting: sysinfo.machine)
+        let id = mirror.children.reduce(into: "") { acc, elem in
+            guard let v = elem.value as? Int8, v != 0 else { return }
+            acc.append(Character(UnicodeScalar(UInt8(bitPattern: v))))
+        }
+        return id.isEmpty ? "unknown" : id
+    }
+
+    private func runEvaluationPipeline(scenarioNumber: Int) {
+        let docsDir = documentsDirectory()
+        let clipsDir = docsDir.appendingPathComponent("spatial_eval_clips", isDirectory: true)
+        let outDir = docsDir.appendingPathComponent("GameLoopResults", isDirectory: true)
+        try? FileManager.default.createDirectory(at: clipsDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        var evalTag = "ios_game_loop"
+        var clipIds: [String] = []
+        var fatalErrorMsg: String? = nil
+        var clipReports: [[String: Any]] = []
+        var deviceMeta: [String: Any] = buildBaseDeviceMeta()
+
+        func flushReport() {
+            let isoFmt = ISO8601DateFormatter()
+            isoFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            var report: [String: Any] = [
+                "schema": "gcp_real_device_eval/1",
+                "tag": evalTag,
+                "scenarioNumber": scenarioNumber,
+                "timestampIso": isoFmt.string(from: Date()),
+                "platform": "ios",
+                "device": deviceMeta,
+                "peakPssMb": readMachFootprintMb(),
+                "clips": clipReports
+            ]
+            if let fErr = fatalErrorMsg {
+                report["fatalError"] = fErr
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                try? data.write(to: outDir.appendingPathComponent("eval_report.json"), options: .atomic)
+            }
+        }
+
+        defer {
+            flushReport()
+            stateLock.lock()
+            let srv = loopbackServer
+            loopbackServer = nil
+            isRunning = false
+            let scheme = completionSchemeUrl
+            stateLock.unlock()
+            srv?.stop()
+            DispatchQueue.main.async {
+                if let doneUrl = URL(string: scheme) {
+                    UIApplication.shared.open(doneUrl, options: [:], completionHandler: nil)
+                }
+            }
+        }
+
+        // 1. Resolve eval_config.json + library.json and enforce public-only privacy guard
+        let evalConfigUrl = clipsDir.appendingPathComponent("eval_config.json")
+        if let cfgData = try? Data(contentsOf: evalConfigUrl),
+           let cfgJson = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
+            if let t = cfgJson["tag"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                evalTag = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let arr = cfgJson["clips"] as? [String] {
+                for rawId in arr {
+                    let cid = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cid.isEmpty { continue }
+                    if !EvalLoopbackClipServer.isPublicBenchmarkClipId(cid) {
+                        fatalErrorMsg = "PRIVACY_GUARD: Refusing non-public clip \"\(cid)\" in iOS Game Loop"
+                        return
+                    }
+                    clipIds.append(cid)
+                }
+            }
+        }
+
+        if clipIds.isEmpty {
+            let libUrl = clipsDir.appendingPathComponent("library.json")
+            if let libData = try? Data(contentsOf: libUrl),
+               let libJson = try? JSONSerialization.jsonObject(with: libData) as? [String: Any],
+               let arr = libJson["clips"] as? [[String: Any]] {
+                for item in arr {
+                    let cid = ((item["id"] as? String) ?? (item["clip_id"] as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if cid.isEmpty { continue }
+                    if !EvalLoopbackClipServer.isPublicBenchmarkClipId(cid) {
+                        fatalErrorMsg = "PRIVACY_GUARD: Refusing non-public clip \"\(cid)\" in library.json"
+                        return
+                    }
+                    clipIds.append(cid)
+                }
+            }
+        }
+
+        guard let firstClip = clipIds.first else {
+            fatalErrorMsg = "No public benchmark clips found in \(clipsDir.path)"
+            return
+        }
+
+        // 2. Start RFC-7233 loopback server
+        let server = EvalLoopbackClipServer(clipsRoot: clipsDir, outputRoot: outDir)
+        let port: UInt16
+        do {
+            port = try server.start()
+        } catch {
+            fatalErrorMsg = "Loopback server failed: \(error.localizedDescription)"
+            return
+        }
+        stateLock.lock()
+        loopbackServer = server
+        stateLock.unlock()
+
+        let baseUrl = "http://127.0.0.1:\(port)"
+        let encodedServer = baseUrl.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? baseUrl
+        let encodedClip = firstClip.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? firstClip
+        let launchQuery = "server=\(encodedServer)&clip=\(encodedClip)&eval=1"
+
+        // 3. Inject launch query into SpatialBridgeViewController (cold or warm) and wait for WKWebView
+        guard let wv = waitForWebViewAndInjectQuery(launchQuery, expectedPort: port, timeoutSec: 25.0) else {
+            fatalErrorMsg = "WKWebView failed to initialize within 25s"
+            return
+        }
+
+        // 4. Wait for window.__MICRO6DOF_TEST__.waitReady
+        guard waitForMicro6dofHook(webView: wv, expectedPort: port, timeoutSec: 30.0) else {
+            fatalErrorMsg = "window.__MICRO6DOF_TEST__ did not initialize within 30s"
+            return
+        }
+
+        // 5. Capture GPU / WebGL / initial memory metadata
+        let gpuInfoScript = """
+        const api = window.__MICRO6DOF_TEST__;
+        const cv = document.createElement('canvas');
+        const gl = cv.getContext('webgl2') || cv.getContext('webgl');
+        let glVendor = 'unknown', glRenderer = 'unknown', glVersion = 'unknown';
+        if (gl) {
+          glVersion = String(gl.getParameter(gl.VERSION) || 'unknown');
+          const ext = gl.getExtension('WEBGL_debug_renderer_info');
+          glVendor = String(ext ? gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR));
+          glRenderer = String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+        }
+        return JSON.stringify({
+          glVendor, glRenderer, glVersion,
+          dpr: window.devicePixelRatio || 1,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          userAgent: navigator.userAgent,
+          coldStartPosture: api.getPostureMode ? api.getPostureMode() : 'unknown'
+        });
+        """
+        if case .success(let gpuRaw) = evalJsAsyncSyncWait(webView: wv, script: gpuInfoScript, timeoutSec: 15.0),
+           let gpuData = gpuRaw.data(using: .utf8),
+           let gpuObj = try? JSONSerialization.jsonObject(with: gpuData) as? [String: Any] {
+            deviceMeta["webgl"] = gpuObj
+        }
+        deviceMeta["initialPssMb"] = readMachFootprintMb()
+
+        // 6. Execute 7 scenarios across all staged public clips
+        for (idx, cid) in clipIds.enumerated() {
+            let clipStart = Date()
+            var clipRec: [String: Any] = ["clipId": cid]
+            let jsScript = buildClipScenarioScript(clipId: cid, isFirst: idx == 0, postBase: baseUrl)
+            switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 120.0) {
+            case .success(let resStr):
+                if let resData = resStr.data(using: .utf8),
+                   let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
+                    clipRec["ok"] = (resObj["ok"] as? Bool) ?? false
+                    if let sc = resObj["scenarios"] {
+                        clipRec["scenarios"] = sc
+                    }
+                } else {
+                    clipRec["ok"] = false
+                    clipRec["error"] = "Unparseable JS scenario result"
+                }
+            case .failure(let err):
+                clipRec["ok"] = false
+                clipRec["error"] = err.localizedDescription
+            }
+            clipRec["pssMbAfterClip"] = readMachFootprintMb()
+            clipRec["elapsedMs"] = Int((Date().timeIntervalSince(clipStart) * 1000.0).rounded())
+            clipReports.append(clipRec)
+            flushReport()
+        }
+    }
+
+    private func buildBaseDeviceMeta() -> [String: Any] {
+        var sysVer = ""
+        var sysName = "iOS"
+        var devModel = "iPhone"
+        var boundsArr: [Double] = [0, 0]
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            let dev = UIDevice.current
+            sysVer = dev.systemVersion
+            sysName = dev.systemName
+            devModel = dev.model
+            let nb = UIScreen.main.nativeBounds
+            boundsArr = [Double(nb.width), Double(nb.height)]
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+
+        let machine = SpatialGameLoopRunner.deviceMachineIdentifier()
+        let metalName = MTLCreateSystemDefaultDevice()?.name ?? "unavailable"
+        return [
+            "manufacturer": "Apple",
+            "brand": "Apple",
+            "model": devModel,
+            "device": machine,
+            "systemName": sysName,
+            "iosVersion": sysVer,
+            "osVersion": sysVer,
+            "metalDevice": metalName,
+            "nativeBounds": boundsArr
+        ]
+    }
+
+    private func waitForWebViewAndInjectQuery(_ query: String, expectedPort: UInt16, timeoutSec: Double) -> WKWebView? {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        let portToken = String(expectedPort)
+        var injectedPending = false
+        var lastNavAttempt: Date = .distantPast
+
+        while Date() < deadline {
+            var readyWv: WKWebView? = nil
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async { [weak self] in
+                if let vc = self?.activeViewController {
+                    if !injectedPending {
+                        vc.setPendingGameLoopQuery(query)
+                        injectedPending = true
+                    }
+                    if let wv = vc.webView {
+                        let curUrl = wv.url?.absoluteString ?? ""
+                        let isLoading = wv.isLoading
+                        let hasEvalUrl = curUrl.contains("eval=1") && curUrl.contains(portToken)
+                        if hasEvalUrl && !isLoading {
+                            readyWv = wv
+                        } else if !isLoading,
+                                  !curUrl.isEmpty,
+                                  curUrl != "about:blank",
+                                  Date().timeIntervalSince(lastNavAttempt) >= 2.5 {
+                            lastNavAttempt = Date()
+                            let targetPath = "/micro6dof.html?\(query)"
+                            let jsNav = "window.location.replace(\(Self.jsonStringLiteral(targetPath)));"
+                            wv.evaluateJavaScript(jsNav, completionHandler: nil)
+                        }
+                    }
+                }
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.0)
+            if let wv = readyWv {
+                return wv
+            }
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+        return nil
+    }
+
+    private func waitForMicro6dofHook(webView: WKWebView, expectedPort: UInt16, timeoutSec: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        let portLit = Self.jsonStringLiteral(String(expectedPort))
+        let checkJs = "Boolean(window.location.search.indexOf('eval=1') !== -1 && window.location.search.indexOf(\(portLit)) !== -1 && window.__MICRO6DOF_TEST__ && window.__MICRO6DOF_TEST__.waitReady)"
+        while Date() < deadline {
+            var ready = false
+            let sem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(checkJs) { val, _ in
+                    if let b = val as? Bool {
+                        ready = b
+                    } else if let n = val as? NSNumber {
+                        ready = n.boolValue
+                    }
+                    sem.signal()
+                }
+            }
+            _ = sem.wait(timeout: .now() + 3.0)
+            if ready { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return false
+    }
+
+    private func evalJsAsyncSyncWait(webView: WKWebView, script: String, timeoutSec: Double) -> Result<String, Error> {
+        let token = "ios_ev_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_"))"
+        let wrapped = """
+        (function(){
+          window.__GCP_EVAL_RES = window.__GCP_EVAL_RES || {};
+          window.__GCP_EVAL_RES['\(token)'] = { done: false };
+          Promise.resolve().then(async function(){
+            \(script)
+          }).then(function(val){
+            window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: true, val: val };
+          }).catch(function(e){
+            window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: false, err: String(e && (e.stack || e.message) || e) };
+          });
+          return 'ARMED';
+        })();
+        """
+
+        let armSem = DispatchSemaphore(value: 0)
+        var armError: Error? = nil
+        DispatchQueue.main.async {
+            webView.evaluateJavaScript(wrapped) { _, err in
+                armError = err
+                armSem.signal()
+            }
+        }
+        _ = armSem.wait(timeout: .now() + 5.0)
+        if let err = armError {
+            return .failure(err)
+        }
+
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        let pollJs = "(function(){ var r = window.__GCP_EVAL_RES && window.__GCP_EVAL_RES['\(token)']; if (!r || !r.done) return ''; delete window.__GCP_EVAL_RES['\(token)']; return JSON.stringify(r); })()"
+        while Date() < deadline {
+            var pollStr: String = ""
+            let pSem = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async {
+                webView.evaluateJavaScript(pollJs) { val, _ in
+                    if let s = val as? String {
+                        pollStr = s
+                    }
+                    pSem.signal()
+                }
+            }
+            _ = pSem.wait(timeout: .now() + 5.0)
+            if !pollStr.isEmpty,
+               let data = pollStr.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if (obj["ok"] as? Bool) == true {
+                    let valStr = (obj["val"] as? String) ?? ""
+                    return .success(valStr)
+                } else {
+                    let msg = (obj["err"] as? String) ?? "JS eval error"
+                    return .failure(NSError(domain: "SpatialGameLoopRunner", code: -10, userInfo: [NSLocalizedDescriptionKey: msg]))
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+        return .failure(NSError(domain: "SpatialGameLoopRunner", code: -11, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting \(timeoutSec)s for JS eval"]))
+    }
+
+    private func buildClipScenarioScript(clipId: String, isFirst: Bool, postBase: String) -> String {
+        let qPostBase = Self.jsonStringLiteral(postBase)
+        let qClip = Self.jsonStringLiteral(clipId)
+        let firstBool = isFirst ? "true" : "false"
+        return """
+        const api = window.__MICRO6DOF_TEST__;
+        const postBase = \(qPostBase);
+        const targetClip = \(qClip);
+        const isFirst = \(firstBool);
+
+        async function captureEvalPngDataUrl() {
+          const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
+          const root = document.documentElement;
+          const nativeActive = root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active');
+          if (nativeActive && sd && typeof sd.captureEvalFrame === 'function') {
+            try {
+              const capRes = await sd.captureEvalFrame({ includeOverlay: false });
+              if (capRes && capRes.ok && capRes.pngBase64) {
+                return 'data:image/png;base64,' + capRes.pngBase64;
+              }
+            } catch (_e) {}
+          }
+          return await api.captureRafPngDataUrl(4500);
+        }
+
+        async function uploadPng(relName, dataUrl) {
+          if (!dataUrl || !dataUrl.startsWith('data:image/png;base64,')) return { saved: false };
+          const binStr = atob(dataUrl.slice('data:image/png;base64,'.length));
+          const u8 = new Uint8Array(binStr.length);
+          for (let i = 0; i < binStr.length; i++) u8[i] = binStr.charCodeAt(i);
+          const r = await fetch(postBase + '/_eval_artifact?name=' + encodeURIComponent(relName), {
+            method: 'POST',
+            headers: { 'Content-Type': 'image/png' },
+            body: u8
+          });
+          return { saved: r.ok, bytes: u8.length, file: relName };
+        }
+
+        async function settleFrames(n = 8) {
+          for (let i = 0; i < n; i++) {
+            await new Promise(r => requestAnimationFrame(r));
+          }
+        }
+
+        if (isFirst) {
+          await api.waitReady(35000);
+        } else {
+          await api.loadClip(targetClip);
+          await api.waitReady(35000);
+        }
+        api.setHudHidden(true);
+        await api.setViewMode('mono');
+        api.setPostureMode('upright', { persist: false, recenterNow: true, toast: false });
+        api.resetPlacementPose({ persist: false, alignManualView: false });
+        await settleFrames(8);
+
+        const scenarios = {};
+
+        // 1. Mono Neutral SDR baseline + real GPU FPS bench
+        await api.setHdrEnabled(false);
+        api.setPose(0, 0, 0);
+        await settleFrames(8);
+        const sdrPng = await captureEvalPngDataUrl();
+        const sdrFile = 'frames/' + targetClip + '__mono_neutral_sdr.png';
+        const sdrUp = await uploadPng(sdrFile, sdrPng);
+        const sdrBench = await api.runRealtimeBench(1.6);
+        const sdrStats = api.getStats();
+        const sdrCov = api.readCoverageStats ? api.readCoverageStats() : null;
+        scenarios.mono_neutral_sdr = {
+          frameFile: sdrUp.saved ? sdrFile : null,
+          bench: sdrBench,
+          uncoveredPixels: (sdrCov && Number.isFinite(sdrCov.uncoveredPixels)) ? sdrCov.uncoveredPixels : (sdrStats.uncoveredPixels || 0),
+          interiorPixels: (sdrCov && Number.isFinite(sdrCov.interiorPixels)) ? sdrCov.interiorPixels : (sdrStats.interiorPixels || 0),
+          deviceTier: sdrStats.deviceTier || 'unknown',
+          usingMobileStream: Boolean(sdrStats.usingMobileStream),
+          width: sdrStats.width,
+          height: sdrStats.height,
+          hdrState: api.getHdrState(),
+          coverage: sdrCov
+        };
+
+        // 2. Mono Neutral HDR mode
+        await api.setHdrEnabled(true);
+        await api.applyHdrSimpleMode('balanced', { persist: false });
+        api.setPose(0, 0, 0);
+        await settleFrames(8);
+        const hdrPng = await captureEvalPngDataUrl();
+        const hdrFile = 'frames/' + targetClip + '__mono_neutral_hdr.png';
+        const hdrUp = await uploadPng(hdrFile, hdrPng);
+        scenarios.mono_neutral_hdr = {
+          frameFile: hdrUp.saved ? hdrFile : null,
+          hdrState: api.getHdrState()
+        };
+
+        // 3. Oblique Yaw +-22 deg sweep
+        api.setHeadPose({ x: 0.22, y: 0.0, z: -0.06, yawDeg: -22, pitchDeg: 0, rollDeg: 0 });
+        await settleFrames(8);
+        const oblPng = await captureEvalPngDataUrl();
+        const oblFile = 'frames/' + targetClip + '__mono_oblique_yaw.png';
+        const oblUp = await uploadPng(oblFile, oblPng);
+        const oblStats = api.getStats();
+        const oblCov = api.readCoverageStats ? api.readCoverageStats() : null;
+        scenarios.mono_oblique_yaw = {
+          frameFile: oblUp.saved ? oblFile : null,
+          uncoveredPixels: (oblCov && Number.isFinite(oblCov.uncoveredPixels)) ? oblCov.uncoveredPixels : 0,
+          interiorPixels: (oblCov && Number.isFinite(oblCov.interiorPixels)) ? oblCov.interiorPixels : 0,
+          renderDiag: oblStats.renderDiag
+        };
+
+        // 4. Low position + upward gaze sweep
+        api.setHeadPose({ x: 0.0, y: -0.32, z: -0.08, yawDeg: 0, pitchDeg: 28, rollDeg: 0 });
+        await settleFrames(8);
+        const lowPng = await captureEvalPngDataUrl();
+        const lowFile = 'frames/' + targetClip + '__mono_low_sweep_up.png';
+        const lowUp = await uploadPng(lowFile, lowPng);
+        const lowStats = api.getStats();
+        scenarios.mono_low_sweep_up = {
+          frameFile: lowUp.saved ? lowFile : null,
+          renderDiag: lowStats.renderDiag
+        };
+
+        // 5. Dynamic 60Hz 6DoF walk-in + 6-frame fixed-occluder reverse-drift injection
+        api.recenter();
+        let simZ = 0.0;
+        for (let i = 0; i < 15; i++) {
+          await new Promise(r => requestAnimationFrame(r));
+          const nowT = performance.now();
+          simZ -= 0.006;
+          api.injectNativeImuSample({ linAcc: [0, 0, -0.65], linAccMag: 0.65, imuHz: 200, t: nowT });
+          api.injectNativePoseSample({
+            position: [0, 0, simZ], orientation: [0, 0, 0, 1],
+            trackingState: 'tracking', trackingFailureReason: 'none', poseHz: 60, t: nowT
+          });
+        }
+        const zBeforeOcc = Number(api.getHeadPose().z) || 0;
+        let maxBackDeltaM = 0;
+        for (let i = 0; i < 6; i++) {
+          await new Promise(r => requestAnimationFrame(r));
+          const nowT = performance.now();
+          simZ += 0.005;
+          api.injectNativeImuSample({ linAcc: [0.01, 0.01, 0.01], linAccMag: 0.017, imuHz: 200, t: nowT });
+          api.injectNativePoseSample({
+            position: [0, 0, simZ], orientation: [0, 0, 0, 1],
+            trackingState: 'tracking', trackingFailureReason: 'none', poseHz: 60, t: nowT
+          });
+          const zNow = Number(api.getHeadPose().z) || 0;
+          if (zNow - zBeforeOcc > maxBackDeltaM) maxBackDeltaM = zNow - zBeforeOcc;
+        }
+        const occStats = api.getStats();
+        const notices = api.getVrStatusNotices ? api.getVrStatusNotices() : null;
+        const autoAlign = api.getVrAutoAlignState ? api.getVrAutoAlignState() : null;
+        scenarios.mono_6dof_occluder_replay = {
+          zBeforeOccM: +zBeforeOcc.toFixed(5),
+          maxBackDriftMm: +(maxBackDeltaM * 1000).toFixed(2),
+          occluderDampedCount: occStats.occluderDampedCount || 0,
+          relocAbsorbedCount: occStats.relocAbsorbedCount || 0,
+          autoAlignState: autoAlign ? autoAlign.state : null,
+          noticeShownCount: notices ? (notices.shownCount || 0) : 0
+        };
+
+        const dbgH = api.getDebugHandles ? api.getDebugHandles() : null;
+        if (dbgH && dbgH.poseController) { dbgH.poseController.source = 'manual'; }
+
+        // 6. VR SBS Dual-Eye Stereo coverage + FPS
+        await api.setViewMode('sbs');
+        api.setPostureMode('upright', { persist: false, recenterNow: true, toast: false });
+        api.setPose(0, 0, 0);
+        await settleFrames(8);
+        const sbsPng = await captureEvalPngDataUrl();
+        const sbsFile = 'frames/' + targetClip + '__sbs_vr_stereo.png';
+        const sbsUp = await uploadPng(sbsFile, sbsPng);
+        const sbsBench = await api.runRealtimeBench(1.6);
+        const sbsCov = api.measureStereoCoverage ? api.measureStereoCoverage() : null;
+        scenarios.sbs_vr_stereo = {
+          frameFile: sbsUp.saved ? sbsFile : null,
+          bench: sbsBench,
+          stereoCoverage: sbsCov
+        };
+
+        // 7. 3DGS Bullet-Time Close-Up Sharpness + FPS
+        await api.setViewMode('mono');
+        await settleFrames(4);
+        let btResult = { available: false };
+        try {
+          await api.enterBulletTime({ placementMode: 'full' });
+          await api.syncBulletTimeSort();
+          api.setHeadPose({ x: 0.0, y: 0.0, z: -0.24, yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+          await api.syncBulletTimeSort();
+          await settleFrames(8);
+          const btPng = await captureEvalPngDataUrl();
+          const btFile = 'frames/' + targetClip + '__bullet_3dgs_closeup.png';
+          const btUp = await uploadPng(btFile, btPng);
+          const btDeltas = [];
+          const btT0 = performance.now();
+          let btPrev = btT0;
+          await new Promise(resolve => {
+            const tick = (now) => {
+              if (now - btT0 >= 1200) { resolve(); return; }
+              btDeltas.push(now - btPrev);
+              btPrev = now;
+              const a = Math.sin((now - btT0) / 350) * 10;
+              api.setHeadPose({ x: Math.sin((now - btT0) / 350) * 0.08, y: 0.0, z: -0.22, yawDeg: a, pitchDeg: 0, rollDeg: 0 });
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          });
+          btDeltas.sort((a, b) => a - b);
+          const btMean = btDeltas.reduce((acc, v) => acc + v, 0) / Math.max(1, btDeltas.length);
+          const btP95 = btDeltas[Math.min(btDeltas.length - 1, Math.floor(btDeltas.length * 0.95))] || 0;
+          const btState = api.getBulletTimeState ? api.getBulletTimeState() : null;
+          btResult = {
+            available: true,
+            frameFile: btUp.saved ? btFile : null,
+            fps: +(btDeltas.length / 1.2).toFixed(2),
+            meanFrameMs: +btMean.toFixed(2),
+            p95FrameMs: +btP95.toFixed(2),
+            bulletState: btState
+          };
+          await api.exitBulletTime();
+        } catch (btErr) {
+          btResult = { available: false, error: String(btErr && btErr.message || btErr) };
+        }
+        scenarios.bullet_3dgs_closeup = btResult;
+
+        return JSON.stringify({ ok: true, scenarios });
+        """
+    }
+
+    private static func jsonStringLiteral(_ value: String) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: [value], options: []),
+              let str = String(data: data, encoding: .utf8),
+              str.count >= 4 else {
+            return "\"\""
+        }
+        return String(str.dropFirst().dropLast())
+    }
+}

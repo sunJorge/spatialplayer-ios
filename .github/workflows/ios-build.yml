@@ -27,6 +27,7 @@ on:
       - chore/ios-testbench
       - fix/ios-live-6dof
       - feat/4dgs-ios
+      - feat/native-player-kernel-ios
     paths:
       - 'mobile_app/**'
       - 'public/micro6dof.html'

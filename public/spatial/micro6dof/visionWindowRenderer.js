@@ -1458,9 +1458,10 @@ export class VisionWindowRenderer {
     this._hdrMonoRt = null;
     this._hdrMonoRtW = 0;
     this._hdrMonoRtH = 0;
+    this._overrideTier = opts.overrideTier || null;
     this.deviceTier = detectDeviceTier({
       gl: glCtxInit,
-      overrideTier: opts.overrideTier || null,
+      overrideTier: this._overrideTier,
       captureMode: this.captureMode,
     });
     this._lastGlowMs = 0;
@@ -1482,6 +1483,7 @@ export class VisionWindowRenderer {
     };
     this._nativeHdrMetalActive = false;
     this._nativeHdr3dgsActive = false;
+    this._nativePlayerV2Active = false;
     this._lastNativeHdrFrameState = null;
     this.hdrEdrPresenter = this.captureMode ? null : new HdrEdrPresenter(canvas);
     this._currentVideoTimeSec = 0;
@@ -2283,6 +2285,26 @@ export class VisionWindowRenderer {
 
   setDisplayMetrics(metrics) {
     this.displayMetrics = metrics || null;
+    if (metrics && typeof metrics === 'object') {
+      const glCtx = this.renderer?.getContext?.() || null;
+      const nextTier = detectDeviceTier({
+        gl: glCtx,
+        overrideTier: this._overrideTier || null,
+        captureMode: this.captureMode,
+        deviceModel: metrics.deviceModel || null,
+        potentialEdrHeadroom: metrics.potentialEdrHeadroom ?? null,
+      });
+      this.deviceTier = nextTier;
+      if (this.bulletTime && typeof this.bulletTime.setDeviceTier === 'function') {
+        this.bulletTime.setDeviceTier(nextTier);
+      }
+      if (this.spatialEnv && typeof this.spatialEnv.setDeviceTier === 'function') {
+        this.spatialEnv.setDeviceTier(nextTier);
+      }
+      if (typeof this.syncLayout === 'function') {
+        this.syncLayout(true);
+      }
+    }
   }
 
   async ensureWebGpuEdrInitialized() {
@@ -2295,13 +2317,31 @@ export class VisionWindowRenderer {
   }
 
   _syncNativeMetalUiAlpha() {
-    const anyNative = Boolean(this._nativeHdrMetalActive || this._nativeHdr3dgsActive);
+    const anyNative = Boolean(this._nativeHdrMetalActive || this._nativeHdr3dgsActive || this._nativePlayerV2Active);
     // When compositing over Native Metal EDR (video or 3DGS), 3D Gaze UI panels must write premultiplied alpha
     // (OneFactor) so they cleanly occlude the underlying 1200-nit Metal canvas instead of bleeding additively.
     const uiSrcAlpha = anyNative ? THREE.OneFactor : THREE.ZeroFactor;
     for (const mat of [this.capsuleMat, this.drawerMat, this.reticleMat]) {
       if (mat) mat.blendSrcAlpha = uiSrcAlpha;
     }
+  }
+
+  setNativePlayerV2Active(active) {
+    const next = Boolean(active) && !this.captureMode;
+    this._nativePlayerV2Active = next;
+    if (next && this.hdrEdrPresenter) {
+      this.hdrEdrPresenter.setActive(false);
+    }
+    if (next && this.renderer) {
+      try {
+        this.renderer.setRenderTarget(null);
+        this.renderer.setClearColor(0x000000, 0.0);
+        this.renderer.clear(true, true, true);
+      } catch (_) {}
+    }
+    this._syncNativeMetalUiAlpha();
+    this.setHdrRenderMode(this._hdrRenderMode);
+    return next;
   }
 
   setNativeHdrMetalActive(active) {
@@ -2338,6 +2378,7 @@ export class VisionWindowRenderer {
       hasHalfFloatRt: Boolean(this._hasHalfFloatRt),
       nativeHdrMetalActive: Boolean(this._nativeHdrMetalActive),
       nativeHdr3dgsActive: Boolean(this._nativeHdr3dgsActive),
+      nativePlayerV2Active: Boolean(this._nativePlayerV2Active),
       webGpuEdr: this.hdrEdrPresenter ? this.hdrEdrPresenter.getDiagnostics() : null,
     };
   }
@@ -2359,7 +2400,7 @@ export class VisionWindowRenderer {
       : 2.35;
     const desiredPeak = Math.max(1.15, Math.min(hwCap, 1.95 * peakStrength));
 
-    const anyNativeMetal = Boolean(this._nativeHdrMetalActive || this._nativeHdr3dgsActive);
+    const anyNativeMetal = Boolean(this._nativeHdrMetalActive || this._nativeHdr3dgsActive || this._nativePlayerV2Active);
     const webGpuReady = Boolean(this.hdrEdrPresenter && this.hdrEdrPresenter.isSupported());
     const useWebGpuEdr = next > 0 && !this.captureMode && !anyNativeMetal && this._hasHalfFloatRt && webGpuReady;
     this._hdrEdrActive = useWebGpuEdr;
@@ -4334,6 +4375,7 @@ export class VisionWindowRenderer {
    * no video clip is loaded yet, switching clips, or offline — prevents VR headset deadlock!
    */
   renderSbsStandbyFrame(headPos = [0, 0, 0], headQuat = [0, 0, 0, 1], gazeState = null) {
+    if (this._nativePlayerV2Active && !this.captureMode) return;
     this.syncLayout(false);
     const r = this.renderer;
     const bufW = this._lastBufW || this.canvas.width || 640;
@@ -4568,6 +4610,15 @@ export class VisionWindowRenderer {
    * `headQuat` is unit quaternion `[qx, qy, qz, qw]`.
    */
   renderSixDofFrame(headPos, headQuat, uploadTex = false, gazeState = null) {
+    if (this._nativePlayerV2Active && !this.captureMode) {
+      this._poseScratchL.vx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+      this._poseScratchL.vy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+      this._poseScratchL.vz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+      if (this.hdrEdrPresenter?.isActive?.()) {
+        this.hdrEdrPresenter.setActive(false);
+      }
+      return this._poseScratchL;
+    }
     const bulletReadyOnly = Boolean(this.bulletTime && this.bulletTime.active && this.bulletTime.ready);
     if (!this.meta || (!this.ldiMesh && !bulletReadyOnly)) return null;
     this.syncLayout(false);
@@ -4715,6 +4766,8 @@ export class VisionWindowRenderer {
         const tanHalfFovY = Math.min(maxMonoTanY, Math.max(tanWinY, tanWinX));
 
         const useWebGpuEdrMono = Boolean(this._hdrEdrActive && this.hdrEdrPresenter?.isActive() && this._hasHalfFloatRt);
+        const nonHdrBulletMono = Boolean(bulletReadyOnly && this.bulletTime.fade > 0.5 && !(this._hdrRenderMode > 0));
+        const effWebGpuEdrMono = useWebGpuEdrMono && !nonHdrBulletMono;
         const useNativeMetal3dgsMono = Boolean(
           this._nativeHdr3dgsActive && bulletReadyOnly && this.bulletTime._nativeMetalMode && this.bulletTime.fade > 0.5
         );
@@ -4834,7 +4887,7 @@ export class VisionWindowRenderer {
         }
 
         r.setScissorTest(false);
-        if (useWebGpuEdrMono) {
+        if (effWebGpuEdrMono) {
           const monoRt = this._ensureHdrMonoRt(bufW, bufH);
           r.setRenderTarget(monoRt);
         } else {
@@ -4852,7 +4905,7 @@ export class VisionWindowRenderer {
           this.vrCalib.depthRelief ?? 1.00,
           bufW, bufH
         );
-        if (useWebGpuEdrMono) {
+        if (effWebGpuEdrMono) {
           this.hdrMonoPackMat.uniforms.uSrc.value = this._hdrMonoRt.texture;
           this.hdrMonoPackMat.uniforms.uHdrPeakRatio.value = this._hdrEdrPeak;
           r.setRenderTarget(null);
@@ -4970,7 +5023,12 @@ export class VisionWindowRenderer {
     const useNativeMetal3dgsSbs = Boolean(
       this._nativeHdr3dgsActive && sbsOpaqueBullet && this.bulletTime._nativeMetalMode
     );
-    const useWebGpuEdrSbs = Boolean(this._hdrEdrActive && this.hdrEdrPresenter?.isActive() && this._hasHalfFloatRt);
+    const useWebGpuEdrSbs = Boolean(
+      this._hdrEdrActive
+      && this.hdrEdrPresenter?.isActive()
+      && this._hasHalfFloatRt
+      && !(sbsOpaqueBullet && !(this._hdrRenderMode > 0))
+    );
     const useNativeMetalSbs = Boolean(this._nativeHdrMetalActive && !sbsOpaqueBullet && this.bulletTime.fade <= 0.01);
     const needStereoRt = useDistortion || useWebGpuEdrSbs;
 

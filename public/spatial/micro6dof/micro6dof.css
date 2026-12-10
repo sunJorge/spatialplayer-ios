@@ -46,9 +46,17 @@ html, body {
 
 html.native-hdr-metal-active,
 html.native-hdr-metal-active body,
-html.native-hdr-metal-active .stage-shell {
+html.native-hdr-metal-active .stage-shell,
+html.native-player-active,
+html.native-player-active body,
+html.native-player-active .stage-shell {
   background: transparent !important;
   background-color: transparent !important;
+}
+
+html.native-player-active #micro6dof-canvas {
+  opacity: 0 !important;
+  background: transparent !important;
 }
 
 #micro6dof-canvas {

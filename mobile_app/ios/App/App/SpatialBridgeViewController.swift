@@ -13,10 +13,19 @@ import Capacitor
 public class SpatialBridgeViewController: CAPBridgeViewController {
 
     private var immersiveEnabled: Bool = true
+    private var pendingGameLoopQuery: String? = nil
     public private(set) var hdrMetalView: SpatialHdrMetalView?
+    public private(set) var posePlugin: SpatialPosePlugin?
+    public private(set) var displayPlugin: SpatialDisplayPlugin?
 
     public var isImmersiveModeActive: Bool {
         return immersiveEnabled
+    }
+
+    public func setPendingGameLoopQuery(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingGameLoopQuery = trimmed
     }
 
     public func setWebViewTransparentForNativeHdr(_ transparent: Bool) {
@@ -109,8 +118,12 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
 
     public override func capacitorDidLoad() {
         super.capacitorDidLoad()
-        bridge?.registerPluginInstance(SpatialPosePlugin())
-        bridge?.registerPluginInstance(SpatialDisplayPlugin())
+        let pose = SpatialPosePlugin()
+        let display = SpatialDisplayPlugin()
+        self.posePlugin = pose
+        self.displayPlugin = display
+        bridge?.registerPluginInstance(pose)
+        bridge?.registerPluginInstance(display)
         UIApplication.shared.isIdleTimerDisabled = true
 
         if let wv = webView {
@@ -120,6 +133,10 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
                 let metalView = SpatialHdrMetalView(frame: UIScreen.main.bounds)
                 metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
                 self.hdrMetalView = metalView
+            }
+            if let mv = self.hdrMetalView {
+                pose.nativePoseConsumer = mv
+                display.attachNativeDependencies(metalView: mv, posePlugin: pose)
             }
 
             wv.backgroundColor = .black
@@ -140,6 +157,10 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     }
 
     private func resolveSpatialLaunchQuery() -> String? {
+        if let gameLoopQ = pendingGameLoopQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !gameLoopQ.isEmpty {
+            return gameLoopQ
+        }
         let procInfo = ProcessInfo.processInfo
         if let rawB64 = procInfo.environment["SPATIAL_QUERY_B64"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawB64.isEmpty,

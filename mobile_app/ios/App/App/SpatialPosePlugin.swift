@@ -26,6 +26,35 @@ import Capacitor
  *             CoreMotion gyroscope sampled at >= 100Hz (target 200Hz) in landscape right-handed +Y up frame,
  *             micro-batched (4 samples per event) to cut main-thread bridge dispatches by 75%.
  */
+public protocol SpatialNativePoseConsumer: AnyObject {
+    func onNativePoseSample(
+        monoMs: Double,
+        cameraTimestampMs: Double,
+        coordinateSystem: String,
+        px: Double,
+        py: Double,
+        pz: Double,
+        qx: Double,
+        qy: Double,
+        qz: Double,
+        qw: Double,
+        trackingState: String,
+        failureReason: String,
+        poseHz: Double,
+        relocalized: Bool,
+        dof: Int
+    )
+    func onNativeImuSample(
+        tMs: Double,
+        wx: Double,
+        wy: Double,
+        wz: Double,
+        linAccMag: Double,
+        imuHz: Double
+    )
+    func onNativeTrackingReset(reason: String, mode: String)
+}
+
 @objc(SpatialPosePlugin)
 public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
 
@@ -247,6 +276,8 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     private var prevTrackingWasLimited: Bool = false
     private var relocalizedEmitCountdown: Int = 0
     private var lifecycleObservers: [NSObjectProtocol] = []
+
+    public weak var nativePoseConsumer: SpatialNativePoseConsumer?
 
     private let recordLock = NSLock()
     private var recordedPoses: [RecordedPoseFrame] = []
@@ -788,6 +819,24 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             poseHz: poseHz
         )
 
+        nativePoseConsumer?.onNativePoseSample(
+            monoMs: monoMs,
+            cameraTimestampMs: cameraTimestampMs,
+            coordinateSystem: coordinateSystem,
+            px: px,
+            py: py,
+            pz: pz,
+            qx: qx,
+            qy: qy,
+            qz: qz,
+            qw: qw,
+            trackingState: stateStr,
+            failureReason: reasonStr,
+            poseHz: poseHz,
+            relocalized: relocalized,
+            dof: dof
+        )
+
         let payload: [String: Any] = [
             "t": monoMs,
             "cameraTimestampMs": cameraTimestampMs,
@@ -910,9 +959,18 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             }
 
             let tMs = tsSec * 1000.0
+            let linAccMagForNative = self.hasLinAccSample ? self.lastLinAccMag : 0.0
             self.imuBatchSamples.append([tMs, gx, gy, gz])
             if self.imuBatchSamples.count < 4 {
                 self.stateLock.unlock()
+                self.nativePoseConsumer?.onNativeImuSample(
+                    tMs: tMs,
+                    wx: gx,
+                    wy: gy,
+                    wz: gz,
+                    linAccMag: linAccMagForNative,
+                    imuHz: currentImuHz
+                )
                 return
             }
             let batchToSend = self.imuBatchSamples
@@ -922,19 +980,37 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             let linAccMagSnap = self.hasLinAccSample ? self.lastLinAccMag : nil
             self.stateLock.unlock()
 
+            self.nativePoseConsumer?.onNativeImuSample(
+                tMs: tMs,
+                wx: gx,
+                wy: gy,
+                wz: gz,
+                linAccMag: linAccMagSnap ?? linAccMagForNative,
+                imuHz: currentImuHz
+            )
+
             let omega = [gx, gy, gz]
-            var payload: [String: Any] = [
-                "t": tMs,
-                "omega": omega,
-                "rotationRate": omega,
-                "imuHz": currentImuHz,
-                "samples": batchToSend
-            ]
             if let linAcc = linAccSnap, let linAccMag = linAccMagSnap {
-                payload["linAcc"] = linAcc
-                payload["linAccMag"] = linAccMag
+                let payload: [String: Any] = [
+                    "t": tMs,
+                    "omega": omega,
+                    "rotationRate": omega,
+                    "imuHz": currentImuHz,
+                    "samples": batchToSend,
+                    "linAcc": linAcc,
+                    "linAccMag": linAccMag
+                ]
+                self.dispatchBridgeEvent("imu", token: tokenSnap, payload: payload)
+            } else {
+                let payload: [String: Any] = [
+                    "t": tMs,
+                    "omega": omega,
+                    "rotationRate": omega,
+                    "imuHz": currentImuHz,
+                    "samples": batchToSend
+                ]
+                self.dispatchBridgeEvent("imu", token: tokenSnap, payload: payload)
             }
-            self.dispatchBridgeEvent("imu", token: tokenSnap, payload: payload)
         }
     }
 
@@ -1710,6 +1786,104 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                     )
                 }
             }
+        }
+    }
+
+    // MARK: - Native Kernel Direct Control
+
+    public func ensureNativeTracking(mode requestedMode: String = "world") {
+        let mode = requestedMode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == "replay" {
+            return
+        }
+
+        stateLock.lock()
+        if running && activeMode == mode && (arSessionActive || deviceMotion3DofActive) {
+            stateLock.unlock()
+            return
+        }
+        stateLock.unlock()
+
+        stopActiveLoopsForRestart()
+
+        stateLock.lock()
+        sessionToken &+= 1
+        let token = sessionToken
+        running = true
+        activeMode = mode
+        currentTrackingState = "initializing"
+        currentFailureReason = "none"
+        stateLock.unlock()
+
+        if mode != "face" {
+            startImuStream()
+        } else {
+            stopImuStream()
+        }
+
+        if mode == "imu_3dof" {
+            startDeviceMotion3DofTracking(token: token)
+            return
+        }
+
+        if mode == "world" {
+            if ARWorldTrackingConfiguration.isSupported {
+                let authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+                if authStatus == .authorized {
+                    startArKitTracking(token: token, mode: "world")
+                    return
+                } else if authStatus == .notDetermined {
+                    AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                        guard let self = self else { return }
+                        if granted {
+                            self.startArKitTracking(token: token, mode: "world")
+                        } else if self.motionManager.isDeviceMotionAvailable {
+                            self.stateLock.lock()
+                            if self.sessionToken == token {
+                                self.activeMode = "imu_3dof"
+                            }
+                            self.stateLock.unlock()
+                            self.startDeviceMotion3DofTracking(token: token)
+                        } else {
+                            self.stateLock.lock()
+                            if self.sessionToken == token {
+                                self.currentTrackingState = "permission_denied"
+                            }
+                            self.stateLock.unlock()
+                        }
+                    }
+                    return
+                }
+            }
+            if motionManager.isDeviceMotionAvailable {
+                stateLock.lock()
+                if sessionToken == token {
+                    activeMode = "imu_3dof"
+                }
+                stateLock.unlock()
+                startDeviceMotion3DofTracking(token: token)
+            } else {
+                stateLock.lock()
+                if sessionToken == token {
+                    currentTrackingState = motionManager.isGyroAvailable ? "imu_only" : "unavailable"
+                }
+                stateLock.unlock()
+            }
+        }
+    }
+
+    public func resetNativeTracking(reason: String, mode requestedMode: String? = nil) {
+        let trimmedMode = (requestedMode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        stateLock.lock()
+        let currentMode = activeMode
+        let isRunning = running
+        stateLock.unlock()
+
+        let effectiveMode = trimmedMode.isEmpty ? (currentMode == "idle" ? "world" : currentMode) : trimmedMode
+        nativePoseConsumer?.onNativeTrackingReset(reason: reason, mode: effectiveMode)
+
+        if effectiveMode != "replay" && (!isRunning || (trimmedMode != "" && trimmedMode != currentMode)) {
+            ensureNativeTracking(mode: effectiveMode)
         }
     }
 

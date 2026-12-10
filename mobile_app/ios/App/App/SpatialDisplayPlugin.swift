@@ -4,6 +4,8 @@ import UIKit
 import QuartzCore
 import WebKit
 import Network
+import Metal
+import ARKit
 import Capacitor
 
 /**
@@ -27,7 +29,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "updateNativeHdrFrame", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getNativeHdrTime", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "configureRemoteServer", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "getRemoteServerStatus", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "getRemoteServerStatus", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getCapabilities", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "configureNativePlayer", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setPlaybackState", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setViewConfig", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "resetTracking", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "captureEvalFrame", returnType: CAPPluginReturnPromise)
     ]
 
     private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
@@ -47,6 +55,19 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     private var activeSplatDownloadTask: URLSessionDataTask? = nil
     private let splatDownloadDelegate = ProxyPrefetchSessionDelegate()
     private var splatDownloadSession: URLSession? = nil
+    private weak var boundMetalView: SpatialHdrMetalView?
+    private weak var boundPosePlugin: SpatialPosePlugin?
+
+    public func attachNativeDependencies(metalView: SpatialHdrMetalView, posePlugin: SpatialPosePlugin) {
+        self.boundMetalView = metalView
+        self.boundPosePlugin = posePlugin
+        metalView.onPlayerStateChanged = { [weak self] state in
+            self?.notifyListeners("nativePlayerState", data: state)
+        }
+        metalView.onGazeAction = { [weak self] action in
+            self?.notifyListeners("nativeGazeAction", data: action)
+        }
+    }
 
     deinit {
         NotificationCenter.default.removeObserver(self)
@@ -152,7 +173,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             if hdrSupported { potentialEdrHeadroom = 2.0 }
         }
 
-        let metalReady = (vc?.hdrMetalView?.isMetalReady ?? false) && hdrSupported
+        let metalReady = (vc?.hdrMetalView?.isMetalReady ?? false)
 
         return [
             "ok": true,
@@ -362,7 +383,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             self.activeSplatDownloadTask = nil
             let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
             let mountedBelowWebView = (metalView.superview != nil) && (metalView.superview !== vc.webView)
-            let canRun = enabled && mountedBelowWebView && metalView.isMetalReady && ((metrics["hdrSupported"] as? Bool) ?? false)
+            let canRun = enabled && mountedBelowWebView && metalView.isMetalReady
             if canRun {
                 vc.setWebViewTransparentForNativeHdr(true)
                 metalView.configure(
@@ -437,15 +458,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
             let mountedBelowWebView = (metalView.superview != nil) && (metalView.superview !== vc.webView)
-            let hdrSupported = (metrics["hdrSupported"] as? Bool) ?? false
-            guard mountedBelowWebView && metalView.isMetalReady && hdrSupported else {
+            guard mountedBelowWebView && metalView.isMetalReady else {
                 call.resolve([
                     "ok": false,
                     "active": false,
                     "metalReady": metalView.isMetalReady,
-                    "error": "Native HDR 3DGS unsupported on current display"
+                    "error": "Native Metal renderer unavailable"
                 ])
                 return
             }
@@ -646,6 +665,406 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "renderMode": metalView.currentRenderModeName(),
                 "splatCount": metalView.currentSplatCount()
             ])
+        }
+    }
+
+    // MARK: - Bridge v2 Unified Native Kernel APIs
+
+    @objc func getCapabilities(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["kernelApiVersion": 2, "minWebBridgeVersion": 1, "platform": "ios", "rendererBackend": "webgl_fallback"])
+                return
+            }
+            let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+            let vc = self.bridge?.viewController as? SpatialBridgeViewController
+            let metalView = vc?.hdrMetalView ?? self.boundMetalView
+            let metalReady = metalView?.isMetalReady ?? false
+            let supportsEdr = (metrics["hdrSupported"] as? Bool) ?? false
+            let dev = MTLCreateSystemDefaultDevice()
+            let maxTexSize = (dev != nil) ? 16384 : 4096
+            let osMajor = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+            call.resolve([
+                "kernelApiVersion": 2,
+                "minWebBridgeVersion": 1,
+                "platform": "ios",
+                "osApi": osMajor,
+                "osVersion": UIDevice.current.systemVersion,
+                "deviceTier": SpatialHdrMetalView.detectDeviceTier(),
+                "rendererBackend": metalReady ? "metal" : "webgl_fallback",
+                "maxTextureSize": maxTexSize,
+                "supportsHdr10Bit": supportsEdr,
+                "supportsEdr": supportsEdr,
+                "supportsNative3dgs": metalReady,
+                "supportsNativeSbs": metalReady,
+                "supportsNative6dof": ARWorldTrackingConfiguration.isSupported,
+                "supportsFrameCapture": metalReady
+            ])
+        }
+    }
+
+    @objc func configureNativePlayer(_ call: CAPPluginCall) {
+        let enabled = call.getBool("enabled", true)
+        if !enabled {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else {
+                    call.resolve([
+                        "ok": true,
+                        "active": false,
+                        "activeBackend": "webgl_fallback",
+                        "usingNativeRenderer": false,
+                        "playing": false,
+                        "currentTimeSec": 0.0
+                    ])
+                    return
+                }
+                self.splatLoadGeneration &+= 1
+                self.activeSplatDownloadTask?.cancel()
+                self.activeSplatDownloadTask = nil
+                let vc = self.bridge?.viewController as? SpatialBridgeViewController
+                let metalView = vc?.hdrMetalView ?? self.boundMetalView
+                let lastTime = metalView?.currentPlaybackTimeSec() ?? 0.0
+                metalView?.cancelPending3dgsLoad()
+                metalView?.stop()
+                vc?.setWebViewTransparentForNativeHdr(false)
+                call.resolve([
+                    "ok": true,
+                    "active": false,
+                    "activeBackend": "webgl_fallback",
+                    "usingNativeRenderer": false,
+                    "playing": false,
+                    "currentTimeSec": lastTime
+                ])
+            }
+            return
+        }
+
+        let clipId = (call.getString("clipId") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = (call.getString("mode") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clipId.isEmpty else {
+            call.reject("clipId is required")
+            return
+        }
+        guard mode == "ldi3" || mode == "splat3dgs" else {
+            call.reject("Unsupported native mode: \(mode)")
+            return
+        }
+
+        let videoUrl = call.getString("videoUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hdrVideoUrl = call.getString("hdrVideoUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let spzUrl = call.getString("spzUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isHlgStream = call.getBool("isHlgStream", true)
+        let viewMode = (call.getString("viewMode") ?? "mono").lowercased() == "sbs" ? "sbs" : "mono"
+        let bulletMode = (call.getString("bulletMode") ?? "full").lowercased() == "scene" ? "scene" : "full"
+        let environmentId = call.getString("environmentId") ?? "alpine_terrace"
+        let spatialMeta = call.getObject("spatialMeta") ?? [:]
+        let tierPolicy = call.getString("hardwareTierPolicy")
+            ?? (call.getObject("hardwareTierPolicy")?["id"] as? String)
+            ?? call.getString("tierPolicy")
+            ?? "auto"
+        let playing = call.getBool("playing", true)
+        let rawStartSec = call.getDouble("currentTimeSec", 0.0)
+        let startSec = (rawStartSec.isFinite && rawStartSec >= 0.0) ? rawStartSec : 0.0
+        let muted = call.getBool("muted", false)
+        let rawVolume = call.getFloat("volume", 1.0)
+        let volume = rawVolume.isFinite ? min(max(rawVolume, 0.0), 1.0) : 1.0
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  let vc = self.bridge?.viewController as? SpatialBridgeViewController,
+                  let metalView = vc.ensureHdrMetalViewMounted() else {
+                call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                return
+            }
+
+            if self.boundMetalView !== metalView {
+                if let pose = vc.posePlugin ?? self.boundPosePlugin {
+                    self.attachNativeDependencies(metalView: metalView, posePlugin: pose)
+                } else {
+                    self.boundMetalView = metalView
+                }
+            }
+
+            self.splatLoadGeneration &+= 1
+            let myGen = self.splatLoadGeneration
+            self.activeSplatDownloadTask?.cancel()
+            self.activeSplatDownloadTask = nil
+
+            guard metalView.isMetalReady else {
+                vc.setWebViewTransparentForNativeHdr(false)
+                call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                return
+            }
+
+            self.boundPosePlugin?.ensureNativeTracking(mode: "world")
+            self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "world")
+            metalView.resetNativeTrackingState(reason: "loadClip", mode: "world")
+
+            if mode == "ldi3" {
+                let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)
+                let supportsEdr = (metrics["hdrSupported"] as? Bool) ?? false
+                let chosenUrl: String
+                let effectiveHlg: Bool
+                if isHlgStream && supportsEdr && !hdrVideoUrl.isEmpty {
+                    chosenUrl = hdrVideoUrl
+                    effectiveHlg = true
+                } else if !videoUrl.isEmpty {
+                    chosenUrl = videoUrl
+                    effectiveHlg = isHlgStream && hdrVideoUrl.isEmpty
+                } else {
+                    chosenUrl = hdrVideoUrl
+                    effectiveHlg = isHlgStream
+                }
+                guard !chosenUrl.isEmpty else {
+                    call.reject("videoUrl or hdrVideoUrl is required for ldi3 mode")
+                    return
+                }
+                vc.setWebViewTransparentForNativeHdr(true)
+                let effectiveTime = metalView.configureNativeVideoPortal(
+                    clipId: clipId,
+                    videoUrl: chosenUrl,
+                    isHlg: effectiveHlg,
+                    viewMode: viewMode,
+                    environmentId: environmentId,
+                    spatialMeta: spatialMeta,
+                    hardwareTierPolicy: tierPolicy,
+                    playing: playing,
+                    currentTimeSec: startSec,
+                    muted: muted,
+                    volume: volume
+                )
+                call.resolve([
+                    "ok": true,
+                    "active": metalView.isActiveNow(),
+                    "activeBackend": metalView.activeBackendName(),
+                    "usingNativeRenderer": metalView.isActiveNow(),
+                    "playing": playing,
+                    "currentTimeSec": effectiveTime,
+                    "duration": metalView.currentDurationSec()
+                ])
+                return
+            }
+
+            guard !spzUrl.isEmpty, let targetUrl = URL(string: spzUrl) else {
+                call.reject("spzUrl is required for splat3dgs mode")
+                return
+            }
+
+            if let hit = metalView.activateLoaded3dgsIfSameUrl(spzUrl, placementMode: bulletMode, envId: environmentId) {
+                metalView.applyV2SplatMetadata(
+                    clipId: clipId,
+                    viewMode: viewMode,
+                    bulletMode: bulletMode,
+                    environmentId: environmentId,
+                    spatialMeta: spatialMeta,
+                    hardwareTierPolicy: tierPolicy
+                )
+                metalView.updateViewConfig(viewMode: viewMode, bulletMode: bulletMode, hdrEnabled: nil, ipdMm: nil, lensShift: nil, k1: nil, k2: nil, reliefScale: nil, frameLock: nil)
+                vc.setWebViewTransparentForNativeHdr(true)
+                call.resolve([
+                    "ok": true,
+                    "active": metalView.isActiveNow(),
+                    "activeBackend": metalView.activeBackendName(),
+                    "usingNativeRenderer": metalView.isActiveNow(),
+                    "playing": false,
+                    "currentTimeSec": metalView.currentPlaybackTimeSec(),
+                    "duration": metalView.currentDurationSec(),
+                    "bulletMode": bulletMode,
+                    "numGaussians": hit.numGaussians,
+                    "loadMs": hit.loadMs
+                ])
+                return
+            }
+
+            metalView.cancelPending3dgsLoad()
+            var req = URLRequest(url: targetUrl)
+            req.httpMethod = "GET"
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.httpShouldHandleCookies = false
+            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+            if let cookies = HTTPCookieStorage.shared.cookies(for: targetUrl), !cookies.isEmpty {
+                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                    req.setValue(v, forHTTPHeaderField: k)
+                }
+            }
+
+            let tStart = CACurrentMediaTime()
+            let session = self.ensureSplatDownloadSessionOnMain()
+            let task = session.dataTask(with: req) { [weak self, weak vc, weak metalView] data, response, error in
+                DispatchQueue.main.async {
+                    guard let self = self, let vc = vc, let metalView = metalView else {
+                        call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                        return
+                    }
+                    guard self.splatLoadGeneration == myGen else {
+                        call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
+                        return
+                    }
+                    self.activeSplatDownloadTask = nil
+
+                    guard error == nil,
+                          let http = response as? HTTPURLResponse,
+                          http.statusCode == 200,
+                          let spzData = data,
+                          !spzData.isEmpty,
+                          spzData.count <= 64 * 1024 * 1024 else {
+                        call.resolve([
+                            "ok": false,
+                            "activeBackend": metalView.activeBackendName(),
+                            "usingNativeRenderer": false,
+                            "error": error?.localizedDescription ?? "Failed to download SPZ"
+                        ])
+                        return
+                    }
+
+                    metalView.configureNative3dgsPlayer(
+                        clipId: clipId,
+                        urlString: spzUrl,
+                        data: spzData,
+                        viewMode: viewMode,
+                        bulletMode: bulletMode,
+                        environmentId: environmentId,
+                        spatialMeta: spatialMeta,
+                        hardwareTierPolicy: tierPolicy
+                    ) { [weak self, weak vc, weak metalView] result in
+                        guard let self = self, let vc = vc, let metalView = metalView else {
+                            call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                            return
+                        }
+                        guard self.splatLoadGeneration == myGen else {
+                            call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
+                            return
+                        }
+                        switch result {
+                        case .success(let summary):
+                            vc.setWebViewTransparentForNativeHdr(true)
+                            let totalLoadMs = (CACurrentMediaTime() - tStart) * 1000.0
+                            call.resolve([
+                                "ok": true,
+                                "active": metalView.isActiveNow(),
+                                "activeBackend": metalView.activeBackendName(),
+                                "usingNativeRenderer": metalView.isActiveNow(),
+                                "playing": false,
+                                "currentTimeSec": metalView.currentPlaybackTimeSec(),
+                                "duration": metalView.currentDurationSec(),
+                                "bulletMode": bulletMode,
+                                "numGaussians": summary.numGaussians,
+                                "loadMs": totalLoadMs
+                            ])
+                        case .failure(let err):
+                            call.resolve([
+                                "ok": false,
+                                "activeBackend": metalView.activeBackendName(),
+                                "usingNativeRenderer": false,
+                                "error": err.localizedDescription
+                            ])
+                        }
+                    }
+                }
+            }
+            self.activeSplatDownloadTask = task
+            task.resume()
+        }
+    }
+
+    @objc func setPlaybackState(_ call: CAPPluginCall) {
+        let playing = call.getBool("playing")
+        let currentTimeSec = call.getDouble("currentTimeSec")
+        let seekSec = call.getDouble("seekSec")
+        let loop = call.getBool("loop")
+        let muted = call.getBool("muted")
+        let volume = call.getFloat("volume")
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false])
+                return
+            }
+            metalView.updatePlaybackV2(
+                playing: playing,
+                currentTimeSec: currentTimeSec,
+                seekSec: seekSec,
+                loop: loop,
+                muted: muted,
+                volume: volume
+            )
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func setViewConfig(_ call: CAPPluginCall) {
+        let viewMode = call.getString("viewMode")
+        let bulletMode = call.getString("bulletMode")
+        let hdrEnabled = call.getBool("hdrEnabled")
+        let ipdMm = call.getFloat("ipdMm")
+        let lensShift = call.getFloat("lensShift")
+        let k1 = call.getFloat("k1")
+        let k2 = call.getFloat("k2")
+        let reliefScale = call.getFloat("reliefScale")
+        let frameLock = call.getBool("frameLock")
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false])
+                return
+            }
+            metalView.updateViewConfig(
+                viewMode: viewMode,
+                bulletMode: bulletMode,
+                hdrEnabled: hdrEnabled,
+                ipdMm: ipdMm,
+                lensShift: lensShift,
+                k1: k1,
+                k2: k2,
+                reliefScale: reliefScale,
+                frameLock: frameLock
+            )
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func resetTracking(_ call: CAPPluginCall) {
+        let reason = call.getString("reason") ?? "recenter"
+        let mode = call.getString("mode")
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            let pose = vc?.posePlugin ?? self?.boundPosePlugin
+            let metalView = vc?.hdrMetalView ?? self?.boundMetalView
+            pose?.resetNativeTracking(reason: reason, mode: mode)
+            metalView?.resetNativeTrackingState(reason: reason, mode: mode ?? "world")
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func captureEvalFrame(_ call: CAPPluginCall) {
+        let includeOverlay = call.getBool("includeOverlay", false)
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false, "error": "Native Metal view unavailable"])
+                return
+            }
+            metalView.captureNextFramePng(includeOverlay: includeOverlay) { result in
+                switch result {
+                case .success(let frame):
+                    call.resolve([
+                        "ok": true,
+                        "pngBase64": frame.pngData.base64EncodedString(),
+                        "width": frame.width,
+                        "height": frame.height,
+                        "metrics": frame.metrics
+                    ])
+                case .failure(let err):
+                    call.resolve([
+                        "ok": false,
+                        "error": err.localizedDescription
+                    ])
+                }
+            }
         }
     }
 

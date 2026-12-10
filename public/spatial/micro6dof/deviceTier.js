@@ -159,12 +159,157 @@ export const TIER_PROFILES = Object.freeze({
     macroMaxZoomMono: 2.25,
     macroMaxZoomSbs: 3.4,
   }),
+  ios_flagship: Object.freeze({
+    id: 'ios_flagship',
+    isMobilePerf: false,
+    isVrHeadset: false,
+    preferMobileVideo: false,
+    preferMobile3dgs: false,
+    bgGridMaxLong: 220,
+    fgGridMaxLong: 340,
+    l0FastDepthTap: 0,
+    l1FastDepthTap: 0,
+    mobileFastAA: 0,
+    monoMaxDpr: 3.0,
+    sbsMaxDpr: 3.0,
+    monoMaxBufW: 0,
+    monoMaxBufH: 0,
+    sbsMaxBufW: 0,
+    sbsMaxBufH: 0,
+    sbsMsaaSamples: 4,
+    maxVideoDecodeHeight: 0,
+    bulletMaxBufW: 0,
+    bulletMaxBufH: 0,
+    bulletRtScale: 0.92,
+    bulletCloseupRtScale: 0.90,
+    bulletSbsRtScale: 0.85,
+    bulletHalfFloatRt: true,
+    bulletUseExtSplats: false,
+    bulletMaxStdDev: Math.sqrt(5.6),
+    bulletMinPixelRadius: 0.25,
+    bulletSbsMinPixelRadius: 0.35,
+    bulletMaxPixelRadius: 512,
+    bulletMinAlpha: 8.0 / 255.0,
+    bulletMinSortMs: 36,
+    bulletMaxCacheEntries: 1,
+    macroMaxZoomMono: 2.15,
+    macroMaxZoomSbs: 3.2,
+  }),
+  ios_standard: Object.freeze({
+    id: 'ios_standard',
+    isMobilePerf: false,
+    isVrHeadset: false,
+    preferMobileVideo: false,
+    preferMobile3dgs: false,
+    bgGridMaxLong: 180,
+    fgGridMaxLong: 260,
+    l0FastDepthTap: 0,
+    l1FastDepthTap: 1,
+    mobileFastAA: 0,
+    monoMaxDpr: 3.0,
+    sbsMaxDpr: 2.5,
+    monoMaxBufW: 1920,
+    monoMaxBufH: 1080,
+    sbsMaxBufW: 2048,
+    sbsMaxBufH: 1152,
+    sbsMsaaSamples: 4,
+    maxVideoDecodeHeight: 0,
+    bulletMaxBufW: 1600,
+    bulletMaxBufH: 900,
+    bulletRtScale: 0.72,
+    bulletCloseupRtScale: 0.70,
+    bulletSbsRtScale: 0.65,
+    bulletHalfFloatRt: true,
+    bulletUseExtSplats: false,
+    bulletMaxStdDev: Math.sqrt(4.8),
+    bulletMinPixelRadius: 1.0,
+    bulletSbsMinPixelRadius: 1.0,
+    bulletMaxPixelRadius: 192,
+    bulletMinAlpha: 10.0 / 255.0,
+    bulletMinSortMs: 48,
+    bulletMaxCacheEntries: 1,
+    macroMaxZoomMono: 2.05,
+    macroMaxZoomSbs: 2.8,
+  }),
+  android_flagship: Object.freeze({
+    id: 'android_flagship',
+    isMobilePerf: false,
+    isAndroidFlagship: true,
+    isVrHeadset: false,
+    preferMobileVideo: false,
+    preferMobile3dgs: false,
+    bgGridMaxLong: 180,
+    fgGridMaxLong: 280,
+    l0FastDepthTap: 0,
+    l1FastDepthTap: 1,
+    mobileFastAA: 1,
+    monoMaxDpr: 2.5,
+    sbsMaxDpr: 2.5,
+    monoMaxBufW: 2160,
+    monoMaxBufH: 1080,
+    sbsMaxBufW: 2160,
+    sbsMaxBufH: 1080,
+    sbsMsaaSamples: 4,
+    maxVideoDecodeHeight: 0,
+    bulletMaxBufW: 1600,
+    bulletMaxBufH: 720,
+    bulletRtScale: 0.65,
+    bulletCloseupRtScale: 0.65,
+    bulletSbsRtScale: 0.58,
+    bulletHalfFloatRt: false,
+    bulletUseExtSplats: false,
+    bulletMaxStdDev: Math.sqrt(4.4),
+    bulletMinPixelRadius: 1.0,
+    bulletSbsMinPixelRadius: 1.0,
+    bulletMaxPixelRadius: 192,
+    bulletMinAlpha: 12.0 / 255.0,
+    bulletMinSortMs: 48,
+    bulletMaxCacheEntries: 1,
+    macroMaxZoomMono: 2.05,
+    macroMaxZoomSbs: 2.9,
+  }),
+  android_legacy: Object.freeze({
+    id: 'android_legacy',
+    isMobilePerf: true,
+    isVrHeadset: false,
+    preferMobileVideo: true,
+    preferMobile3dgs: true,
+    bgGridMaxLong: 120,
+    fgGridMaxLong: 184,
+    l0FastDepthTap: 1,
+    l1FastDepthTap: 2,
+    mobileFastAA: 1,
+    monoMaxDpr: 2.00,
+    sbsMaxDpr: 1.72,
+    monoMaxBufW: 1920,
+    monoMaxBufH: 1080,
+    sbsMaxBufW: 2048,
+    sbsMaxBufH: 1152,
+    sbsMsaaSamples: 4,
+    maxVideoDecodeHeight: 0,
+    bulletMaxBufW: 1600,
+    bulletMaxBufH: 900,
+    bulletRtScale: 0.85,
+    bulletCloseupRtScale: 0.82,
+    bulletSbsRtScale: 0.58,
+    bulletHalfFloatRt: false,
+    bulletUseExtSplats: false,
+    bulletMaxStdDev: Math.sqrt(4.0),
+    bulletMinPixelRadius: 0.42,
+    bulletSbsMinPixelRadius: 0.82,
+    bulletMaxPixelRadius: 112,
+    bulletMinAlpha: 14.0 / 255.0,
+    bulletMinSortMs: 72,
+    bulletMaxCacheEntries: 1,
+    macroMaxZoomMono: 1.95,
+    macroMaxZoomSbs: 2.6,
+  }),
 });
 
 export function isMobilePerfTier(tier) {
   if (!tier || typeof tier !== 'object') return false;
   if (typeof tier.isMobilePerf === 'boolean') return tier.isMobilePerf;
-  return tier.id === 'mobile_perf' || tier.id === 'qiyu_perf';
+  return tier.id === 'mobile_perf' || tier.id === 'android_legacy' || tier.id === 'qiyu_perf';
 }
 
 export function clampBufferDimensions(rawW, rawH, maxW = 0, maxH = 0, { forceEvenW = true, minDim = 64 } = {}) {
@@ -199,7 +344,15 @@ export function readGlRendererString(gl) {
   }
 }
 
-export function detectDeviceTier({ gl = null, userAgent = null, overrideTier = null, captureMode = false, isQiyu = null } = {}) {
+export function detectDeviceTier({
+  gl = null,
+  userAgent = null,
+  overrideTier = null,
+  captureMode = false,
+  isQiyu = null,
+  deviceModel = null,
+  potentialEdrHeadroom = null,
+} = {}) {
   const override = String(overrideTier || '').trim().toLowerCase();
   if (override && TIER_PROFILES[override]) {
     return { ...TIER_PROFILES[override], gpuRenderer: readGlRendererString(gl), forced: true };
@@ -228,17 +381,32 @@ export function detectDeviceTier({ gl = null, userAgent = null, overrideTier = n
   const isAndroid = /Android/i.test(ua);
 
   if (isIos) {
+    const model = String(deviceModel || '').trim();
+    if (model) {
+      const mIphone = /^iPhone(\d+),/i.exec(model);
+      const mIpad = /^iPad(\d+),/i.exec(model);
+      const gen = mIphone ? Number(mIphone[1]) : (mIpad ? Number(mIpad[1]) : 0);
+      const isFlagshipIos = (mIphone && gen >= 15) || (mIpad && gen >= 14);
+      const profile = isFlagshipIos ? TIER_PROFILES.ios_flagship : TIER_PROFILES.ios_standard;
+      return {
+        ...profile,
+        deviceModel: model,
+        potentialEdrHeadroom: Number.isFinite(Number(potentialEdrHeadroom)) ? Number(potentialEdrHeadroom) : null,
+        gpuRenderer: gpu,
+        forced: false,
+      };
+    }
     return { ...TIER_PROFILES.mobile_hd, gpuRenderer: gpu, forced: false };
   }
 
   if (isAndroid) {
     // Classify legacy / midrange mobile GPUs (OnePlus 5 Adreno 540, Qiyu Adreno 530, Adreno 3xx/4xx/5xx, Mali-T/G5x/G71/G72/G76)
-    const isLegacyGpu = /Adreno.*(?:3\d\d|4\d\d|5\d\d|6[0-3]\d)|Mali-(?:T[678]\d\d|G5\d|G71|G72|G76)|PowerVR/i.test(gpu);
+    const isLegacyGpu = /Adreno.*(?:3\d\d|4\d\d|5\d\d|6[0-3]\d)|Mali-(?:T[678]\d\d|G5\d|G71(?!\d)|G72|G76)|PowerVR/i.test(gpu);
     const isHighEndAndroidGpu = /Adreno.*(?:6[5-9]\d|7\d\d|8\d\d)|Mali-G7[89]|Mali-G71\d|Immortalis|Xclipse/i.test(gpu);
     if (isLegacyGpu || (!isHighEndAndroidGpu && /Android\s+(?:[5-9]|10)\b/i.test(ua))) {
       return { ...TIER_PROFILES.mobile_perf, gpuRenderer: gpu, forced: false };
     }
-    return { ...TIER_PROFILES.mobile_hd, gpuRenderer: gpu, forced: false };
+    return { ...TIER_PROFILES.android_flagship, id: 'mobile_hd', gpuRenderer: gpu, forced: false };
   }
 
   return { ...TIER_PROFILES.desktop_hd, gpuRenderer: gpu, forced: false };

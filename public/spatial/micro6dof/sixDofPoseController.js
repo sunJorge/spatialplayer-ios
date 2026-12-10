@@ -1414,8 +1414,11 @@ export class SixDofPoseController {
     }
   }
 
-  _resetNativeTrackingState() {
+  _resetNativeTrackingState({ clearCounters = true } = {}) {
     this._hasOrigin = false;
+    this._originPos.fill(0);
+    quatIdentity(this._qOriginYawInv);
+    quatIdentity(this._lastRawWorldQuat);
     this._hasNativeOrient = false;
     this._nativeTrackingHealthy = false;
     this._hasClockOffset = false;
@@ -1446,6 +1449,8 @@ export class SixDofPoseController {
     this._poseRateWinCount = 0;
     this._imuRateWinStartMs = -1;
     this._imuRateWinCount = 0;
+    this.poseHz = 0;
+    this.imuHz = 0;
     this._nativeStartMs = -1;
     this._postRecoveryUntilMs = -1;
     this._consecutiveBlendSteps = 0;
@@ -1459,6 +1464,14 @@ export class SixDofPoseController {
     this._histLen = 0;
     this._preLossRollbackApplied = false;
     this.trackingFailureReason = 'none';
+    if (clearCounters) {
+      this.relocAbsorbedCount = 0;
+      this.relocBlendedCount = 0;
+      this.occluderDampedCount = 0;
+      this.stationaryOccluderAbsorbedCount = 0;
+    }
+    this.nativeMode = 'world';
+    this.nativeDof = 6;
     this._resetOccluderAccumState();
     this._resetPredictionState(true);
     this._nightEstimator.reset();
@@ -1823,12 +1836,13 @@ export class SixDofPoseController {
       } catch (_) {}
     }
     this._nativeStarted = false;
+    this._resetNativeTrackingState({ clearCounters: true });
     if (!this._webGyroActive) {
       this._stopDeviceMotionListener();
       this.nightModeActive = false;
       this._setNightFallbackActive(false);
     }
-    if (this.source === 'native') {
+    if (this.source === 'native' || this.source === 'manual') {
       this.source = 'manual';
       this.trackingState = 'manual';
     }
@@ -1924,6 +1938,12 @@ export class SixDofPoseController {
   ingestNativePoseSample(ev) {
     if (!ev || typeof ev !== 'object') return;
     const hostMs = this._nowFn();
+    if (!this._replayActive && this.source === 'manual') {
+      this._resetNativeTrackingState({ clearCounters: true });
+      this.source = 'native';
+    } else if (!this._replayActive) {
+      this.source = 'native';
+    }
     const rawState = String(ev.trackingState ?? 'tracking');
     const rawFailure = ev.trackingFailureReason ?? ev.failureReason ?? 'none';
     this.trackingFailureReason = String(rawFailure || 'none').trim().toLowerCase();
@@ -1945,10 +1965,6 @@ export class SixDofPoseController {
         this._poseRateWinStartMs = hostMs;
         this._poseRateWinCount = 0;
       }
-    }
-
-    if (!this._replayActive) {
-      this.source = 'native';
     }
 
     // Never poison fused orientation or position with paused/limited/invalid ARCore/ARKit frames.
@@ -3018,7 +3034,8 @@ export class SixDofPoseController {
 
     const isExplicitPostureChange = postureMode !== null && postureMode !== undefined;
     const isFullPostureSwitch = isExplicitPostureChange && this.postureMode !== 'upright';
-    const keepNativeAnchor = Boolean((hasAnchor || isExplicitPostureChange) && this._hasOrigin && this._hasPrevRawWorldPos);
+    const allowKeepNative = this.source === 'native' || this._replayActive;
+    const keepNativeAnchor = Boolean(allowKeepNative && (hasAnchor || isExplicitPostureChange) && this._hasOrigin && this._hasPrevRawWorldPos);
     if (keepNativeAnchor) {
       // Re-anchor world origin position to current head position & recompute origin orientation directly
       // in raw gravity-aligned space so switching between upright / supine / side_left / side_right / match
@@ -3047,14 +3064,29 @@ export class SixDofPoseController {
       }
     } else {
       this._hasOrigin = false;
+      this._originPos.fill(0);
+      quatIdentity(this._qOriginYawInv);
       this._hasNativeOrient = false;
       this._nativeTrackingHealthy = false;
       this._prevRawWorldPos.fill(0);
       this._hasPrevRawWorldPos = false;
       this._nativeStartMs = -1;
+      this._lastNativePoseHostMs = -1;
+      this._lastImuHostMs = -1;
+      this._lastImuNativeMs = NaN;
+      this._hasClockOffset = false;
+      this._clockOffsetMs = 0;
       quatIdentity(this._qNativeFused);
       quatIdentity(this._qNativePredicted);
       quatIdentity(this._qAnchorAtLoss);
+      if (this.source === 'manual') {
+        this.nativeMode = 'world';
+        this.nativeDof = 6;
+        this.relocAbsorbedCount = 0;
+        this.relocBlendedCount = 0;
+        this.occluderDampedCount = 0;
+        this.stationaryOccluderAbsorbedCount = 0;
+      }
     }
 
     this._lossStartMs = -1;
@@ -3099,8 +3131,46 @@ export class SixDofPoseController {
     }
     this._webNeckPos.fill(0);
     this._resetOccluderAccumState();
-    this._resetPredictionState(false);
+    this._resetPredictionState(!keepNativeAnchor);
     this._nightEstimator.reset();
+  }
+
+  /**
+   * Full tracking reset across manual, WebGyro, and Native 6DoF/3DoF state.
+   * Called on clip switches, mode switches, or explicit recenter/re-anchor actions.
+   */
+  resetTracking({ reason = 'recenter', mode = null } = {}) {
+    const isClipOrModeReset = reason === 'loadClip' || reason === 'modeSwitch' || reason === 'stopNative';
+    this._manualPos[0] = 0;
+    this._manualPos[1] = 0;
+    this._manualPos[2] = 0;
+    this._manualYawDeg = 0;
+    this._manualPitchDeg = 0;
+    this._manualRollDeg = 0;
+    quatIdentity(this._manualQuat);
+    this._manualQuatOverride = false;
+    this._hasWebOrigin = false;
+    quatIdentity(this._qWebHead);
+    this._webNeckPos.fill(0);
+    this._resetNativeTrackingState({ clearCounters: true });
+    if (mode === 'imu_3dof' || mode === 'night_6dof' || mode === 'world' || mode === 'replay') {
+      this.nativeMode = mode;
+      this.nativeDof = mode === 'imu_3dof' ? 3 : 6;
+    }
+    if (this.source === 'manual' || isClipOrModeReset) {
+      if (this.source === 'manual') {
+        this.trackingState = 'manual';
+      } else if (this.source === 'native' && this._nativeStarted) {
+        this.trackingState = 'initializing';
+      }
+    }
+    return {
+      ok: true,
+      reason,
+      source: this.source,
+      nativeMode: this.nativeMode,
+      nativeDof: this.nativeDof,
+    };
   }
 
   /**
