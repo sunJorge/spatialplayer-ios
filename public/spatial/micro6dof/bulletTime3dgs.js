@@ -956,7 +956,15 @@ export class BulletTime3dgsController {
         this._evictCacheToLimit(Math.max(0, this._maxCacheEntries - 1), this._activeUrl);
         const splatMesh = this._createSplatMesh(resolvedUrl);
         try {
-          await splatMesh.initialized;
+          let initTimer = null;
+          await Promise.race([
+            splatMesh.initialized,
+            new Promise((_, reject) => {
+              initTimer = setTimeout(() => reject(new Error('Timed out initializing SparkJS SplatMesh (25000ms)')), 25000);
+            }),
+          ]).finally(() => {
+            if (initTimer) clearTimeout(initTimer);
+          });
         } catch (initErr) {
           try { splatMesh.dispose(); } catch (_) {}
           throw initErr;

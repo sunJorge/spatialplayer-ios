@@ -5,6 +5,7 @@ import QuartzCore
 import WebKit
 import Network
 import Metal
+import AVFoundation
 import ARKit
 import Capacitor
 
@@ -796,9 +797,15 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
-            self.boundPosePlugin?.ensureNativeTracking(mode: "world")
-            self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "world")
-            metalView.resetNativeTrackingState(reason: "loadClip", mode: "world")
+            let isEvalRun = SpatialGameLoopRunner.shared.isEvalActive
+            if isEvalRun {
+                self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "replay")
+                metalView.resetNativeTrackingState(reason: "loadClip", mode: "replay")
+            } else {
+                self.boundPosePlugin?.ensureNativeTracking(mode: "world")
+                self.boundPosePlugin?.resetNativeTracking(reason: "loadClip", mode: "world")
+                metalView.resetNativeTrackingState(reason: "loadClip", mode: "world")
+            }
 
             if mode == "ldi3" {
                 let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: nil)

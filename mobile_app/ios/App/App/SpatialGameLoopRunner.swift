@@ -22,6 +22,12 @@ public final class SpatialGameLoopRunner {
     private weak var activeViewController: SpatialBridgeViewController?
     private var completionSchemeUrl: String = "firebase-game-loop-complete://"
 
+    public var isEvalActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isRunning
+    }
+
     private init() {}
 
     @discardableResult
@@ -240,6 +246,7 @@ public final class SpatialGameLoopRunner {
         for (idx, cid) in clipIds.enumerated() {
             let clipStart = Date()
             var clipRec: [String: Any] = ["clipId": cid]
+            NSLog("[SpatialGameLoop] Starting clip \(idx + 1)/\(clipIds.count): \(cid)")
             let jsScript = buildClipScenarioScript(clipId: cid, isFirst: idx == 0, postBase: baseUrl)
             switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 120.0) {
             case .success(let resStr):
@@ -249,13 +256,16 @@ public final class SpatialGameLoopRunner {
                     if let sc = resObj["scenarios"] {
                         clipRec["scenarios"] = sc
                     }
+                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipRec["ok"] ?? false)")
                 } else {
                     clipRec["ok"] = false
                     clipRec["error"] = "Unparseable JS scenario result"
+                    NSLog("[SpatialGameLoop] Unparseable result for clip \(cid)")
                 }
             case .failure(let err):
                 clipRec["ok"] = false
                 clipRec["error"] = err.localizedDescription
+                NSLog("[SpatialGameLoop] Failed clip \(cid): \(err.localizedDescription)")
             }
             clipRec["pssMbAfterClip"] = readMachFootprintMb()
             clipRec["elapsedMs"] = Int((Date().timeIntervalSince(clipStart) * 1000.0).rounded())
@@ -420,7 +430,17 @@ public final class SpatialGameLoopRunner {
             }
             Thread.sleep(forTimeInterval: 0.15)
         }
-        return .failure(NSError(domain: "SpatialGameLoopRunner", code: -11, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting \(timeoutSec)s for JS eval"]))
+        var lastStage = ""
+        let stageSem = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            webView.evaluateJavaScript("String(window.__EVAL_STAGE__ || '')") { val, _ in
+                if let s = val as? String { lastStage = s }
+                stageSem.signal()
+            }
+        }
+        _ = stageSem.wait(timeout: .now() + 2.0)
+        let suffix = lastStage.isEmpty ? "" : " (lastStage=\(lastStage))"
+        return .failure(NSError(domain: "SpatialGameLoopRunner", code: -11, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting \(timeoutSec)s for JS eval\(suffix)"]))
     }
 
     private func buildClipScenarioScript(clipId: String, isFirst: Bool, postBase: String) -> String {
@@ -472,12 +492,16 @@ public final class SpatialGameLoopRunner {
         }
 
         if (isFirst) {
+          window.__EVAL_STAGE__ = targetClip + ':waitReady';
           await api.waitReady(35000);
         } else {
+          window.__EVAL_STAGE__ = targetClip + ':loadClip';
           await api.loadClip(targetClip);
+          window.__EVAL_STAGE__ = targetClip + ':waitReady';
           await api.waitReady(35000);
         }
         api.setHudHidden(true);
+        window.__EVAL_STAGE__ = targetClip + ':initMono';
         await api.setViewMode('mono');
         api.setPostureMode('upright', { persist: false, recenterNow: true, toast: false });
         api.resetPlacementPose({ persist: false, alignManualView: false });
@@ -486,11 +510,12 @@ public final class SpatialGameLoopRunner {
         const scenarios = {};
 
         // 1. Mono Neutral SDR baseline + real GPU FPS bench
+        window.__EVAL_STAGE__ = targetClip + ':1_mono_sdr';
         await api.setHdrEnabled(false);
         api.setPose(0, 0, 0);
         await settleFrames(8);
         const sdrPng = await captureEvalPngDataUrl();
-        const sdrFile = 'frames/' + targetClip + '__mono_neutral_sdr.png';
+        const sdrFile = targetClip + '__mono_neutral_sdr.png';
         const sdrUp = await uploadPng(sdrFile, sdrPng);
         const sdrBench = await api.runRealtimeBench(1.6);
         const sdrStats = api.getStats();
@@ -510,12 +535,13 @@ public final class SpatialGameLoopRunner {
         };
 
         // 2. Mono Neutral HDR mode
+        window.__EVAL_STAGE__ = targetClip + ':2_mono_hdr';
         await api.setHdrEnabled(true);
         await api.applyHdrSimpleMode('balanced', { persist: false });
         api.setPose(0, 0, 0);
         await settleFrames(8);
         const hdrPng = await captureEvalPngDataUrl();
-        const hdrFile = 'frames/' + targetClip + '__mono_neutral_hdr.png';
+        const hdrFile = targetClip + '__mono_neutral_hdr.png';
         const hdrUp = await uploadPng(hdrFile, hdrPng);
         scenarios.mono_neutral_hdr = {
           frameFile: hdrUp.saved ? hdrFile : null,
@@ -523,10 +549,11 @@ public final class SpatialGameLoopRunner {
         };
 
         // 3. Oblique Yaw +-22 deg sweep
+        window.__EVAL_STAGE__ = targetClip + ':3_oblique_yaw';
         api.setHeadPose({ x: 0.22, y: 0.0, z: -0.06, yawDeg: -22, pitchDeg: 0, rollDeg: 0 });
         await settleFrames(8);
         const oblPng = await captureEvalPngDataUrl();
-        const oblFile = 'frames/' + targetClip + '__mono_oblique_yaw.png';
+        const oblFile = targetClip + '__mono_oblique_yaw.png';
         const oblUp = await uploadPng(oblFile, oblPng);
         const oblStats = api.getStats();
         const oblCov = api.readCoverageStats ? api.readCoverageStats() : null;
@@ -539,10 +566,11 @@ public final class SpatialGameLoopRunner {
         };
 
         // 4. Low position + upward gaze sweep
+        window.__EVAL_STAGE__ = targetClip + ':4_low_sweep';
         api.setHeadPose({ x: 0.0, y: -0.32, z: -0.08, yawDeg: 0, pitchDeg: 28, rollDeg: 0 });
         await settleFrames(8);
         const lowPng = await captureEvalPngDataUrl();
-        const lowFile = 'frames/' + targetClip + '__mono_low_sweep_up.png';
+        const lowFile = targetClip + '__mono_low_sweep_up.png';
         const lowUp = await uploadPng(lowFile, lowPng);
         const lowStats = api.getStats();
         scenarios.mono_low_sweep_up = {
@@ -552,6 +580,7 @@ public final class SpatialGameLoopRunner {
         };
 
         // 5. Dynamic 60Hz 6DoF walk-in + 6-frame fixed-occluder reverse-drift injection
+        window.__EVAL_STAGE__ = targetClip + ':5_occluder_replay';
         api.recenter();
         let simZ = 0.0;
         for (let i = 0; i < 15; i++) {
@@ -594,12 +623,13 @@ public final class SpatialGameLoopRunner {
         if (dbgH && dbgH.poseController) { dbgH.poseController.source = 'manual'; }
 
         // 6. VR SBS Dual-Eye Stereo coverage + FPS
+        window.__EVAL_STAGE__ = targetClip + ':6_sbs_vr_stereo';
         await api.setViewMode('sbs');
         api.setPostureMode('upright', { persist: false, recenterNow: true, toast: false });
         api.setPose(0, 0, 0);
         await settleFrames(8);
         const sbsPng = await captureEvalPngDataUrl();
-        const sbsFile = 'frames/' + targetClip + '__sbs_vr_stereo.png';
+        const sbsFile = targetClip + '__sbs_vr_stereo.png';
         const sbsUp = await uploadPng(sbsFile, sbsPng);
         const sbsBench = await api.runRealtimeBench(1.6);
         const sbsCov = api.measureStereoCoverage ? api.measureStereoCoverage() : null;
@@ -611,6 +641,7 @@ public final class SpatialGameLoopRunner {
         };
 
         // 7. 3DGS Bullet-Time Close-Up Sharpness + FPS
+        window.__EVAL_STAGE__ = targetClip + ':7_bullet_3dgs';
         await api.setViewMode('mono');
         await settleFrames(4);
         let btResult = { available: false };
@@ -621,7 +652,7 @@ public final class SpatialGameLoopRunner {
           await api.syncBulletTimeSort();
           await settleFrames(8);
           const btPng = await captureEvalPngDataUrl();
-          const btFile = 'frames/' + targetClip + '__bullet_3dgs_closeup.png';
+          const btFile = targetClip + '__bullet_3dgs_closeup.png';
           const btUp = await uploadPng(btFile, btPng);
           const btDeltas = [];
           const btT0 = performance.now();

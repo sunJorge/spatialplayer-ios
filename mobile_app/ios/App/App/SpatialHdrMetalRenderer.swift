@@ -516,7 +516,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return (lo & 255) | ((hi & 15) << 8);
     }
 
-    inline float median3(float a, float b, float c) {
+    inline float ldiMedian3(float a, float b, float c) {
         return max(min(a, b), min(max(a, b), c));
     }
 
@@ -608,7 +608,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float c0 = float(dec12At(yTex, orgLo, orgHi, local, subSz, texSize, is10Bit, isFullRange));
             float cL = float(dec12At(yTex, orgLo, orgHi, local + int2(-1, 0), subSz, texSize, is10Bit, isFullRange));
             float cR = float(dec12At(yTex, orgLo, orgHi, local + int2( 1, 0), subSz, texSize, is10Bit, isFullRange));
-            return clamp(median3(cL, c0, cR) / 4095.0f, 0.0001f, 1.0f);
+            return clamp(ldiMedian3(cL, c0, cR) / 4095.0f, 0.0001f, 1.0f);
         } else {
             int2 cellSz = max(int2(floor(depthRectGl.zw * texF + 0.5f)), int2(1));
             int2 org8 = int2(floor(depthRectGl.xy * texF + 0.5f));

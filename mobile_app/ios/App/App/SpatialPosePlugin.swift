@@ -534,6 +534,14 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             startArKitTracking(token: token, mode: mode)
             call.resolve(buildStatusDictionary())
         case .notDetermined:
+            if SpatialGameLoopRunner.shared.isEvalActive {
+                stateLock.lock()
+                currentTrackingState = "permission_denied"
+                currentFailureReason = "eval_skip_camera_prompt"
+                stateLock.unlock()
+                call.resolve(buildStatusDictionary())
+                return
+            }
             AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                 guard let self = self else { return }
                 if granted {
@@ -1833,6 +1841,23 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                     startArKitTracking(token: token, mode: "world")
                     return
                 } else if authStatus == .notDetermined {
+                    if SpatialGameLoopRunner.shared.isEvalActive {
+                        if motionManager.isDeviceMotionAvailable {
+                            stateLock.lock()
+                            if sessionToken == token {
+                                activeMode = "imu_3dof"
+                            }
+                            stateLock.unlock()
+                            startDeviceMotion3DofTracking(token: token)
+                        } else {
+                            stateLock.lock()
+                            if sessionToken == token {
+                                currentTrackingState = "permission_denied"
+                            }
+                            stateLock.unlock()
+                        }
+                        return
+                    }
                     AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
                         guard let self = self else { return }
                         if granted {

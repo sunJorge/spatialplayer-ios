@@ -350,6 +350,7 @@ const initialRoll = parseOptionalNumber('roll') ?? 0;
 let pendingInitialFrame = parseOptionalNumber('frame');
 const autorun = qs.get('autorun') !== '0';
 const captureMode = qs.get('capture') === '1';
+const evalMode = qs.get('eval') === '1';
 const featherOverride = parseOptionalNumber('feather');
 const initialImmersiveParam = qs.get('immersive');
 const initialMode = (isQiyuNative || qs.get('mode') === 'sbs' || qs.get('mode') === 'stereo' || qs.get('vr') === '1')
@@ -3261,11 +3262,12 @@ function setPose(dxM, dyM, dzM, shouldRender = true) {
   state.physPose.dyM = clamped.dyM;
   state.physPose.dzM = clamped.dzM;
 
-  poseController.setManualPose({
+  const snap = poseController.setManualPose({
     x: clamped.dxM,
     y: clamped.dyM,
     z: -clamped.dzM,
   });
+  pushNativeV2ManualHeadPose(snap);
 
   if (state.meta) {
     const p = computeCandB2Pose(clamped.dxM, clamped.dyM, clamped.dzM, state.meta.box, state.meta.pose_limits);
@@ -3397,7 +3399,7 @@ function cycleEnvironment() {
 }
 
 async function engageVrSensors(requestedMode = null) {
-  if (captureMode || state.replayActive) return;
+  if (captureMode || evalMode || state.replayActive) return;
   const defaultTrack = (isQiyuNative && !window.__QIYU_NATIVE__?.hasPose6Dof) ? 'imu_3dof' : 'world';
   const rawMode = requestedMode || state.trackingPreference || defaultTrack;
   const desiredMode = rawMode === 'imu_3dof' ? 'imu_3dof' : 'world';

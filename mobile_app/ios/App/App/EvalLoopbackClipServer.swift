@@ -393,6 +393,7 @@ private final class EvalConnectionHandler: @unchecked Sendable {
                 .replacingOccurrences(of: "\\", with: "/")
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !rawName.isEmpty, !rawName.contains("..") else {
+                NSLog("[EvalLoopback] POST /_eval_artifact invalid name: \(rawName)")
                 sendSimpleResponse(status: 400, reason: "Bad Request", contentType: "application/json", body: Data("{\"ok\":false,\"error\":\"invalid name\"}".utf8))
                 return
             }
@@ -400,16 +401,19 @@ private final class EvalConnectionHandler: @unchecked Sendable {
             let outPrefix = outRootStd.hasSuffix("/") ? outRootStd : (outRootStd + "/")
             let dstUrl = outputRoot.appendingPathComponent(rawName).standardizedFileURL
             guard dstUrl.path.hasPrefix(outPrefix) else {
+                NSLog("[EvalLoopback] POST /_eval_artifact forbidden path: \(dstUrl.path) vs \(outPrefix)")
                 sendSimpleResponse(status: 403, reason: "Forbidden", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
                 return
             }
             do {
                 try FileManager.default.createDirectory(at: dstUrl.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try body.write(to: dstUrl, options: .atomic)
+                NSLog("[EvalLoopback] Saved artifact \(rawName) (\(body.count) bytes) -> \(dstUrl.path)")
                 let respObj: [String: Any] = ["ok": true, "bytes": body.count, "path": rawName]
                 let respData = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{\"ok\":true}".utf8)
                 sendSimpleResponse(status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: respData)
             } catch {
+                NSLog("[EvalLoopback] Failed writing artifact \(rawName): \(error.localizedDescription)")
                 sendSimpleResponse(status: 500, reason: "Internal Server Error", contentType: "application/json", body: Data("{\"ok\":false}".utf8))
             }
             return
