@@ -254,8 +254,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let fnx = fx / fLen, fny = fy / fLen, fnz = fz / fLen
                 if fny < 0.42 {
                     let yaw = extractHorizontalYawRad(q)
-                    let hy = 0.5 * yaw
-                    let hp = 0.5 * (90.0 * .pi / 180.0)
+                    let hy: Float = 0.5 * yaw
+                    let hp: Float = 0.5 * (90.0 * Float.pi / 180.0)
                     let cy = cosf(hy), sy = sinf(hy)
                     let cp = cosf(hp), sp = sinf(hp)
                     let qBasis = simd_normalize(simd_quatf(ix: cy * sp, iy: sy * cp, iz: -sy * sp, r: cy * cp))
