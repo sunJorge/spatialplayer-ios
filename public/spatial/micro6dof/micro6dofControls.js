@@ -30,6 +30,7 @@ export function bindMicro6dofControls(ctx) {
     onSetZ,
     onVideoPinchDelta,
     onLookDelta,
+    onLookEnd,
     onReset,
     onTogglePlay,
     onToggleAudio,
@@ -157,6 +158,9 @@ export function bindMicro6dofControls(ctx) {
     } else if (isBulletActive && isBulletActive()) {
       dragMode = 'bullet_orbit';
       if (onBulletDragState) onBulletDragState(true);
+    } else if (ev.pointerType === 'touch' || ev.pointerType === 'pen') {
+      // Touch swipe in mono mode adjusts viewing angle (yaw/pitch); buttons adjust 6DoF coordinates (Item #2)
+      dragMode = 'look';
     } else {
       dragMode = 'translate';
     }
@@ -263,6 +267,9 @@ export function bindMicro6dofControls(ctx) {
     }
     if (dragMode === 'bullet_orbit' && onBulletDragState) {
       onBulletDragState(false);
+    }
+    if (dragMode === 'look' && maxDispPx >= 4 && typeof onLookEnd === 'function') {
+      onLookEnd();
     }
     dragging = false;
     if (longPressFired) {

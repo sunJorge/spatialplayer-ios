@@ -78,8 +78,11 @@ export const FOLDED_BADGE_SUPINE_OFFSET_DEG = 46;
 export const FOLDED_BADGE_DIST_M = 0.66;
 export const FOLDED_BADGE_SCALE = 0.44;
 export const FOLDED_BADGE_DWELL_SEC = 0.65;
-export const FOLDED_BADGE_REST_ALPHA = 0.46;
+export const FOLDED_BADGE_REST_ALPHA = 0.0;
+export const FOLDED_BADGE_REVEAL_ALPHA = 0.52;
 export const FOLDED_BADGE_HOVER_ALPHA = 0.96;
+export const FOLDED_DOT_REVEAL_START_DEG = -48;
+export const FOLDED_DOT_REVEAL_FULL_DEG = -60;
 // Folded-dock non-interactive toast strip just below gaze so loading / auto-align / error notices are always visible.
 export const NOTICE_SCALE = 0.42;
 export const NOTICE_PITCH_BELOW_DEG = 13;
@@ -2074,9 +2077,12 @@ export class Micro6dofVrBoxUi {
         });
       }
     } else if (panel === 'calib') {
-      // Sub-tab selector: Optics vs Spatial Placement Angle (Item 7 + Addenda 1 & 2)
+      // Sub-tab selector: Optics vs Spatial Placement Angle + Landscape Orientation submenu button
       rects.push({ key: 'drw:calTabOpt', x: 28, y: 18, w: 230, h: 48, label: '光学与视窗', action: 'calibSubTab', payload: 'optics', active: this.calibSubTab !== 'placement', font: '700 19px sans-serif' });
       rects.push({ key: 'drw:calTabPlace', x: 272, y: 18, w: 260, h: 48, label: '摆放角度 (视频+3DGS)', action: 'calibSubTab', payload: 'placement', active: this.calibSubTab === 'placement', font: '700 19px sans-serif' });
+      const oriMode = String(metaState.orientationMode || 'landscape_right');
+      const oriLbl = oriMode === 'landscape_left' ? '横屏: 顶右(反转)' : (oriMode === 'auto' ? '横屏: 自动旋转' : '横屏: 顶左(锁定)');
+      rects.push({ key: 'drw:calOri', x: 548, y: 18, w: 268, h: 48, label: oriLbl, action: 'cycleDisplayOrientation', active: oriMode !== 'landscape_right', font: '700 18px sans-serif' });
 
       if (this.calibSubTab === 'placement') {
         const pl = sanitizePlacementPose(metaState.placementPose || DEFAULT_PLACEMENT_POSE);
@@ -2920,6 +2926,84 @@ export class Micro6dofVrBoxUi {
     }
   }
 
+  _isDirectionOccludingClip(headPos, targetPos, metaState = {}) {
+    const wc = metaState?.winCenterW;
+    if (!wc || wc.length < 3 || !Number.isFinite(wc[0]) || !Number.isFinite(wc[1]) || !Number.isFinite(wc[2])) {
+      return false;
+    }
+    const rx = (targetPos[0] - headPos[0]);
+    const ry = (targetPos[1] - headPos[1]);
+    const rz = (targetPos[2] - headPos[2]);
+    const rLen = Math.hypot(rx, ry, rz);
+    if (rLen < 1e-4) return false;
+    const dx = rx / rLen;
+    const dy = ry / rLen;
+    const dz = rz / rLen;
+
+    const halfW = Number.isFinite(Number(metaState.winHalfW)) && Number(metaState.winHalfW) > 0.05
+      ? Number(metaState.winHalfW) : 0.45;
+    const halfH = Number.isFinite(Number(metaState.winHalfH)) && Number(metaState.winHalfH) > 0.05
+      ? Number(metaState.winHalfH) : 0.55;
+
+    const wr = metaState.winRightW;
+    const wu = metaState.winUpW;
+    if (wr && wr.length >= 3 && wu && wu.length >= 3) {
+      // Exact 3D ray-vs-oriented-window-rectangle test with 1.12x safety border so the VR dot NEVER overlaps clip pixels
+      const nx = wr[1] * wu[2] - wr[2] * wu[1];
+      const ny = wr[2] * wu[0] - wr[0] * wu[2];
+      const nz = wr[0] * wu[1] - wr[1] * wu[0];
+      const denom = dx * nx + dy * ny + dz * nz;
+      if (Math.abs(denom) > 1e-4) {
+        const ox = wc[0] - headPos[0];
+        const oy = wc[1] - headPos[1];
+        const oz = wc[2] - headPos[2];
+        const t = (ox * nx + oy * ny + oz * nz) / denom;
+        if (t > 0.05) {
+          const px = headPos[0] + dx * t - wc[0];
+          const py = headPos[1] + dy * t - wc[1];
+          const pz = headPos[2] + dz * t - wc[2];
+          const lx = px * wr[0] + py * wr[1] + pz * wr[2];
+          const ly = px * wu[0] + py * wu[1] + pz * wu[2];
+          if (Math.abs(lx) <= halfW * 1.14 && Math.abs(ly) <= halfH * 1.14) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // Fallback when winRightW/winUpW aren't supplied: conservative cone around clip center
+    const cx = wc[0] - headPos[0];
+    const cy = wc[1] - headPos[1];
+    const cz = wc[2] - headPos[2];
+    const cLen = Math.hypot(cx, cy, cz);
+    if (cLen < 0.08) return false;
+    const cosAng = (dx * cx + dy * cy + dz * cz) / cLen;
+    const clipAng = Math.atan2(Math.hypot(halfW, halfH) * 1.10, cLen);
+    return cosAng > Math.cos(clipAng);
+  }
+
+  _computeFoldedDotReveal(headPos, headPitchDeg, st, metaState = {}) {
+    if (!this._dockFolded || this._noticeMode) return 0.0;
+    // Hard non-occlusion guard: NEVER show folded dot if its ray intersects the clip window!
+    if (this._isDirectionOccludingClip(headPos, st.dockPos, metaState)) {
+      return 0.0;
+    }
+    const foldedPitchDeg = this._foldedPitchRad * RAD2DEG;
+    let rawT;
+    if (foldedPitchDeg > -45) {
+      // Supine / lying down mode: dot rests toward feet; reveal only when looking steeply down toward it
+      const startDeg = foldedPitchDeg + 20;
+      const fullDeg = foldedPitchDeg + 8;
+      rawT = (startDeg - headPitchDeg) / Math.max(1e-3, startDeg - fullDeg);
+    } else {
+      // Upright / seated mode: hidden until user tilts head strongly downward (<= -48°, full at <= -60°)
+      rawT = (FOLDED_DOT_REVEAL_START_DEG - headPitchDeg) / Math.max(1e-3, FOLDED_DOT_REVEAL_START_DEG - FOLDED_DOT_REVEAL_FULL_DEG);
+    }
+    const t = Math.max(0.0, Math.min(1.0, rawT));
+    return t * t * (3.0 - 2.0 * t);
+  }
+
   _computeFoldedTargetPitchRad(headPitchDeg) {
     // Upright / seated viewing (<= 45°): anchor minimal zero-text circular dot at foot/floor angle (-70°).
     // Supine / lying down (> 45°): anchor toward foot-of-bed (headPitch - 46°, capped at +38°).
@@ -3363,7 +3447,9 @@ export class Micro6dofVrBoxUi {
       }
     }
 
-    if (!hitInfo && (isExpanded || (this._dockFolded && !noticeMode))) {
+    const foldedReveal = this._computeFoldedDotReveal(headPos, headPitchDeg, st, metaState);
+
+    if (!hitInfo && (isExpanded || (this._dockFolded && !noticeMode && foldedReveal > 0.02))) {
       const dockHit = this._raycastAnchoredPlane(
         headPos,
         headForward,
@@ -3497,14 +3583,24 @@ export class Micro6dofVrBoxUi {
       this._applyDockSurfacePose(st, nowExpanded, metaState);
     }
 
+    const foldedRevealNow = this._computeFoldedDotReveal(headPos, headPitchDeg, st, metaState);
     const hoveringFoldedNow = this._dockFolded
+      && foldedRevealNow > 0.02
       && this._hoveredTarget?.surface === 'dock'
       && this._hoveredTarget?.key === 'dock:expandFolded';
+    const foldedAlpha = foldedRevealNow <= 0.005
+      ? FOLDED_BADGE_REST_ALPHA
+      : (hoveringFoldedNow
+          ? FOLDED_BADGE_HOVER_ALPHA * foldedRevealNow
+          : FOLDED_BADGE_REVEAL_ALPHA * foldedRevealNow);
     const targetDockAlpha = nowExpanded
       ? 1.0
-      : (this._noticeMode ? NOTICE_ALPHA : (hoveringFoldedNow ? FOLDED_BADGE_HOVER_ALPHA : FOLDED_BADGE_REST_ALPHA));
-    const fadeSpeed = targetDockAlpha > st.capsuleAlpha ? 6.5 : 4.2;
-    if (st.capsuleAlpha < targetDockAlpha) {
+      : (this._noticeMode ? NOTICE_ALPHA : foldedAlpha);
+    const fadeSpeed = targetDockAlpha > st.capsuleAlpha ? 6.5 : 5.8;
+    if (foldedRevealNow <= 0.005 && !nowExpanded && !this._noticeMode && st.capsuleAlpha <= 0.08) {
+      // Immediate clean hide when looking up or toward clip so zero residual ghost dot overlaps video!
+      st.capsuleAlpha = 0.0;
+    } else if (st.capsuleAlpha < targetDockAlpha) {
       st.capsuleAlpha = Math.min(targetDockAlpha, st.capsuleAlpha + dt * fadeSpeed);
     } else if (st.capsuleAlpha > targetDockAlpha) {
       st.capsuleAlpha = Math.max(targetDockAlpha, st.capsuleAlpha - dt * fadeSpeed);
@@ -3626,6 +3722,7 @@ export class Micro6dofVrBoxUi {
         metaState.bulletScale ?? 1,
         JSON.stringify(this.calib),
         JSON.stringify(metaState.placementPose || null),
+        metaState.orientationMode || '',
         this.keyboardText,
         this.keyboardUpper,
         metaState.serverBaseUrl || '',

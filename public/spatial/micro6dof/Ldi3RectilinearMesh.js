@@ -246,6 +246,11 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       uHdrEdrPeak: { value: 1.0 },
       uHdrSceneRange: { value: new THREE.Vector2(0.95, 0.22) },
       uHdrTuning: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.95) },
+      uRoomAmbientTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+      uRoomAmbientStrength: { value: 0.0 },
+      uClipHarmonyTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+      uClipHarmonyParams: { value: new THREE.Vector4(1.0, 0.0, 1.0, 0.0) },
+      uVideoBgRemoved: { value: 0 },
     });
 
     for (let li = 0; li < NUM_LAYERS; li++) {
@@ -584,6 +589,11 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     this._bgRemoved = next;
     if (this.meshes[0]) {
       this.meshes[0].visible = !next;
+    }
+    for (const mat of this._allMaterials()) {
+      if (mat.uniforms?.uVideoBgRemoved) {
+        mat.uniforms.uVideoBgRemoved.value = next ? 1 : 0;
+      }
     }
     this._syncL1TwoPassState();
     return this._bgRemoved;

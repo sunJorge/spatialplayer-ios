@@ -23,6 +23,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     public let jsName = "SpatialDisplay"
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "setImmersiveMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setDisplayOrientation", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayMetrics", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setHdrMode", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setScreenBrightness", returnType: CAPPluginReturnPromise),
@@ -245,6 +247,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             "effectiveEdrCap": Double(vc?.hdrMetalView?.currentEffectiveEdrCap() ?? 1.95),
             "wideColorGamut": wideColorGamut,
             "hdrModeEnabled": hdrModeEnabled && hdrSupported,
+            "orientationMode": SpatialBridgeViewController.lockedOrientationMode,
             "platform": "ios"
         ]
     }
@@ -1227,6 +1230,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let mode = call.getString("mode")
         let postureMode = call.getString("postureMode")
         let isolateEval = call.getBool("isolateEval", false)
+        let preserveManualOffset = call.getBool("preserveManualOffset")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1241,7 +1245,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 reason: reason,
                 mode: effMode,
                 isolateEval: isolateEval,
-                postureMode: postureMode
+                postureMode: postureMode,
+                preserveManualOffset: preserveManualOffset
             )
             call.resolve(["ok": true])
         }
@@ -1295,6 +1300,38 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn || enabled
             let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: enabled)
             call.resolve(metrics)
+        }
+    }
+
+    @objc func setDisplayOrientation(_ call: CAPPluginCall) {
+        let rawMode = call.getString("mode") ?? "landscape_right"
+        DispatchQueue.main.async { [weak self] in
+            guard let vc = self?.bridge?.viewController as? SpatialBridgeViewController else {
+                let norm = SpatialBridgeViewController.normalizeOrientationMode(rawMode)
+                SpatialBridgeViewController.lockedOrientationMode = norm
+                call.resolve(["ok": true, "mode": norm, "activeOrientation": norm])
+                return
+            }
+            let res = vc.setLandscapeOrientationMode(rawMode)
+            call.resolve(res)
+        }
+    }
+
+    @objc func getDisplayOrientation(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            let mode = SpatialBridgeViewController.lockedOrientationMode
+            let activeOri = self?.bridge?.viewController?.view.window?.windowScene?.interfaceOrientation
+            let activeStr: String
+            switch activeOri {
+            case .landscapeLeft: activeStr = "landscape_left"
+            case .landscapeRight: activeStr = "landscape_right"
+            default: activeStr = mode
+            }
+            call.resolve([
+                "ok": true,
+                "mode": mode,
+                "activeOrientation": activeStr
+            ])
         }
     }
 

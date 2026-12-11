@@ -324,6 +324,16 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         stopAllTracking()
     }
 
+    public func refreshInterfaceOrientationNow() {
+        if Thread.isMainThread {
+            refreshInterfaceOrientationOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.refreshInterfaceOrientationOnMain()
+            }
+        }
+    }
+
     private func refreshInterfaceOrientationOnMain() {
         var orientation: UIInterfaceOrientation = .landscapeRight
         if let winScene = bridge?.viewController?.view.window?.windowScene,

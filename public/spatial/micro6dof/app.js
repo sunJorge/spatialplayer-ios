@@ -1,10 +1,11 @@
-import { normalizeMetadata, clampPhysPose, computeCandB2Pose, resolveCooptOpticsDefaults } from './poseEnvelope.js';
+import { normalizeMetadata, clampPhysPose, computeCandB2Pose, resolveCooptOpticsDefaults, computeSmartClipSceneMatch } from './poseEnvelope.js';
 import { VisionWindowRenderer } from './visionWindowRenderer.js';
 import { isFlagshipNative3dgsTier } from './bulletTime3dgs.js';
 import { bindMicro6dofControls } from './micro6dofControls.js';
 import {
   SPATIAL_ENV_CATALOG,
   SPATIAL_ENV_IDS,
+  getRoomMetadata,
   getSpatialEnvCatalog,
   getSpatialEnvIds,
   normalizeSpatialEnvId,
@@ -111,6 +112,105 @@ function persistDualPref(key, val) {
 
 const POSTURE_MODE_STORAGE_KEY = 'micro6dof_posture_mode_v1';
 const PLACEMENT_BY_POSTURE_STORAGE_KEY = 'micro6dof_spatial_placement_by_posture_v1';
+const ORIENTATION_MODE_STORAGE_KEY = 'micro6dof_orientation_mode_v1';
+const LAST_CLIP_STORAGE_KEY = 'micro6dof_last_clip_id_v1';
+const LAST_ENV_STORAGE_KEY = 'micro6dof_last_env_id_v1';
+const CLIP_SCENE_TUNING_STORAGE_KEY = 'micro6dof_clip_scene_tuning_v1';
+const MAX_CLIP_SCENE_TUNING_ENTRIES = 64;
+
+const DEFAULT_HOME_POSE = Object.freeze({ x: 0, y: 0, z: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+const ORIENTATION_CYCLE = Object.freeze(['landscape_right', 'landscape_left', 'auto']);
+const ORIENTATION_LABELS = Object.freeze({
+  landscape_right: '顶左尾右(锁定)',
+  landscape_left: '顶右尾左(反转)',
+  auto: '自动旋转',
+});
+
+function normalizeOrientationMode(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'landscape_left' || s === 'left' || s === 'flipped' || s === 'reverse') return 'landscape_left';
+  if (s === 'auto' || s === 'both' || s === 'free') return 'auto';
+  return 'landscape_right';
+}
+
+function loadSavedOrientationMode() {
+  try {
+    const raw = localStorage.getItem(ORIENTATION_MODE_STORAGE_KEY);
+    if (raw) return normalizeOrientationMode(raw);
+  } catch (_) {}
+  return 'landscape_right';
+}
+
+function readSavedLastClipId() {
+  try {
+    const s = String(localStorage.getItem(LAST_CLIP_STORAGE_KEY) || '').trim();
+    return s || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function readSavedLastEnvId() {
+  try {
+    const s = String(localStorage.getItem(LAST_ENV_STORAGE_KEY) || '').trim();
+    return s || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+function sanitizeHomePose(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const cl = (v, lo, hi) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : 0;
+  };
+  return {
+    x: +cl(src.x, -2.4, 2.4).toFixed(4),
+    y: +cl(src.y, -1.6, 1.6).toFixed(4),
+    z: +cl(src.z, -2.6, 2.6).toFixed(4),
+    yawDeg: +cl(src.yawDeg, -180, 180).toFixed(2),
+    pitchDeg: +cl(src.pitchDeg, -85, 85).toFixed(2),
+    rollDeg: +cl(src.rollDeg, -180, 180).toFixed(2),
+  };
+}
+
+function isNonZeroHomePose(hp) {
+  if (!hp) return false;
+  return (
+    Math.abs(hp.x || 0) > 0.002 ||
+    Math.abs(hp.y || 0) > 0.002 ||
+    Math.abs(hp.z || 0) > 0.002 ||
+    Math.abs(hp.yawDeg || 0) > 0.25 ||
+    Math.abs(hp.pitchDeg || 0) > 0.25 ||
+    Math.abs(hp.rollDeg || 0) > 0.25
+  );
+}
+
+function clipSceneTuningKey(clipId, envId) {
+  const c = String(clipId || '').trim();
+  const e = String(envId || '').trim();
+  return (c && e) ? `${c}::${e}` : '';
+}
+
+function loadClipSceneTuningMap() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(CLIP_SCENE_TUNING_STORAGE_KEY) || 'null');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+  } catch (_) {}
+  return {};
+}
+
+function saveClipSceneTuningMap(map) {
+  try {
+    const entries = Object.entries(map || {});
+    if (entries.length > MAX_CLIP_SCENE_TUNING_ENTRIES) {
+      entries.sort((a, b) => (Number(b[1]?.ts) || 0) - (Number(a[1]?.ts) || 0));
+      map = Object.fromEntries(entries.slice(0, MAX_CLIP_SCENE_TUNING_ENTRIES));
+    }
+    persistDualPref(CLIP_SCENE_TUNING_STORAGE_KEY, JSON.stringify(map));
+  } catch (_) {}
+}
 const POSTURE_LABELS = Object.freeze({
   upright: '正坐',
   supine: '躺平',
@@ -382,9 +482,14 @@ const initialMode = (isQiyuNative || qs.get('mode') === 'sbs' || qs.get('mode') 
   ? 'sbs'
   : 'mono';
 const initialEnvRawParam = qs.get('env');
-let pendingInitialEnvParam = initialEnvRawParam ? String(initialEnvRawParam).trim().toLowerCase() : '';
+const savedLastEnvRaw = (!initialEnvRawParam && !captureMode && !evalMode && qs.get('simSmoke') !== '1')
+  ? readSavedLastEnvId()
+  : '';
+let pendingInitialEnvParam = (initialEnvRawParam || savedLastEnvRaw)
+  ? String(initialEnvRawParam || savedLastEnvRaw).trim().toLowerCase()
+  : '';
 const initialEnvId = normalizeSpatialEnvId(
-  initialEnvRawParam || (captureMode && initialMode !== 'sbs' ? 'vision_void' : 'alpine_terrace')
+  initialEnvRawParam || savedLastEnvRaw || (captureMode && initialMode !== 'sbs' ? 'vision_void' : 'alpine_terrace')
 );
 const initialReplayPreset = qs.get('replay') || '';
 
@@ -750,6 +855,10 @@ const state = {
   _nativeHdrFrameInFlight: false,
   _lastNativeHdrTimePollMs: 0,
   trackingPreference: (isQiyuNative && !window.__QIYU_NATIVE__?.hasPose6Dof) ? 'imu_3dof' : 'world', // 'world' | 'imu_3dof'
+  orientationMode: loadSavedOrientationMode(),
+  monoHomePose: { ...DEFAULT_HOME_POSE },
+  _restoringClipSceneTuning: false,
+  _clipScenePersistTimer: 0,
   placementByPosture: initialPlacementsByPosture,
   placementPose: { ...initialPlacementsByPosture[initialPostureMode] },
   placementOpen: false,
@@ -3078,9 +3187,213 @@ function pushNativeResetTracking(reason = 'recenter', mode = null, postureMode =
       if (opts && typeof opts.isolateEval === 'boolean') {
         payload.isolateEval = opts.isolateEval;
       }
+      if (opts && typeof opts.preserveManualOffset === 'boolean') {
+        payload.preserveManualOffset = opts.preserveManualOffset;
+      }
       dispPlugin.resetTracking(payload).catch(() => {});
     }
   } catch (_) {}
+}
+
+function clearNativeV2ManualHeadPoseOnly() {
+  if (!state.nativePlayerV2Active) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
+      dispPlugin.setViewConfig({ manualHeadPose: { clear: true } }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function syncOrientationModeUi() {
+  const mode = normalizeOrientationMode(state.orientationMode);
+  const label = ORIENTATION_LABELS[mode] || ORIENTATION_LABELS.landscape_right;
+  const monoBtn = document.getElementById('btn-orientation-mode');
+  if (monoBtn) {
+    monoBtn.textContent = mode === 'landscape_left' ? '横屏: 顶右(反转)' : (mode === 'auto' ? '横屏: 自动旋转' : '横屏: 顶左(锁定)');
+    monoBtn.classList.toggle('is-active', mode !== 'landscape_right');
+  }
+  const valEl = document.getElementById('calib-orient-val');
+  if (valEl) valEl.textContent = label;
+  for (const btn of Array.from(document.querySelectorAll('.orient-mode-btn'))) {
+    const on = btn.dataset.orientationMode === mode;
+    btn.classList.toggle('is-active', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+}
+
+async function applyDisplayOrientationMode(rawMode, { persist = true, toast = false } = {}) {
+  const mode = normalizeOrientationMode(rawMode);
+  state.orientationMode = mode;
+  if (persist && !captureMode && !evalMode) {
+    persistDualPref(ORIENTATION_MODE_STORAGE_KEY, mode);
+  }
+  syncOrientationModeUi();
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setDisplayOrientation === 'function') {
+      await dispPlugin.setDisplayOrientation({ mode });
+    }
+  } catch (_) {}
+  if (toast) {
+    const msg = `横屏方向：${ORIENTATION_LABELS[mode] || mode}`;
+    if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 1800);
+    else if (typeof showMonoToast === 'function') showMonoToast(msg, 1800);
+  }
+  return mode;
+}
+
+function cycleDisplayOrientationMode({ persist = true, toast = true } = {}) {
+  const cur = normalizeOrientationMode(state.orientationMode);
+  const idx = ORIENTATION_CYCLE.indexOf(cur);
+  const next = ORIENTATION_CYCLE[(idx + 1) % ORIENTATION_CYCLE.length];
+  return applyDisplayOrientationMode(next, { persist, toast });
+}
+
+function getSavedClipSceneTuning(clipId = state.clipId, envId = state.envId, posture = null) {
+  const key = clipSceneTuningKey(clipId, envId);
+  if (!key) return null;
+  const map = loadClipSceneTuningMap();
+  const entry = map[key];
+  if (!entry || typeof entry !== 'object') return null;
+  const curPosture = sanitizePostureMode(posture || getActivePostureMode());
+  const byPosture = {};
+  if (entry.placementByPosture && typeof entry.placementByPosture === 'object') {
+    for (const [pk, pv] of Object.entries(entry.placementByPosture)) {
+      if (pv && typeof pv === 'object') {
+        byPosture[sanitizePostureMode(pk)] = sanitizePlacementPose(pv, DEFAULT_PLACEMENT_POSE);
+      }
+    }
+  }
+  const hasPosturePlacement = Boolean(byPosture[curPosture]);
+  const placementPose = hasPosturePlacement
+    ? byPosture[curPosture]
+    : (curPosture === 'upright' && entry.placementPose
+        ? sanitizePlacementPose(entry.placementPose, DEFAULT_PLACEMENT_POSE)
+        : null);
+  return {
+    placementPose,
+    placementByPosture: byPosture,
+    homePose: sanitizeHomePose(entry.homePose),
+    windowScale: Number.isFinite(Number(entry.windowScale)) ? Number(entry.windowScale) : null,
+    ts: Number(entry.ts) || 0,
+  };
+}
+
+function saveCurrentClipSceneTuning({ immediate = true } = {}) {
+  if (captureMode || evalMode || state._restoringClipSceneTuning) return false;
+  const key = clipSceneTuningKey(state.clipId, state.envId);
+  if (!key) return false;
+  if (!immediate) {
+    if (!state._clipScenePersistTimer) {
+      state._clipScenePersistTimer = window.setTimeout(() => {
+        state._clipScenePersistTimer = 0;
+        saveCurrentClipSceneTuning({ immediate: true });
+      }, 180);
+    }
+    return true;
+  }
+  if (state._clipScenePersistTimer) {
+    clearTimeout(state._clipScenePersistTimer);
+    state._clipScenePersistTimer = 0;
+  }
+  const curPosture = getActivePostureMode();
+  const map = loadClipSceneTuningMap();
+  const prev = (map[key] && typeof map[key] === 'object') ? map[key] : {};
+  const prevByPosture = (prev.placementByPosture && typeof prev.placementByPosture === 'object')
+    ? { ...prev.placementByPosture }
+    : {};
+  const cleanPlace = sanitizePlacementPose(state.placementPose, DEFAULT_PLACEMENT_POSE);
+  prevByPosture[curPosture] = cleanPlace;
+  map[key] = {
+    placementPose: prevByPosture.upright || cleanPlace,
+    placementByPosture: prevByPosture,
+    homePose: sanitizeHomePose(state.monoHomePose),
+    windowScale: state.explicitCalibOverrides?.windowScale ? vrBoxUi.calib.windowScale : null,
+    ts: Date.now(),
+  };
+  saveClipSceneTuningMap(map);
+  return true;
+}
+
+function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = false, resetToSmartOnMiss = false } = {}) {
+  if (captureMode || evalMode || !clipId || !envId) return { restored: false };
+  const curPosture = getActivePostureMode();
+  const saved = getSavedClipSceneTuning(clipId, envId, curPosture);
+  state._restoringClipSceneTuning = true;
+  try {
+    if (saved) {
+      if (saved.placementPose) {
+        state.placementPose = sanitizePlacementPose(saved.placementPose, DEFAULT_PLACEMENT_POSE);
+        if (renderer) renderer.setPlacementPose(state.placementPose);
+        syncPlacementUi();
+      }
+      state.monoHomePose = sanitizeHomePose(saved.homePose);
+      if (!preserveExplicitPose) {
+        poseController.setManualPose(state.monoHomePose);
+        pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+      }
+      if (saved.windowScale !== null && Number.isFinite(saved.windowScale)) {
+        state.explicitCalibOverrides.windowScale = true;
+        vrBoxUi.updateCalib({ windowScale: saved.windowScale }, false);
+      }
+      syncNativePlayerV2ViewConfig();
+      return { restored: true, tuning: saved };
+    }
+
+    // First time using this (clipId, envId) pair -> apply smart auto-matched default derived from clip + room metadata!
+    const roomMeta = getRoomMetadata(envId);
+    const smart = state.meta
+      ? computeSmartClipSceneMatch(state.meta, roomMeta, {
+          videoBgRemoved: Boolean(state.videoBgRemoved),
+          hdrActive: Boolean(state.hdrCapable && state.hdrEnabled),
+        })
+      : null;
+    const defPlace = sanitizePlacementPose(roomMeta?.defaultPlacement || DEFAULT_PLACEMENT_POSE, DEFAULT_PLACEMENT_POSE);
+    const hasPostureStored = Boolean(state.placementByPosture?.[curPosture] && isNonDefaultPlacement(state.placementByPosture[curPosture]));
+    if (resetToSmartOnMiss || (curPosture === 'upright' && !hasPostureStored)) {
+      state.placementPose = defPlace;
+      if (renderer) renderer.setPlacementPose(defPlace);
+      syncPlacementUi();
+    }
+    state.monoHomePose = { ...DEFAULT_HOME_POSE };
+    if (!preserveExplicitPose) {
+      poseController.setManualPose(state.monoHomePose);
+      pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+    }
+    syncNativePlayerV2ViewConfig();
+    return { restored: false, smart };
+  } finally {
+    state._restoringClipSceneTuning = false;
+  }
+}
+
+function resetCurrentClipSceneToSmartDefault({ toast = true } = {}) {
+  const key = clipSceneTuningKey(state.clipId, state.envId);
+  if (key) {
+    const map = loadClipSceneTuningMap();
+    delete map[key];
+    saveClipSceneTuningMap(map);
+  }
+  state.explicitCalibOverrides.windowScale = false;
+  state.explicitCalibOverrides.windowDistM = false;
+  vrBoxUi.updateCalib({ windowScale: DEFAULT_VR_CALIB.windowScale, windowDistM: DEFAULT_VR_CALIB.windowDistM }, false);
+  state.monoHomePose = { ...DEFAULT_HOME_POSE };
+  poseController.setManualPose(state.monoHomePose);
+  clearNativeV2ManualPoses();
+  const roomMeta = getRoomMetadata(state.envId);
+  const defPlace = sanitizePlacementPose(roomMeta?.defaultPlacement || DEFAULT_PLACEMENT_POSE, DEFAULT_PLACEMENT_POSE);
+  applyPlacementPose(defPlace, { persist: false, alignManualView: false, toast: false });
+  pushNativeResetTracking('recenter', null, getActivePostureMode(), { preserveManualOffset: false });
+  syncNativePlayerV2ViewConfig();
+  if (state.ready) renderCurrentFrame(false);
+  updatePoseHud(true);
+  if (toast) {
+    const msg = '已恢复当前作品+场景智能默认';
+    if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 1800);
+    else if (typeof showMonoToast === 'function') showMonoToast(msg, 1800);
+  }
+  return { ok: true, key };
 }
 
 async function disableNativePlayerV2({ resumeWebgl = false } = {}) {
@@ -3910,7 +4223,15 @@ function buildVrGazeMetaState(sampled) {
     winCenterW: renderer?._winCenterWScratch
       ? [renderer._winCenterWScratch.x, renderer._winCenterWScratch.y, renderer._winCenterWScratch.z]
       : null,
+    winRightW: renderer?._winRightW
+      ? [renderer._winRightW.x, renderer._winRightW.y, renderer._winRightW.z]
+      : null,
+    winUpW: renderer?._winUpW
+      ? [renderer._winUpW.x, renderer._winUpW.y, renderer._winUpW.z]
+      : null,
+    winHalfW: renderer?.winMetrics?.halfW ?? null,
     winHalfH: renderer?.winMetrics?.halfH ?? null,
+    orientationMode: state.orientationMode,
     deviceTier: renderer?.deviceTier?.id || 'unknown',
     canvasW: canvas.width,
     canvasH: canvas.height,
@@ -4289,11 +4610,14 @@ function moveInteractivePose(dx, dy, dz) {
   const nextY = Math.max(-0.85, Math.min(0.85, cur[1] + rawDy));
   const nextZ = Math.max(-maxZForward, Math.min(1.55, cur[2] + worldDz));
   // Subtract live ARKit/ARCore sensor offset so pinch/drag/slider combine cleanly with physical 6DoF tracking!
-  return setHeadPose({
+  const res = setHeadPose({
     x: nextX - sensorX,
     y: nextY - sensorY,
     z: nextZ - sensorZ,
   }, true);
+  state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+  saveCurrentClipSceneTuning({ immediate: false });
+  return res;
 }
 
 function setInteractiveZ(zForwardM) {
@@ -4302,15 +4626,31 @@ function setInteractiveZ(zForwardM) {
   const nextZForward = Math.max(-0.50, Math.min(maxZForward, Number(zForwardM) || 0));
   const man = poseController._manualPos || [0, 0, 0];
   const sensorZ = cur[2] - man[2];
-  return setHeadPose({ x: man[0], y: man[1], z: -nextZForward - sensorZ }, true);
+  const res = setHeadPose({ x: man[0], y: man[1], z: -nextZForward - sensorZ }, true);
+  state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+  saveCurrentClipSceneTuning({ immediate: false });
+  return res;
 }
 
 function setEnvironment(rawEnvId) {
   const next = normalizeSpatialEnvId(rawEnvId);
+  const changed = state.envId !== next;
+  if (changed && state.ready && state.clipId && !captureMode && !evalMode) {
+    // Save any tuned parameters on the outgoing (clipId, envId) pair before switching scenes
+    if (isNonZeroHomePose(state.monoHomePose) || isNonDefaultPlacement(state.placementPose)) {
+      saveCurrentClipSceneTuning({ immediate: true });
+    }
+  }
   state.envId = next;
   pendingInitialEnvParam = '';
+  if (!captureMode && !evalMode) {
+    persistDualPref(LAST_ENV_STORAGE_KEY, next);
+  }
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
+  if (changed && state.ready && state.clipId && !captureMode && !evalMode) {
+    applyClipSceneTuningForPair(state.clipId, next, { preserveExplicitPose: false, resetToSmartOnMiss: true });
+  }
   syncNativePlayerV2ViewConfig();
   if (envSelect) {
     if (!Array.from(envSelect.options).some((o) => o.value === next)) {
@@ -4371,9 +4711,11 @@ function ensureInteractiveNativeSensors() {
   engageVrSensors()
     .then(() => {
       if (state.nativePlayerV2Active && poseController.source === 'native' && !state.userDisabledMonoSensor) {
-        const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
-        if (dispPlugin && typeof dispPlugin.setViewConfig === 'function') {
-          dispPlugin.setViewConfig({ manualHeadPose: { clear: true } }).catch(() => {});
+        clearNativeV2ManualHeadPoseOnly();
+        // Preserve any mono-tuned home angle + 6DoF coordinates as additive manualOffset when sensors come online
+        if (isNonZeroHomePose(state.monoHomePose)) {
+          poseController.setManualPose(state.monoHomePose);
+          pushNativeV2ManualOffset(poseController.getManualPoseSnapshot());
         }
       }
     })
@@ -4529,6 +4871,7 @@ function flushPlacementPersist() {
   state.placementByPosture[curPosture] = state.placementPose;
   persistDualPref(PLACEMENT_BY_POSTURE_STORAGE_KEY, JSON.stringify(state.placementByPosture));
   persistDualPref(PLACEMENT_STORAGE_KEY, JSON.stringify(state.placementPose));
+  saveCurrentClipSceneTuning({ immediate: true });
 }
 
 function schedulePlacementPersist() {
@@ -4719,9 +5062,16 @@ async function setViewMode(mode) {
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setViewMode(next);
   syncNativeV2VrOverlayClass();
+  // Preserve mono-tuned angle + 6DoF coordinates + placement when entering VR SBS (Item #2)!
+  // Clear only absolute manualHeadPose lock so ARKit/IMU 6DoF layers seamlessly on top of monoHomePose!
+  const preservedHomePose = sanitizeHomePose(state.monoHomePose);
   if (next === 'sbs') {
-    poseController.setManualPose({ x: 0, y: 0, z: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
-    clearNativeV2ManualPoses();
+    if (isNonZeroHomePose(preservedHomePose) || isNonDefaultPlacement(state.placementPose)) {
+      saveCurrentClipSceneTuning({ immediate: true });
+    }
+    poseController.setManualPose(preservedHomePose);
+    clearNativeV2ManualHeadPoseOnly();
+    pushNativeV2ManualOffset(preservedHomePose);
   }
   syncNativePlayerV2ViewConfig();
   updateVrButton();
@@ -4753,7 +5103,9 @@ async function setViewMode(mode) {
     if (wasManual && poseController.source !== 'manual') {
       state._sensorsAutoEngagedBySbs = true;
     }
-    clearNativeV2ManualPoses();
+    clearNativeV2ManualHeadPoseOnly();
+    poseController.setManualPose(preservedHomePose);
+    pushNativeV2ManualOffset(preservedHomePose);
   } else {
     await vrBoxUi.exitVr();
     if (seq !== state._setViewModeSeq || state.viewMode !== 'mono') return state.viewMode;
@@ -4805,7 +5157,8 @@ async function toggleSensorTracking() {
     return { active: false, source: poseController.source };
   }
   state.userDisabledMonoSensor = false;
-  clearNativeV2ManualPoses();
+  clearNativeV2ManualHeadPoseOnly();
+  const preservedOnSensor = sanitizeHomePose(state.monoHomePose);
   if (poseController.hasNativePosePlugin()) {
     let res = await poseController.startNativeWorld({ record: false });
     if (!res.ok) {
@@ -4816,8 +5169,12 @@ async function toggleSensorTracking() {
       'sensor_on',
       poseController.nativeMode || state.trackingPreference || 'world',
       getActivePostureMode(),
-      { isolateEval: false }
+      { isolateEval: false, preserveManualOffset: true }
     );
+    if (isNonZeroHomePose(preservedOnSensor)) {
+      poseController.setManualPose(preservedOnSensor);
+      pushNativeV2ManualOffset(preservedOnSensor);
+    }
     updateSensorButton();
     updatePoseHud(true);
     if (res.ok) return { active: true, source: 'native', mode: poseController.nativeMode };
@@ -4854,14 +5211,27 @@ function toggleReplayDemo() {
   return state.replayActive;
 }
 
-function recenterAll({ lieDown = null, postureMode = null, anchorYawRad = null, anchorPitchRad = null } = {}) {
+function recenterAll({
+  lieDown = null,
+  postureMode = null,
+  anchorYawRad = null,
+  anchorPitchRad = null,
+  preserveHomeAnchor = true,
+} = {}) {
   const prevPosture = poseController.getPostureMode();
+  const homeSnap = preserveHomeAnchor ? sanitizeHomePose(state.monoHomePose) : { ...DEFAULT_HOME_POSE };
+  if (!preserveHomeAnchor) {
+    state.monoHomePose = { ...DEFAULT_HOME_POSE };
+  }
   poseController.recenter({
     lieDown: lieDown === null || lieDown === undefined ? null : Boolean(lieDown),
     postureMode: postureMode || null,
     anchorYawRad: Number.isFinite(anchorYawRad) ? anchorYawRad : null,
     anchorPitchRad: Number.isFinite(anchorPitchRad) ? anchorPitchRad : null,
+    preserveManualOffset: preserveHomeAnchor,
   });
+  // Snap manual pose strictly to the user's tuned monoHomePose anchor (returns to tuned angle+coords in VR/Mono!)
+  poseController.setManualPose(homeSnap);
   const nextPosture = poseController.getPostureMode();
   if (nextPosture !== prevPosture) {
     restorePlacementForPosture(nextPosture);
@@ -4872,23 +5242,30 @@ function recenterAll({ lieDown = null, postureMode = null, anchorYawRad = null, 
   }
   vrBoxUi.onRecenter();
   vrAutoAlign.onRecenter();
-  clearNativeV2ManualPoses();
-  pushNativeResetTracking('recenter', null, nextPosture);
-  state.physPose.dxM = 0;
-  state.physPose.dyM = 0;
-  state.physPose.dzM = 0;
-  state.headPos[0] = 0;
-  state.headPos[1] = 0;
-  state.headPos[2] = 0;
-  state.headQuat[0] = 0;
-  state.headQuat[1] = 0;
-  state.headQuat[2] = 0;
-  state.headQuat[3] = 1;
+  if (preserveHomeAnchor) {
+    clearNativeV2ManualHeadPoseOnly();
+    pushNativeResetTracking('recenter', null, nextPosture, { preserveManualOffset: true });
+    pushNativeV2InteractivePose(homeSnap);
+  } else {
+    clearNativeV2ManualPoses();
+    pushNativeResetTracking('recenter', null, nextPosture, { preserveManualOffset: false });
+  }
+  const sampledNow = poseController.sample(performance.now());
+  state.physPose.dxM = sampledNow.pos[0];
+  state.physPose.dyM = sampledNow.pos[1];
+  state.physPose.dzM = -sampledNow.pos[2];
+  state.headPos[0] = sampledNow.pos[0];
+  state.headPos[1] = sampledNow.pos[1];
+  state.headPos[2] = sampledNow.pos[2];
+  state.headQuat[0] = sampledNow.quat[0];
+  state.headQuat[1] = sampledNow.quat[1];
+  state.headQuat[2] = sampledNow.quat[2];
+  state.headQuat[3] = sampledNow.quat[3];
   if (state.nativePoseTelemetry) {
     state.nativePoseTelemetry = {
       ...state.nativePoseTelemetry,
-      headPos: [0, 0, 0],
-      headQuat: [0, 0, 0, 1],
+      headPos: [sampledNow.pos[0], sampledNow.pos[1], sampledNow.pos[2]],
+      headQuat: [sampledNow.quat[0], sampledNow.quat[1], sampledNow.quat[2], sampledNow.quat[3]],
       ts: performance.now(),
     };
   }
@@ -4896,7 +5273,7 @@ function recenterAll({ lieDown = null, postureMode = null, anchorYawRad = null, 
     renderer.resetBulletTimeTransform();
   }
   syncNativePlayerV2ViewConfig();
-  if (!captureMode && poseController.source === 'manual' && isNonDefaultPlacement(state.placementPose)) {
+  if (!captureMode && poseController.source === 'manual' && !isNonZeroHomePose(homeSnap) && isNonDefaultPlacement(state.placementPose)) {
     alignManualCameraToPlacement();
   }
   setHudHidden(false);
@@ -5275,6 +5652,12 @@ function handleVrAction(actionId, payload = null) {
     case 'resetPlacement':
       resetPlacementPose({ persist: true, alignManualView: state.viewMode !== 'sbs', toast: true });
       break;
+    case 'cycleDisplayOrientation':
+      cycleDisplayOrientationMode({ persist: true, toast: true });
+      break;
+    case 'resetClipSceneSmartDefault':
+      resetCurrentClipSceneToSmartDefault({ toast: true });
+      break;
     case 'moveZ':
       moveInteractivePose(0, 0, Number(payload) || 0);
       break;
@@ -5652,9 +6035,15 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   if (!clipId) {
     throw new Error('No micro6dof clip specified or found in library');
   }
+  const isClipSwitch = Boolean(state.ready && state.clipId && state.clipId !== clipId);
+  if (isClipSwitch && !captureMode && !evalMode) {
+    if (isNonZeroHomePose(state.monoHomePose) || isNonDefaultPlacement(state.placementPose)) {
+      saveCurrentClipSceneTuning({ immediate: true });
+    }
+  }
 
   poseController.resetTracking({ reason: 'loadClip', mode: state.trackingPreference || 'world' });
-  pushNativeResetTracking('loadClip', null);
+  pushNativeResetTracking('loadClip', null, null, { preserveManualOffset: false });
   state.physPose.dxM = 0;
   state.physPose.dyM = 0;
   state.physPose.dzM = 0;
@@ -5765,6 +6154,9 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
       if (loadSeq !== activeLoadSeq || ac.signal.aborted) return null;
       if (v2Res && v2Res.active !== false) {
         if (activeLoadAbort === ac) activeLoadAbort = null;
+        if (!captureMode && !evalMode && state.clipId) {
+          persistDualPref(LAST_CLIP_STORAGE_KEY, state.clipId);
+        }
         const clipAspectV2 = (meta.src_width || 1) / Math.max(1, meta.src_height || 1);
         const isLandscapeV2 = clipAspectV2 >= 1.25;
         const orientKeyV2 = isLandscapeV2 ? 'landscape' : 'portrait';
@@ -5773,6 +6165,15 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
           ? initialImmersiveParam === '1'
           : (orientOverrideV2 !== null ? orientOverrideV2 : isLandscapeV2);
         setImmersiveTheater(wantImmV2, { immediate: true, user: false });
+        const hasExplicitUrlPoseV2 = (
+          qs.get('dx') !== null || qs.get('dy') !== null || qs.get('dz') !== null ||
+          initialHx !== null || initialHy !== null || initialHz !== null ||
+          qs.get('yaw') !== null || qs.get('pitch') !== null || qs.get('roll') !== null
+        );
+        applyClipSceneTuningForPair(state.clipId, state.envId, {
+          preserveExplicitPose: hasExplicitUrlPoseV2,
+          resetToSmartOnMiss: isClipSwitch,
+        });
         updatePlayButtonHud();
         updateAudioButtonHud();
         ensureInteractiveNativeSensors();
@@ -5985,14 +6386,21 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
 
   updatePlayButtonHud();
   updateAudioButtonHud();
+  if (!captureMode && !evalMode && state.clipId) {
+    persistDualPref(LAST_CLIP_STORAGE_KEY, state.clipId);
+  }
   const hasExplicitUrlPose = (
     qs.get('dx') !== null || qs.get('dy') !== null || qs.get('dz') !== null ||
     initialHx !== null || initialHy !== null || initialHz !== null ||
     qs.get('yaw') !== null || qs.get('pitch') !== null || qs.get('roll') !== null
   );
-  if (!captureMode && !hasExplicitUrlPose && poseController.source === 'manual' && isNonDefaultPlacement(state.placementPose)) {
+  const tuningRes = applyClipSceneTuningForPair(state.clipId, state.envId, {
+    preserveExplicitPose: hasExplicitUrlPose,
+    resetToSmartOnMiss: isClipSwitch,
+  });
+  if (!captureMode && !hasExplicitUrlPose && !isNonZeroHomePose(state.monoHomePose) && poseController.source === 'manual' && isNonDefaultPlacement(state.placementPose)) {
     alignManualCameraToPlacement();
-  } else if (initialHx === null && initialHy === null && initialHz === null) {
+  } else if (!tuningRes?.restored && initialHx === null && initialHy === null && initialHz === null) {
     setPose(state.physPose.dxM, state.physPose.dyM, state.physPose.dzM, false);
   }
   state.ready = true;
@@ -6240,7 +6648,21 @@ window.__MICRO6DOF_TEST__ = {
   },
   setPose: (dxM, dyM, dzM) => setPose(dxM, dyM, dzM, true),
   getPose,
-  setHeadPose: (opts) => setHeadPose(opts, true),
+  setHeadPose: (opts, extra = null) => {
+    const res = setHeadPose(opts, true);
+    if (extra && extra.saveAsHome) {
+      state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+      saveCurrentClipSceneTuning({ immediate: true });
+    }
+    return res;
+  },
+  getMonoHomePose: () => ({ ...state.monoHomePose }),
+  getClipSceneTuning: (clipId = state.clipId, envId = state.envId) => getSavedClipSceneTuning(clipId, envId),
+  resetCurrentClipSceneToSmartDefault: (opts = {}) => resetCurrentClipSceneToSmartDefault({ toast: false, ...opts }),
+  setDisplayOrientation: (mode, opts = {}) => applyDisplayOrientationMode(mode, { persist: opts.persist !== false, toast: false }),
+  getDisplayOrientation: () => state.orientationMode,
+  getLastWatchedState: () => ({ clipId: readSavedLastClipId(), envId: readSavedLastEnvId() }),
+  getSmartSceneMatch: () => (renderer?._lastSmartSceneMatch || null),
   getTrackingProfile: () => trackingProfile,
   getHeadPose,
   getSubjectCloseUpLimitM: () => (renderer ? renderer.getSubjectCloseUpLimitM() : null),
@@ -6556,9 +6978,16 @@ bindMicro6dofControls({
   },
   onLookDelta(dYawDeg, dPitchDeg) {
     poseController.addManualLookDelta(dYawDeg, dPitchDeg);
-    pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+    const snap = poseController.getManualPoseSnapshot();
+    state.monoHomePose = sanitizeHomePose(snap);
+    pushNativeV2InteractivePose(snap);
+    saveCurrentClipSceneTuning({ immediate: false });
     if (state.ready) renderCurrentFrame(false);
     updatePoseHud(true);
+  },
+  onLookEnd() {
+    state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+    saveCurrentClipSceneTuning({ immediate: true });
   },
   onReset() {
     recenterAll();
@@ -6944,7 +7373,16 @@ const bindElClick = (id, fn) => {
 bindElClick('btn-modal-drag-place', () => setDragPlaceMode(true));
 bindElClick('btn-placement-close', () => togglePlacementModal(false));
 bindElClick('btn-placement-align', () => recenterAll());
-bindElClick('btn-placement-reset', () => resetPlacementPose({ persist: true, alignManualView: state.viewMode !== 'sbs', toast: true }));
+bindElClick('btn-placement-reset', () => resetPlacementPose({ persist: true, alignManualView: false, toast: true }));
+bindElClick('btn-placement-smart-reset', () => resetCurrentClipSceneToSmartDefault({ toast: true }));
+bindElClick('btn-orientation-mode', () => cycleDisplayOrientationMode({ persist: true, toast: true }));
+for (const oriBtn of Array.from(document.querySelectorAll('.orient-mode-btn'))) {
+  oriBtn.addEventListener('click', () => {
+    const mode = oriBtn.dataset.orientationMode || 'landscape_right';
+    applyDisplayOrientationMode(mode, { persist: true, toast: true });
+  });
+}
+syncOrientationModeUi();
 
 bindElClick('btn-prev-clip', () => cycleLibraryClip(-1));
 bindElClick('btn-next-clip', () => cycleLibraryClip(1));
@@ -6983,9 +7421,10 @@ const bindPlacementSlider = (id, key) => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('input', () => {
+    // Never teleport/reset the user's camera when dragging placement sliders (Item #6 anti-chaos fix!)
     applyPlacementPose(
       { preset: 'custom', [key]: Number(el.value) },
-      { persist: true, alignManualView: state.viewMode !== 'sbs' && poseController.source === 'manual', toast: false }
+      { persist: true, alignManualView: false, toast: false }
     );
   });
 };
@@ -7595,6 +8034,8 @@ async function runIosSimSmoke() {
       if (renderer && poseController.displayMetrics) {
         renderer.setDisplayMetrics(poseController.displayMetrics);
       }
+      // Enforce persisted landscape orientation lock (default landscape_right: phone top LEFT, tail RIGHT)
+      applyDisplayOrientationMode(state.orientationMode, { persist: false, toast: false }).catch(() => {});
     }
     await probeNativeCapabilities();
     refreshLocalCacheStatus().catch(() => {});
@@ -7644,6 +8085,12 @@ async function runIosSimSmoke() {
       }, 4500);
     }
     let targetClip = initialClipParam;
+    if (!targetClip && !captureMode && !evalMode && clips.length > 0) {
+      const savedLastClip = readSavedLastClipId();
+      if (savedLastClip && clips.some((c) => (c.clip_id || c.id) === savedLastClip)) {
+        targetClip = savedLastClip;
+      }
+    }
     if (!targetClip && clips.length > 0) {
       targetClip = chooseInitialClipForDevice(clips);
     }

@@ -497,6 +497,28 @@ vec3 ldi3ApplyRoomAmbientTint(vec3 rgb, vec3 roomTint, float strength) {
   vec3 aOut = abs(linTint);
   return sgnOut * mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
 }
+
+// Smart clip-to-scene lighting, white-balance, exposure, shadow-floor & saturation harmony.
+// Exact no-op when harmonyParams.w <= 0.001.
+vec3 ldi3ApplyClipSceneHarmony(vec3 rgb, vec3 harmonyTint, vec4 harmonyParams) {
+  float strength = clamp(harmonyParams.w, 0.0, 1.0);
+  if (strength <= 0.001) return rgb;
+  vec3 sgn = sign(rgb);
+  vec3 a = abs(rgb);
+  vec3 lin = sgn * mix(a / 12.92, pow(max((a + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), a));
+  vec3 safeTint = dot(harmonyTint, harmonyTint) < 0.01 ? vec3(1.0) : clamp(harmonyTint, vec3(0.84), vec3(1.18));
+  float expGain = clamp(harmonyParams.x, 0.80, 1.25);
+  float shLift = clamp(harmonyParams.y, 0.0, 0.03);
+  float satScale = clamp(harmonyParams.z, 0.84, 1.15);
+  vec3 graded = lin * mix(vec3(1.0), safeTint, strength * 0.55) * mix(1.0, expGain, strength * 0.75);
+  float y = dot(max(graded, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+  graded = vec3(y) + (graded - vec3(y)) * mix(1.0, satScale, strength);
+  float shW = smoothstep(0.0002, 0.004, y) * (1.0 - smoothstep(0.0, 0.25, y));
+  graded += safeTint * (shLift * strength * shW);
+  vec3 sgnOut = sign(graded);
+  vec3 aOut = abs(graded);
+  return sgnOut * mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
+}
 `;
 
 export const LDI3_RECT_FRAGMENT_SHADER = `
@@ -541,6 +563,9 @@ uniform vec2 uHdrSceneRange;    // (sceneHi p96, sceneMid p50) linear luma ancho
 uniform vec4 uHdrTuning;        // (brightness, contrast, shadowLift, peakStrength) live user tuning
 uniform vec3 uRoomAmbientTint;  // Room chromaticity tint [1,1,1] for spatial video <-> room color harmony
 uniform float uRoomAmbientStrength; // 0.0 capture/dark, 0.06 framed real room, 0.14 bg-removed real room
+uniform vec3 uClipHarmonyTint;  // Per-(clip+scene) smart white-balance harmony tint
+uniform vec4 uClipHarmonyParams; // (exposureGain, shadowLift, satScale, strength)
+uniform int uVideoBgRemoved;    // 1 = VR background-removed mode -> DCT noise-floor crush & inward RGB decontam
 
 in vec2 vUv;
 in float vDepth;
@@ -607,7 +632,9 @@ void main() {
 
   float a = 1.0;
   vec2 fringeTang = vec2(0.0);
+  vec2 fringeInward = vec2(0.0);
   float fringeRgbAaW = 0.0;
+  float fringeDecontamW = 0.0;
   if (uOpaqueLayer == 0) {
     vec2 alphaUv = mapRectInset(vUv, uAlphaRect);
     float aRaw = texture(uTexture, alphaUv).r;
@@ -623,8 +650,9 @@ void main() {
       a = aRaw;
 
       if (uDebugCoverage == 0) {
-        if (aRaw < 0.020) discard;
-        if (aRaw < 0.97 && (aRaw < 0.18 || aFw > 0.0005)) {
+        float minAlphaDiscard = uVideoBgRemoved == 1 ? 0.065 : 0.020;
+        if (aRaw < minAlphaDiscard) discard;
+        if (aRaw < 0.97 && (aRaw < (uVideoBgRemoved == 1 ? 0.42 : 0.18) || aFw > 0.0005)) {
           vec2 texStep = 1.0 / max(uTexSize, vec2(64.0));
           vec2 aMin = uAlphaRect.xy + 0.5 * texStep;
           vec2 aMax = uAlphaRect.xy + uAlphaRect.zw - 0.5 * texStep;
@@ -633,14 +661,15 @@ void main() {
           float aU = texture(uTexture, clamp(alphaUv + vec2(0.0,  texStep.y), aMin, aMax)).r;
           float aD = texture(uTexture, clamp(alphaUv + vec2(0.0, -texStep.y), aMin, aMax)).r;
 
-          // Smooth C1 blend between low-alpha DCT dust suppressor (aRaw < 0.18) and contour-tangent AA (aRaw > 0.08):
-          // eliminates the hard seam/sparkle at a = 0.14 on slanted hair and clothing edges!
+          // Smooth C1 blend between low-alpha DCT dust suppressor and contour-tangent AA:
+          // in VR bg-removed mode, suppress stray 8x8 codec ringing blocks & disconnected background haze!
           float aClean = aRaw;
-          if (aRaw < 0.18) {
+          float lowCap = uVideoBgRemoved == 1 ? 0.36 : 0.18;
+          if (aRaw < lowCap) {
             float maxN1 = max(max(aL, aR), max(aU, aD));
             float avgN1 = 0.25 * (aL + aR + aU + aD);
             float support;
-            if (uMobileFastAA == 1) {
+            if (uMobileFastAA == 1 && uVideoBgRemoved == 0) {
               support = max(smoothstep(0.018, 0.052, avgN1), smoothstep(0.055, 0.14, maxN1));
             } else {
               vec2 ring3 = texStep * 3.0;
@@ -649,13 +678,38 @@ void main() {
               float rU = texture(uTexture, clamp(alphaUv + vec2(0.0,  ring3.y), aMin, aMax)).r;
               float rD = texture(uTexture, clamp(alphaUv + vec2(0.0, -ring3.y), aMin, aMax)).r;
               float maxN3 = max(max(rL, rR), max(rU, rD));
-              float sheetSupport = smoothstep(0.018, 0.052, avgN1);
-              float strandSupport = smoothstep(0.045, 0.11, maxN1) * smoothstep(0.08, 0.22, maxN3);
-              support = max(sheetSupport, strandSupport);
+              if (uVideoBgRemoved == 1) {
+                vec2 ring6 = texStep * 6.0;
+                float sL = texture(uTexture, clamp(alphaUv + vec2(-ring6.x, 0.0), aMin, aMax)).r;
+                float sR = texture(uTexture, clamp(alphaUv + vec2( ring6.x, 0.0), aMin, aMax)).r;
+                float sU = texture(uTexture, clamp(alphaUv + vec2(0.0,  ring6.y), aMin, aMax)).r;
+                float sD = texture(uTexture, clamp(alphaUv + vec2(0.0, -ring6.y), aMin, aMax)).r;
+                float maxN6 = max(max(sL, sR), max(sU, sD));
+                // Require genuine foreground solid core within 3-6px so isolated DCT shimmer blocks vanish completely
+                float coreSupport = max(smoothstep(0.28, 0.62, maxN3), smoothstep(0.55, 0.85, maxN6) * smoothstep(0.10, 0.28, maxN3));
+                float localSupport = smoothstep(0.06, 0.18, avgN1);
+                support = coreSupport * localSupport;
+              } else {
+                float sheetSupport = smoothstep(0.018, 0.052, avgN1);
+                float strandSupport = smoothstep(0.045, 0.11, maxN1) * smoothstep(0.08, 0.22, maxN3);
+                support = max(sheetSupport, strandSupport);
+              }
             }
-            float floorRamp = smoothstep(0.020, 0.048, aRaw);
-            float dustScale = mix(support * floorRamp, 1.0, smoothstep(0.10, 0.18, aRaw));
+            float floorRamp = uVideoBgRemoved == 1
+              ? smoothstep(0.065, 0.145, aRaw)
+              : smoothstep(0.020, 0.048, aRaw);
+            float dustScale = mix(support * floorRamp, 1.0, smoothstep(lowCap * 0.55, lowCap, aRaw));
             aClean = aRaw * dustScale;
+          }
+
+          // Compute inward foreground gradient for bg-removed fringe RGB decontamination
+          if (uVideoBgRemoved == 1 && aRaw < 0.88) {
+            vec2 gradIn = vec2(aR - aL, aU - aD);
+            float gl = length(gradIn);
+            if (gl > 0.04) {
+              fringeInward = gradIn / gl;
+              fringeDecontamW = (1.0 - smoothstep(0.22, 0.86, aRaw)) * 0.72;
+            }
           }
 
           a = aClean;
@@ -770,6 +824,15 @@ void main() {
 
   vec2 rgbUv = mapRectInset(vUv, uRgbRect);
   vec3 rgb = texture(uTexture, rgbUv).rgb;
+  // Inward foreground RGB decontamination in VR background-removed mode (eliminates dark/colored BG edge halo!)
+  if (fringeDecontamW > 0.01) {
+    vec2 pxD = 1.0 / max(uTexSize, vec2(64.0));
+    vec2 rMinD = uRgbRect.xy + 0.5 * pxD;
+    vec2 rMaxD = uRgbRect.xy + uRgbRect.zw - 0.5 * pxD;
+    vec3 inA = texture(uTexture, clamp(rgbUv + fringeInward * pxD * 1.8, rMinD, rMaxD)).rgb;
+    vec3 inB = texture(uTexture, clamp(rgbUv + fringeInward * pxD * 3.2, rMinD, rMaxD)).rgb;
+    rgb = mix(rgb, 0.60 * inA + 0.40 * inB, fringeDecontamW);
+  }
   // Contour-tangent RGB anti-aliasing strictly on semi-transparent silhouette fringe (0% interior blur!)
   if (fringeRgbAaW > 0.005) {
     vec2 pxR = 1.0 / max(uTexSize, vec2(64.0));
@@ -798,6 +861,7 @@ void main() {
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
   rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
+  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams);
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {
@@ -889,6 +953,9 @@ uniform vec2 uHdrSceneRange;
 uniform vec4 uHdrTuning;
 uniform vec3 uRoomAmbientTint;
 uniform float uRoomAmbientStrength;
+uniform vec3 uClipHarmonyTint;
+uniform vec4 uClipHarmonyParams;
+uniform int uVideoBgRemoved;
 
 in vec2 vUv;
 in float vDepth;
@@ -1022,6 +1089,7 @@ void main() {
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
   rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
+  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams);
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {

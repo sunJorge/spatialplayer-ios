@@ -72,6 +72,9 @@ function sanitizeRealScaleOptics(raw) {
   const recommended_window_dist_m = optionalClampedNum(raw.recommended_window_dist_m, 1.05, 2.00);
   const recommended_window_scale = optionalClampedNum(raw.recommended_window_scale, 0.72, 1.25);
   const source_fov_y_deg = optionalClampedNum(raw.source_fov_y_deg, 15.0, 120.0);
+  const estimated_subject_height_m = optionalClampedNum(raw.estimated_subject_height_m, 0.30, 2.40);
+  const target_frame_height_m = optionalClampedNum(raw.target_frame_height_m, 0.45, 2.40);
+  const recommended_depth_m = optionalClampedNum(raw.recommended_depth_m, 0.80, 2.50);
   const schemaStr = typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : null;
   const hasAny = Boolean(
     framing_kind
@@ -82,6 +85,8 @@ function sanitizeRealScaleOptics(raw) {
     || recommended_window_dist_m !== null
     || recommended_window_scale !== null
     || source_fov_y_deg !== null
+    || estimated_subject_height_m !== null
+    || target_frame_height_m !== null
   );
   if (!hasAny) return null;
   return {
@@ -94,6 +99,44 @@ function sanitizeRealScaleOptics(raw) {
     recommended_window_dist_m,
     recommended_window_scale,
     source_fov_y_deg,
+    estimated_subject_height_m,
+    target_frame_height_m,
+    recommended_depth_m,
+  };
+}
+
+function sanitizeSceneLighting(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const parseVec3 = (arr, lo, hi) => {
+    if (!Array.isArray(arr) || arr.length < 3) return null;
+    const out = [0, 1, 2].map((i) => optionalClampedNum(arr[i], lo, hi));
+    return out.every((v) => v !== null) ? out : null;
+  };
+  const mean_rgb_lin = parseVec3(raw.mean_rgb_lin, 0.0, 2.0);
+  const fg_mean_rgb_lin = parseVec3(raw.fg_mean_rgb_lin, 0.0, 2.0);
+  const tint_rgb = parseVec3(raw.tint_rgb, 0.5, 1.8);
+  const key_light_dir = parseVec3(raw.key_light_dir, -1.0, 1.0);
+  const mean_luma_lin = optionalClampedNum(raw.mean_luma_lin, 0.005, 2.0);
+  const fg_mean_luma_lin = optionalClampedNum(raw.fg_mean_luma_lin, 0.005, 2.0);
+  const color_temp_k = optionalClampedNum(raw.color_temp_k, 2200.0, 12000.0);
+  const saturation = optionalClampedNum(raw.saturation, 0.0, 1.0);
+  const contrast_ratio = optionalClampedNum(raw.contrast_ratio, 1.0, 20.0);
+  const hasAny = Boolean(
+    mean_rgb_lin || fg_mean_rgb_lin || tint_rgb || mean_luma_lin !== null || color_temp_k !== null
+  );
+  if (!hasAny) return null;
+  return {
+    schema: typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : 'scene_lighting/1',
+    mean_rgb_lin,
+    fg_mean_rgb_lin,
+    tint_rgb,
+    key_light_dir,
+    mean_luma_lin,
+    fg_mean_luma_lin,
+    color_temp_k,
+    saturation,
+    contrast_ratio,
+    daylight: typeof raw.daylight === 'boolean' ? raw.daylight : (mean_luma_lin === null ? true : mean_luma_lin >= 0.14),
   };
 }
 
@@ -316,6 +359,7 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
     shots: Array.isArray(rawMeta.shots) ? rawMeta.shots : null,
     renditions: Array.isArray(rawMeta.renditions) ? rawMeta.renditions : null,
     hdr_stats: sanitizeHdrStats(rawMeta.hdr_stats),
+    scene_lighting: sanitizeSceneLighting(rawMeta.scene_lighting),
     real_scale_optics: sanitizeRealScaleOptics(rawMeta.real_scale_optics),
   };
 }
@@ -765,8 +809,171 @@ export function computeRealRoomScaleAdjust(
 }
 
 /**
+ * Smart clip + spatial-scene co-matching (scale, depth, grounding & lighting/color harmony).
+ * Guarantees:
+ *   1. Physical subject height matches real room architecture & furniture (close-up portraits stay
+ *      head/shoulders scale instead of towering 1.6m tall; full-body clips stand ~1.58m on floor).
+ *   2. Default depth respects the room's true front wall (`frontWallDistM - 0.22m`) so subjects
+ *      never spawn behind glass walls or outside the room.
+ *   3. Returns a gentle, skin-safe lighting/color harmony vector adapting clip white-balance,
+ *      exposure, saturation, and shadow floor toward the selected spatial scene.
+ */
+export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
+  const winW = positiveFiniteOr(clipMeta?.winSpec?.winW ?? clipMeta?.src_width, 576);
+  const winH = positiveFiniteOr(clipMeta?.winSpec?.winH ?? clipMeta?.src_height, 1024);
+  const aspect = Math.max(0.25, Math.min(4.0, winW / winH));
+  const isRealRoom = Boolean(roomMeta?.isRealRoom);
+  const videoBgRemoved = Boolean(opts.videoBgRemoved);
+  const hdrActive = Boolean(opts.hdrActive);
+
+  const rm = roomMeta?.roomMetrics || {};
+  const floorY = Number.isFinite(Number(rm.floorY ?? roomMeta?.floorY)) ? Number(rm.floorY ?? roomMeta.floorY) : -1.35;
+  const ceilY = Number.isFinite(Number(rm.ceilY ?? roomMeta?.ceilY)) ? Number(rm.ceilY ?? roomMeta.ceilY) : 1.65;
+  const roomHeightM = clampNum(positiveFiniteOr(rm.roomHeightM, ceilY - floorY), 2.1, 6.0);
+  const frontWallDistM = positiveFiniteOr(rm.frontWallDistM, isRealRoom ? 2.4 : 6.0);
+  const leftWallM = positiveFiniteOr(rm.leftWallDistM, 2.2);
+  const rightWallM = positiveFiniteOr(rm.rightWallDistM, 2.2);
+  const roomSpanW = leftWallM + rightWallM;
+  const isOutdoor = Boolean(rm.isOutdoor);
+  const safeStageDistM = positiveFiniteOr(rm.safeStageDistM, isRealRoom ? 1.56 : 1.48);
+
+  const rso = sanitizeRealScaleOptics(clipMeta?.real_scale_optics);
+  const framingKind = rso?.framing_kind || (aspect < 0.85 ? 'medium_body' : 'wide_scene');
+  const subHFrac = Number.isFinite(rso?.subject_height_fraction) && rso.subject_height_fraction > 0.05
+    ? rso.subject_height_fraction
+    : (framingKind === 'portrait_closeup' ? 0.72 : (framingKind === 'full_body' ? 0.82 : 0.68));
+
+  // 1. Real-world physical frame height (meters) — CONSTANT regardless of user depth/distance slider!
+  let baseFrameH;
+  if (Number.isFinite(rso?.target_frame_height_m) && rso.target_frame_height_m > 0.35) {
+    baseFrameH = rso.target_frame_height_m;
+  } else if (framingKind === 'portrait_closeup') {
+    baseFrameH = 0.86;
+  } else if (framingKind === 'full_body') {
+    baseFrameH = 1.60;
+  } else if (framingKind === 'medium_body') {
+    baseFrameH = 1.24;
+  } else {
+    baseFrameH = aspect >= 1.0 ? 1.12 : 1.32;
+  }
+
+  // Respect room ceiling & wall-width envelope so a person/window NEVER dwarfs furniture
+  const maxHeightForRoom = isRealRoom && !isOutdoor
+    ? clampNum(roomHeightM * 0.64, 1.35, 1.80)
+    : 1.85;
+  const maxWidthForRoom = isRealRoom && !isOutdoor
+    ? clampNum(roomSpanW * 0.56, 1.45, 2.15)
+    : 2.35;
+  let physicalHeightM = clampNum(baseFrameH, 0.68, maxHeightForRoom);
+  let physicalWidthM = physicalHeightM * aspect;
+  if (physicalWidthM > maxWidthForRoom) {
+    physicalWidthM = maxWidthForRoom;
+    physicalHeightM = physicalWidthM / aspect;
+  }
+
+  // 2. Smart default distance inside the room (strictly in front of indoor front wall!)
+  const clipPrefDist = positiveFiniteOr(
+    rso?.recommended_depth_m ?? rso?.recommended_window_dist_m,
+    positiveFiniteOr(clipMeta?.vision_window?.window_dist_m, 1.48)
+  );
+  const indoorMaxDist = (!isOutdoor && isRealRoom)
+    ? clampNum(frontWallDistM - 0.20, 0.96, 2.25)
+    : 2.20;
+  const targetStageDist = isRealRoom
+    ? Math.min(safeStageDistM, indoorMaxDist)
+    : clipPrefDist;
+  // Blend clip preference with room stage depth while staying strictly inside the room
+  const smartDistM = clampNum(
+    isRealRoom ? Math.min(indoorMaxDist, 0.45 * clipPrefDist + 0.55 * targetStageDist) : clipPrefDist,
+    0.92,
+    2.25
+  );
+
+  // 3. Natural vertical grounding inside the room
+  let baseYOffsetM = 0.0;
+  if (isRealRoom && videoBgRemoved) {
+    if (framingKind === 'portrait_closeup') {
+      // Head/shoulders bust sits naturally at seated/standing eye level instead of sinking into floor
+      baseYOffsetM = -0.06;
+    } else {
+      // Ground feet/bottom of bbox near floorY (+0.04m cushion)
+      const bottomNorm = Array.isArray(rso?.subject_bbox_norm) ? rso.subject_bbox_norm[3] : 0.98;
+      const footLocalY = (0.5 - clampNum(bottomNorm, 0.65, 1.0)) * physicalHeightM;
+      baseYOffsetM = clampNum(floorY - footLocalY + 0.04, -0.58, -0.04);
+    }
+  } else if (isRealRoom) {
+    baseYOffsetM = aspect < 0.85 ? -0.06 : 0.0;
+  }
+
+  // 4. Smart clip-to-scene lighting, white-balance & color harmony
+  const roomLight = roomMeta?.lighting || {};
+  const clipLight = sanitizeSceneLighting(clipMeta?.scene_lighting);
+  const clipHdrP50 = optionalClampedNum(clipMeta?.hdr_stats?.p50_lin, 0.03, 0.65);
+
+  const roomAmb = Array.isArray(roomLight.ambientRgb) && roomLight.ambientRgb.length >= 3
+    ? roomLight.ambientRgb.map((v) => clampNum(Number(v) || 1.0, 0.72, 1.32))
+    : [1.0, 1.0, 1.0];
+  const clipTint = Array.isArray(clipLight?.tint_rgb) && clipLight.tint_rgb.length >= 3
+    ? clipLight.tint_rgb.map((v) => clampNum(Number(v) || 1.0, 0.72, 1.32))
+    : [1.0, 1.0, 1.0];
+
+  // Adapt white balance smoothly toward the room without over-tinting skin tones
+  const adaptWb = isRealRoom ? (videoBgRemoved ? 0.36 : 0.24) : 0.10;
+  const rawTint = [0, 1, 2].map((i) => {
+    const ratio = roomAmb[i] / Math.max(0.55, clipTint[i]);
+    const blended = 1.0 + (ratio - 1.0) * adaptWb;
+    return clampNum(blended, 0.88, 1.12);
+  });
+  const tintMean = (rawTint[0] + rawTint[1] + rawTint[2]) / 3.0;
+  const tintRgb = rawTint.map((v) => Number((v / Math.max(0.5, tintMean)).toFixed(4)));
+
+  const roomLuma = clampNum(Number(roomLight.meanLumaLin) || (isRealRoom ? 0.32 : 0.14), 0.06, 0.65);
+  const clipLuma = clampNum(
+    Number(clipLight?.fg_mean_luma_lin ?? clipLight?.mean_luma_lin ?? clipHdrP50) || 0.22,
+    0.04,
+    0.75
+  );
+  let exposureGain = 1.0;
+  if (isRealRoom && !hdrActive) {
+    const lumaRatio = roomLuma / Math.max(0.05, clipLuma);
+    exposureGain = clampNum(Math.pow(lumaRatio, videoBgRemoved ? 0.22 : 0.15), 0.86, 1.16);
+  }
+  const shadowLift = (isRealRoom && roomLight.daylight !== false && !hdrActive)
+    ? clampNum((roomLuma - 0.14) * (videoBgRemoved ? 0.045 : 0.022), 0.0, 0.020)
+    : 0.0;
+  const roomSat = clampNum(Number(roomLight.saturation) || 0.22, 0.05, 0.70);
+  const clipSat = clampNum(Number(clipLight?.saturation) || 0.26, 0.05, 0.80);
+  const satScale = isRealRoom
+    ? clampNum(1.0 + (roomSat - clipSat) * (videoBgRemoved ? 0.22 : 0.14), 0.90, 1.08)
+    : 1.0;
+  const strength = isRealRoom ? (videoBgRemoved ? 0.72 : 0.45) : 0.14;
+
+  return {
+    framingKind,
+    subHFrac,
+    aspect,
+    physicalWidthM: Number(physicalWidthM.toFixed(4)),
+    physicalHeightM: Number(physicalHeightM.toFixed(4)),
+    smartDistM: Number(smartDistM.toFixed(4)),
+    baseYOffsetM: Number(baseYOffsetM.toFixed(4)),
+    defaultScale: 1.0,
+    lightingHarmony: {
+      tintRgb,
+      exposureGain: Number(exposureGain.toFixed(4)),
+      shadowLift: Number(shadowLift.toFixed(4)),
+      satScale: Number(satScale.toFixed(4)),
+      strength: Number(strength.toFixed(3)),
+    },
+  };
+}
+
+/**
  * Computes physical world-space dimensions (meters) of the floating Apple Vision Spatial Window
  * anchored inside the 3D 6DoF virtual environment.
+ *
+ * When `opts.physicalHeightM` (> 0) or `opts.lockPhysicalScale` is set, the window's world size in meters
+ * stays CONSTANT as `windowDistM` / `offsetZ` changes — guaranteeing true real-world perspective
+ * (moving the subject farther away naturally makes them look smaller instead of inflating them into giants).
  */
 export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
   const winWpx = positiveFiniteOr(winSpec?.winW, 576);
@@ -790,13 +997,12 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
   }
 
   const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 1.40);
-  const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.40);
   const adjDistM = (realRoomAdj?.active && Number.isFinite(realRoomAdj.windowDistM))
     ? realRoomAdj.windowDistM
     : opts.windowDistM;
   const winDistM = clampNum(positiveFiniteOr(adjDistM, baseWinDistM), 0.65, 2.50);
   const metaScale = positiveFiniteOr(visionWindow?.window_scale, 1.0);
-  const scale = clampNum(positiveFiniteOr(opts.windowScale, metaScale), 0.60, 2.00);
+  const scale = clampNum(positiveFiniteOr(opts.windowScale, metaScale), 0.45, 2.00);
   const immersiveTheater = Boolean(opts.immersiveTheater);
   const defaultLongDeg = immersiveTheater
     ? (aspect >= 1.2 ? 62.0 : 52.0)
@@ -807,12 +1013,20 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
     : opts.longEdgeDeg;
   const longEdgeDeg = clampNum(positiveFiniteOr(adjLongDeg, metaLongDeg), 20.0, 88.0);
 
-  // Anchor physical portal dimensions to ACTUAL `winDistM` (never hardcoded 1.30m!) so closer
-  // windows stay naturally proportioned (~77deg H-FOV) instead of exploding into 107deg billboards
-  // that cause 3x Z-axis pancake crushing and extreme wide-angle shoulder stretching.
-  const longEdgeM = 2.0 * winDistM * Math.tan((longEdgeDeg * 0.5 * Math.PI) / 180.0) * scale;
-  const widthM = aspect >= 1.0 ? longEdgeM : longEdgeM * aspect;
-  const heightM = aspect >= 1.0 ? longEdgeM / aspect : longEdgeM;
+  let widthM;
+  let heightM;
+  if (Number.isFinite(Number(opts.physicalHeightM)) && Number(opts.physicalHeightM) > 0.25) {
+    // True constant-meter physical sizing (depth-invariant so moving far away obeys real perspective!)
+    heightM = clampNum(Number(opts.physicalHeightM) * scale, 0.32, 2.40);
+    widthM = heightM * aspect;
+  } else {
+    const sizeDistM = opts.lockPhysicalScale
+      ? clampNum(positiveFiniteOr(opts.referenceDistM, baseWinDistM), 0.85, 2.00)
+      : winDistM;
+    const longEdgeM = 2.0 * sizeDistM * Math.tan((longEdgeDeg * 0.5 * Math.PI) / 180.0) * scale;
+    widthM = aspect >= 1.0 ? longEdgeM : longEdgeM * aspect;
+    heightM = aspect >= 1.0 ? longEdgeM / aspect : longEdgeM;
+  }
   const minDimM = Math.min(widthM, heightM);
 
   const cornerRatio = clampNum(

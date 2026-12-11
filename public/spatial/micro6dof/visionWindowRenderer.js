@@ -24,6 +24,7 @@ import {
   computeNearFieldCushion,
   computePercivalComfortIpd,
   computeRealRoomScaleAdjust,
+  computeSmartClipSceneMatch,
   computeStereoCandB2Pose,
   computeViewingEnvelope,
   computeWindowWorldMetrics,
@@ -32,7 +33,7 @@ import {
   resolveShotAtTime,
   tanhSoftLimit,
 } from './poseEnvelope.js';
-import { VisionSpatialEnvironment, normalizeSpatialEnvId, isReal6DofRoomId, getRoomAmbientTint } from './visionSpatialEnv.js';
+import { VisionSpatialEnvironment, normalizeSpatialEnvId, isReal6DofRoomId, getRoomAmbientTint, getRoomMetadata } from './visionSpatialEnv.js';
 import { computeOpticalLensShiftLeft } from './sixDofPoseController.js';
 import {
   DEFAULT_VR_CALIB,
@@ -2817,6 +2818,22 @@ export class VisionWindowRenderer {
     const inRealRoom = isDaylight && !this.captureMode && !this.immersiveTheater;
     const strength = inRealRoom ? (this._videoBgRemoved ? 0.14 : 0.06) : 0.0;
 
+    // Smart clip-to-scene lighting, white-balance, exposure & saturation harmony
+    const roomMeta = getRoomMetadata(envId);
+    const smart = this.meta
+      ? computeSmartClipSceneMatch(this.meta, roomMeta, {
+          videoBgRemoved: Boolean(this._videoBgRemoved),
+          hdrActive: (this._hdrRenderMode || 0) > 0,
+        })
+      : null;
+    this._lastSmartSceneMatch = smart;
+    const lh = smart?.lightingHarmony;
+    const hTint = (inRealRoom && lh?.tintRgb) ? lh.tintRgb : [1.0, 1.0, 1.0];
+    const hExp = (inRealRoom && Number.isFinite(lh?.exposureGain)) ? lh.exposureGain : 1.0;
+    const hSh = (inRealRoom && Number.isFinite(lh?.shadowLift)) ? lh.shadowLift : 0.0;
+    const hSat = (inRealRoom && Number.isFinite(lh?.satScale)) ? lh.satScale : 1.0;
+    const hStr = (inRealRoom && Number.isFinite(lh?.strength)) ? lh.strength : 0.0;
+
     const applyMat = (mat) => {
       const u = mat?.uniforms;
       if (!u) return;
@@ -2829,6 +2846,16 @@ export class VisionWindowRenderer {
         u.uRoomAmbientStrength = { value: strength };
       } else {
         u.uRoomAmbientStrength.value = strength;
+      }
+      if (!u.uClipHarmonyTint) {
+        u.uClipHarmonyTint = { value: new THREE.Vector3(hTint[0], hTint[1], hTint[2]) };
+      } else {
+        u.uClipHarmonyTint.value.set(hTint[0], hTint[1], hTint[2]);
+      }
+      if (!u.uClipHarmonyParams) {
+        u.uClipHarmonyParams = { value: new THREE.Vector4(hExp, hSh, hSat, hStr) };
+      } else {
+        u.uClipHarmonyParams.value.set(hExp, hSh, hSat, hStr);
       }
     };
     const mats = this.ldiMesh.materials;
@@ -3218,6 +3245,25 @@ export class VisionWindowRenderer {
     const humanLongEdgeDeg = (humanScaleAdj.active && Number.isFinite(humanScaleAdj.longEdgeDeg))
       ? humanScaleAdj.longEdgeDeg
       : undefined;
+    const roomMeta = getRoomMetadata(this.spatialEnv.envId);
+    const smartMatch = computeSmartClipSceneMatch(this.meta, roomMeta, {
+      videoBgRemoved: Boolean(this._videoBgRemoved),
+      hdrActive: (this._hdrRenderMode || 0) > 0,
+    });
+    this._lastSmartSceneMatch = smartMatch;
+
+    // Lock real-world physical dimensions in meters (independent of distance slider / offsetZ!)
+    // so placing the subject farther away obeys true perspective instead of inflating into a giant!
+    // Apply smart room-furniture physical height on indoor architectural rooms OR any clip with real_scale_optics.
+    const isIndoorArchRoom = inRealRoom && !roomMeta?.roomMetrics?.isOutdoor;
+    const useSmartPhysicalH = inRealRoom && !effImmersive && !this.captureMode
+      && (isIndoorArchRoom || Boolean(cooptOptics?.hasRealScaleOptics));
+    const refDistForLock = Number.isFinite(cooptOptics?.recommendedWindowDistM)
+      ? cooptOptics.recommendedWindowDistM
+      : ((scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
+          ? scaleAdj.windowDistM
+          : (Number.isFinite(this.meta.vision_window?.window_dist_m) ? this.meta.vision_window.window_dist_m : 1.40));
+
     // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
     // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
     this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
@@ -3226,6 +3272,9 @@ export class VisionWindowRenderer {
       longEdgeDeg: humanLongEdgeDeg,
       featherOverride: this.featherOverride,
       immersiveTheater: false,
+      physicalHeightM: useSmartPhysicalH ? smartMatch.physicalHeightM : undefined,
+      lockPhysicalScale: !this.captureMode,
+      referenceDistM: refDistForLock,
     });
 
     const inRealRoomImmersive = inRealRoom && effImmersive && !userCustomDist && !userCustomScale;
@@ -3242,6 +3291,9 @@ export class VisionWindowRenderer {
       longEdgeDeg: finalLongEdgeDeg,
       featherOverride: this.featherOverride,
       immersiveTheater: effImmersive,
+      physicalHeightM: useSmartPhysicalH ? smartMatch.physicalHeightM : undefined,
+      lockPhysicalScale: !effImmersive && !this.captureMode,
+      referenceDistM: refDistForLock,
     });
     this.winMetrics = m;
 
@@ -4616,6 +4668,9 @@ export class VisionWindowRenderer {
     );
 
     this._eyePosScratch.set(exWorld, eyWorld, ezWorld);
+    if (this.spatialEnv && typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+      this.spatialEnv.applyRoomShellComfortOffset(this._eyePosScratch);
+    }
     this.worldCamera.position.copy(this._eyePosScratch);
     this.worldCamera.quaternion.copy(this._headQuatScratch);
     this.worldCamera.updateMatrixWorld(true);

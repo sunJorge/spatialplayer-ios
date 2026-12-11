@@ -85,6 +85,7 @@
         <button id="btn-immersive" class="pill-btn cta-immersive-btn" type="button" aria-pressed="false" title="切换 Apple Vision 无框空间 / 悬浮窗 (F)">无框空间</button>
         <button id="btn-box-frame" class="pill-btn" type="button" aria-pressed="false" title="开关 Apple Vision 悬浮玻璃边框 (B)">玻璃框</button>
         <button id="btn-replay" class="pill-btn" type="button" aria-pressed="false" title="6DoF 轨迹演示回放">6DoF演示</button>
+        <button id="btn-orientation-mode" class="pill-btn" type="button" title="锁定横屏方向：默认手机顶部在左、尾部在右；特殊情况可反转">横屏: 顶左(锁定)</button>
         <button id="btn-server-cfg" class="pill-btn" type="button" title="App 远程服务器地址配置">服务器</button>
       </div>
       <div class="hud-row mono-nudge-row" aria-label="视角位置微调（短按步进，长按无级连续移动）">
@@ -238,6 +239,14 @@
         <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="flatten" aria-pressed="false">压平（旧）</button>
       </div>
     </div>
+    <div class="calib-row">
+      <span>横屏方向锁定 <em id="calib-orient-val">顶左尾右(默认)</em></span>
+      <div class="preset-chip-row">
+        <button class="pill-btn orient-mode-btn is-active" type="button" data-orientation-mode="landscape_right" aria-pressed="true">顶左尾右(锁定)</button>
+        <button class="pill-btn orient-mode-btn" type="button" data-orientation-mode="landscape_left" aria-pressed="false">顶右尾左(反转)</button>
+        <button class="pill-btn orient-mode-btn" type="button" data-orientation-mode="auto" aria-pressed="false">自动旋转</button>
+      </div>
+    </div>
     <div class="modal-footer">
       <button id="btn-calib-reset" class="pill-btn" type="button">恢复默认</button>
     </div>
@@ -378,8 +387,9 @@
     </div>
 
     <div class="modal-footer">
-      <button id="btn-placement-align" class="pill-btn cta-vr-btn" type="button">◎ 当前视角居中</button>
+      <button id="btn-placement-align" class="pill-btn cta-vr-btn" type="button">◎ 居中(保留调校)</button>
       <button id="btn-placement-reset" class="pill-btn" type="button">↺ 本体位恢复竖立</button>
+      <button id="btn-placement-smart-reset" class="pill-btn" type="button" title="重置当前作品+场景的坐标与摆放到智能默认">↺ 恢复智能默认</button>
     </div>
   </section>
 

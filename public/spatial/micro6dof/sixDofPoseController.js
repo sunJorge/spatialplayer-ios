@@ -2986,7 +2986,13 @@ export class SixDofPoseController {
     };
   }
 
-  recenter({ lieDown = null, postureMode = null, anchorYawRad = null, anchorPitchRad = null } = {}) {
+  recenter({
+    lieDown = null,
+    postureMode = null,
+    anchorYawRad = null,
+    anchorPitchRad = null,
+    preserveManualOffset = false,
+  } = {}) {
     if (postureMode !== null && postureMode !== undefined) {
       this.postureMode = normalizePostureMode(postureMode, 'upright');
       this._lieDownRecenter = this.postureMode !== 'upright';
@@ -3023,14 +3029,16 @@ export class SixDofPoseController {
       return quatNormalize(out, out);
     };
 
-    this._manualPos[0] = 0;
-    this._manualPos[1] = 0;
-    this._manualPos[2] = 0;
-    this._manualYawDeg = 0;
-    this._manualPitchDeg = 0;
-    this._manualRollDeg = 0;
-    quatIdentity(this._manualQuat);
-    this._manualQuatOverride = false;
+    if (!preserveManualOffset) {
+      this._manualPos[0] = 0;
+      this._manualPos[1] = 0;
+      this._manualPos[2] = 0;
+      this._manualYawDeg = 0;
+      this._manualPitchDeg = 0;
+      this._manualRollDeg = 0;
+      quatIdentity(this._manualQuat);
+      this._manualQuatOverride = false;
+    }
 
     const isExplicitPostureChange = postureMode !== null && postureMode !== undefined;
     const isFullPostureSwitch = isExplicitPostureChange && this.postureMode !== 'upright';
@@ -3139,16 +3147,18 @@ export class SixDofPoseController {
    * Full tracking reset across manual, WebGyro, and Native 6DoF/3DoF state.
    * Called on clip switches, mode switches, or explicit recenter/re-anchor actions.
    */
-  resetTracking({ reason = 'recenter', mode = null } = {}) {
+  resetTracking({ reason = 'recenter', mode = null, preserveManualOffset = false } = {}) {
     const isClipOrModeReset = reason === 'loadClip' || reason === 'modeSwitch' || reason === 'stopNative';
-    this._manualPos[0] = 0;
-    this._manualPos[1] = 0;
-    this._manualPos[2] = 0;
-    this._manualYawDeg = 0;
-    this._manualPitchDeg = 0;
-    this._manualRollDeg = 0;
-    quatIdentity(this._manualQuat);
-    this._manualQuatOverride = false;
+    if (!preserveManualOffset) {
+      this._manualPos[0] = 0;
+      this._manualPos[1] = 0;
+      this._manualPos[2] = 0;
+      this._manualYawDeg = 0;
+      this._manualPitchDeg = 0;
+      this._manualRollDeg = 0;
+      quatIdentity(this._manualQuat);
+      this._manualQuatOverride = false;
+    }
     this._hasWebOrigin = false;
     quatIdentity(this._qWebHead);
     this._webNeckPos.fill(0);
@@ -3450,9 +3460,20 @@ export class SixDofPoseController {
         outZ = outZ < 0 ? -softCap(-outZ, this._tetherMaxZNear, 0.94) : softCap(outZ, this._tetherMaxZFar, 0.80);
       }
 
-      out.pos[0] = outX + this._manualPos[0];
+      // Rotate live sensor displacement by tuned horizontal yaw so walking aligns with user's facing angle!
+      let rotX = outX;
+      let rotZ = outZ;
+      if (!this._manualQuatOverride && Math.abs(this._manualYawDeg) > 1e-4) {
+        const yr = this._manualYawDeg * DEG2RAD;
+        const cy = Math.cos(yr);
+        const sy = Math.sin(yr);
+        rotX = cy * outX + sy * outZ;
+        rotZ = -sy * outX + cy * outZ;
+      }
+
+      out.pos[0] = rotX + this._manualPos[0];
       out.pos[1] = outY + this._manualPos[1];
-      let combZ = outZ + this._manualPos[2];
+      let combZ = rotZ + this._manualPos[2];
       if (this._workspaceTether && this.source === 'native' && combZ < -this._tetherMaxZNear) {
         combZ = -this._tetherMaxZNear;
       }

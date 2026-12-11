@@ -12,7 +12,45 @@ import Capacitor
 @objc(SpatialBridgeViewController)
 public class SpatialBridgeViewController: CAPBridgeViewController {
 
+    public static let orientationModeDefaultsKey = "spatial_display_orientation_mode_v1"
+
+    public static func normalizeOrientationMode(_ raw: String?) -> String {
+        let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch s {
+        case "landscape_left", "left", "flipped", "reverse", "reversed":
+            return "landscape_left"
+        case "auto", "both", "free", "unlocked":
+            return "auto"
+        default:
+            // Default: phone top/notch on LEFT, phone tail/charging port on RIGHT (UIInterfaceOrientation.landscapeRight)
+            return "landscape_right"
+        }
+    }
+
+    public static var lockedOrientationMode: String {
+        get {
+            return normalizeOrientationMode(UserDefaults.standard.string(forKey: orientationModeDefaultsKey))
+        }
+        set {
+            let norm = normalizeOrientationMode(newValue)
+            UserDefaults.standard.set(norm, forKey: orientationModeDefaultsKey)
+        }
+    }
+
+    public static var lockedOrientationMask: UIInterfaceOrientationMask {
+        switch lockedOrientationMode {
+        case "landscape_left":
+            return .landscapeLeft
+        case "auto":
+            return .landscape
+        default:
+            return .landscapeRight
+        }
+    }
+
     private var immersiveEnabled: Bool = true
+    private var isProgrammaticOrientationUpdate: Bool = false
+    private var lastSyncedInterfaceOrientation: UIInterfaceOrientation = .unknown
     private var pendingGameLoopQuery: String? = nil
     public private(set) var hdrMetalView: SpatialHdrMetalView?
     public private(set) var posePlugin: SpatialPosePlugin?
@@ -39,10 +77,29 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         wv.superview?.backgroundColor = .black
     }
 
+    public func syncHdrMetalViewGeometry() {
+        guard let mv = hdrMetalView, let wv = webView, let host = wv.superview, mv.superview === host else { return }
+        // CRITICAL: On UIKit orientation changes, rootViewController.view (=== webView in Capacitor 8)
+        // carries a non-identity rotation transform + landscape bounds + window center.
+        // Setting `mv.frame = wv.frame` when `transform != .identity` produces corrupted Metal bounds/rotation!
+        // Sync explicit transform + bounds + center so Metal & WebView stay 100% locked together!
+        mv.autoresizingMask = []
+        if mv.transform != wv.transform {
+            mv.transform = wv.transform
+        }
+        if mv.bounds != wv.bounds {
+            mv.bounds = wv.bounds
+        }
+        if mv.center != wv.center {
+            mv.center = wv.center
+        }
+        mv.resumeDisplayLinkIfNeeded()
+    }
+
     @discardableResult
     public func ensureHdrMetalViewMounted() -> SpatialHdrMetalView? {
         if hdrMetalView == nil {
-            hdrMetalView = SpatialHdrMetalView(frame: webView?.frame ?? UIScreen.main.bounds)
+            hdrMetalView = SpatialHdrMetalView(frame: webView?.bounds ?? UIScreen.main.bounds)
         }
         guard let mv = hdrMetalView, let wv = webView else { return hdrMetalView }
         // CRITICAL: In Capacitor 8, `self.view === self.webView`.
@@ -51,8 +108,6 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         guard let host = wv.superview, host !== wv else { return mv }
         if mv.superview !== host {
             mv.removeFromSuperview()
-            mv.frame = wv.frame
-            mv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             host.insertSubview(mv, belowSubview: wv)
         } else {
             let mvIdx = host.subviews.firstIndex(of: mv) ?? Int.max
@@ -60,25 +115,45 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
             if mvIdx > wvIdx {
                 host.insertSubview(mv, belowSubview: wv)
             }
-            if mv.frame != wv.frame {
-                mv.frame = wv.frame
-            }
         }
+        syncHdrMetalViewGeometry()
         return mv
     }
 
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         _ = ensureHdrMetalViewMounted()
+        requestLockedOrientationGeometryIfNeeded()
+        posePlugin?.refreshInterfaceOrientationNow()
+        if let ori = view.window?.windowScene?.interfaceOrientation, ori != .unknown {
+            lastSyncedInterfaceOrientation = ori
+        }
     }
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if let mv = hdrMetalView, let wv = webView, let host = wv.superview, mv.superview === host {
-            if mv.frame != wv.frame {
-                mv.frame = wv.frame
+        syncHdrMetalViewGeometry()
+        posePlugin?.refreshInterfaceOrientationNow()
+    }
+
+    public override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.syncHdrMetalViewGeometry()
+        }, completion: { [weak self] _ in
+            guard let self = self else { return }
+            self.syncHdrMetalViewGeometry()
+            self.posePlugin?.refreshInterfaceOrientationNow()
+            let newOri = self.view.window?.windowScene?.interfaceOrientation ?? .unknown
+            if newOri != .unknown && newOri != self.lastSyncedInterfaceOrientation {
+                let hadPrev = (self.lastSyncedInterfaceOrientation != .unknown)
+                self.lastSyncedInterfaceOrientation = newOri
+                if hadPrev {
+                    // Cleanly re-anchor ARKit/IMU 6DoF origin for the new interface orientation while preserving tuned offset
+                    self.hdrMetalView?.recenterOriginPreservingManualOffset()
+                }
             }
-        }
+        })
     }
 
     public override var prefersStatusBarHidden: Bool {
@@ -90,7 +165,60 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     }
 
     public override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        return .landscape
+        return Self.lockedOrientationMask
+    }
+
+    public override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        return Self.lockedOrientationMode == "landscape_left" ? .landscapeLeft : .landscapeRight
+    }
+
+    public override var shouldAutorotate: Bool {
+        return isProgrammaticOrientationUpdate || Self.lockedOrientationMode == "auto"
+    }
+
+    private func requestLockedOrientationGeometryIfNeeded() {
+        let mask = Self.lockedOrientationMask
+        isProgrammaticOrientationUpdate = true
+        if #available(iOS 16.0, *) {
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            if let winScene = view.window?.windowScene
+                ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
+                winScene.requestGeometryUpdate(prefs) { _ in }
+            }
+        } else {
+            let target: UIInterfaceOrientation = (Self.lockedOrientationMode == "landscape_left") ? .landscapeLeft : .landscapeRight
+            UIDevice.current.setValue(target.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.isProgrammaticOrientationUpdate = false
+        }
+    }
+
+    @discardableResult
+    public func setLandscapeOrientationMode(_ mode: String) -> [String: Any] {
+        let norm = Self.normalizeOrientationMode(mode)
+        Self.lockedOrientationMode = norm
+        requestLockedOrientationGeometryIfNeeded()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self else { return }
+            self.syncHdrMetalViewGeometry()
+            self.posePlugin?.refreshInterfaceOrientationNow()
+            self.hdrMetalView?.recenterOriginPreservingManualOffset()
+        }
+        let activeOri = view.window?.windowScene?.interfaceOrientation
+        let activeStr: String
+        switch activeOri {
+        case .landscapeLeft: activeStr = "landscape_left"
+        case .landscapeRight: activeStr = "landscape_right"
+        default: activeStr = norm
+        }
+        return [
+            "ok": true,
+            "mode": norm,
+            "activeOrientation": activeStr
+        ]
     }
 
     public func applyImmersiveMode(enabled: Bool, lockLandscape: Bool, keepScreenOn: Bool) {

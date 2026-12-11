@@ -661,7 +661,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             lock.unlock()
         }
 
-        func reset(reason: String, mode: String, isolateEval: Bool = false, postureMode: String? = nil) {
+        private static func rotateByHorizontalYaw(_ v: SIMD3<Float>, quat: simd_quatf) -> SIMD3<Float> {
+            // Extract horizontal yaw angle around +Y from manualOffsetQuat so physical 6DoF walking
+            // aligns seamlessly with the user's tuned facing direction!
+            let fwd = quat.act(SIMD3<Float>(0, 0, -1))
+            let horizLen = hypotf(fwd.x, fwd.z)
+            guard horizLen > 1e-4 else { return v }
+            let yaw = atan2f(-fwd.x, -fwd.z)
+            let c = cosf(yaw)
+            let s = sinf(yaw)
+            return SIMD3<Float>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z)
+        }
+
+        func reset(
+            reason: String,
+            mode: String,
+            isolateEval: Bool = false,
+            postureMode: String? = nil,
+            preserveManualOffset: Bool = false
+        ) {
             lock.lock()
             activeMode = mode
             if let pm = postureMode {
@@ -684,8 +702,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             evalReplayIsolate = isolateEval
             manualPos = .zero
             manualQuat = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-            manualOffsetPos = .zero
-            manualOffsetQuat = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            if !preserveManualOffset {
+                manualOffsetPos = .zero
+                manualOffsetQuat = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            }
             occluderDampedCount = 0
             relocAbsorbedCount = 0
             lastStationaryConf = 0.0
@@ -713,7 +733,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 pos = manualPos
                 quat = manualQuat
             } else if hasValidSample {
-                pos = smoothedPos + manualOffsetPos
+                pos = Self.rotateByHorizontalYaw(smoothedPos, quat: manualOffsetQuat) + manualOffsetPos
                 quat = simd_normalize(manualOffsetQuat * smoothedQuat)
             } else {
                 pos = manualOffsetPos
@@ -768,6 +788,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let dq = simd_quatf(angle: angle, axis: lastOmega / wMag)
                 qOut = simd_normalize(qOut * dq)
             }
+            let smoothedPos = Self.rotateByHorizontalYaw(self.smoothedPos, quat: manualOffsetQuat)
             return Snapshot(
                 headPos: smoothedPos + manualOffsetPos,
                 headQuat: simd_normalize(manualOffsetQuat * qOut),
@@ -1629,9 +1650,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 hdrTuning,
         float4 roomAmbientTint
     ) {
-        float roomStrength = clamp(roomAmbientTint.w, 0.0f, 0.25f);
+        float roomStrength = clamp(roomAmbientTint.w, 0.0f, 0.55f);
         float3 roomTint = (roomStrength > 0.001f)
-            ? mix(float3(1.0f), clamp(roomAmbientTint.xyz, float3(0.90f), float3(1.10f)), roomStrength)
+            ? mix(float3(1.0f), clamp(roomAmbientTint.xyz, float3(0.84f), float3(1.18f)), roomStrength)
             : float3(1.0f);
         float3 linP3;
         if (isHlgBt2020) {
@@ -1788,19 +1809,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
             alpha = 1.0f;
         } else if (layerPass == 2) {
-            // L1_fringe pass: exact WebGL2 C1 [0.08..0.18] anti-speck + Sobel tangential silhouette AA + RGB fringe AA!
-            if (aRaw < 0.020f) {
+            // L1_fringe pass: exact WebGL2 DCT-immune bg-removed anti-flicker + Sobel tangential AA + 2-tap inward RGB decontam!
+            float minAlphaDiscard = videoBgRemoved ? 0.065f : 0.020f;
+            if (aRaw < minAlphaDiscard) {
                 discard_fragment();
             }
             float a = aRaw;
-            if (aRaw < 0.97f && (aRaw < 0.18f || aFw > 0.0005f || videoBgRemoved)) {
+            float lowCap = videoBgRemoved ? 0.36f : 0.18f;
+            if (aRaw < 0.97f && (aRaw < (videoBgRemoved ? 0.42f : 0.18f) || aFw > 0.0005f || videoBgRemoved)) {
                 float aL = sampleAlphaGl(yTex, linSamp, aUvGl + float2(-texStep.x,  0.0f),      aMinGl, aMaxGl, is10Bit, isFullRange);
                 float aR = sampleAlphaGl(yTex, linSamp, aUvGl + float2( texStep.x,  0.0f),      aMinGl, aMaxGl, is10Bit, isFullRange);
                 float aU = sampleAlphaGl(yTex, linSamp, aUvGl + float2( 0.0f,       texStep.y), aMinGl, aMaxGl, is10Bit, isFullRange);
                 float aD = sampleAlphaGl(yTex, linSamp, aUvGl + float2( 0.0f,      -texStep.y), aMinGl, aMaxGl, is10Bit, isFullRange);
 
                 float aClean = aRaw;
-                if (aRaw < 0.18f) {
+                if (aRaw < lowCap) {
                     float maxN1 = max(max(aL, aR), max(aU, aD));
                     float avgN1 = 0.25f * (aL + aR + aU + aD);
                     float2 ring3 = texStep * 3.0f;
@@ -1809,11 +1832,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     float rU = sampleAlphaGl(yTex, linSamp, aUvGl + float2(0.0f,  ring3.y), aMinGl, aMaxGl, is10Bit, isFullRange);
                     float rD = sampleAlphaGl(yTex, linSamp, aUvGl + float2(0.0f, -ring3.y), aMinGl, aMaxGl, is10Bit, isFullRange);
                     float maxN3 = max(max(rL, rR), max(rU, rD));
-                    float sheetSupport = smoothstep(0.018f, 0.052f, avgN1);
-                    float strandSupport = smoothstep(0.045f, 0.11f, maxN1) * smoothstep(0.08f, 0.22f, maxN3);
-                    float support = max(sheetSupport, strandSupport);
-                    float floorRamp = smoothstep(0.020f, 0.048f, aRaw);
-                    float dustScale = mix(support * floorRamp, 1.0f, smoothstep(0.10f, 0.18f, aRaw));
+                    float support;
+                    if (videoBgRemoved) {
+                        float2 ring6 = texStep * 6.0f;
+                        float sL = sampleAlphaGl(yTex, linSamp, aUvGl + float2(-ring6.x, 0.0f), aMinGl, aMaxGl, is10Bit, isFullRange);
+                        float sR = sampleAlphaGl(yTex, linSamp, aUvGl + float2( ring6.x, 0.0f), aMinGl, aMaxGl, is10Bit, isFullRange);
+                        float sU = sampleAlphaGl(yTex, linSamp, aUvGl + float2(0.0f,  ring6.y), aMinGl, aMaxGl, is10Bit, isFullRange);
+                        float sD = sampleAlphaGl(yTex, linSamp, aUvGl + float2(0.0f, -ring6.y), aMinGl, aMaxGl, is10Bit, isFullRange);
+                        float maxN6 = max(max(sL, sR), max(sU, sD));
+                        float coreSupport = max(smoothstep(0.28f, 0.62f, maxN3), smoothstep(0.55f, 0.85f, maxN6) * smoothstep(0.10f, 0.28f, maxN3));
+                        float localSupport = smoothstep(0.06f, 0.18f, avgN1);
+                        support = coreSupport * localSupport;
+                    } else {
+                        float sheetSupport = smoothstep(0.018f, 0.052f, avgN1);
+                        float strandSupport = smoothstep(0.045f, 0.11f, maxN1) * smoothstep(0.08f, 0.22f, maxN3);
+                        support = max(sheetSupport, strandSupport);
+                    }
+                    float floorRamp = videoBgRemoved
+                        ? smoothstep(0.065f, 0.145f, aRaw)
+                        : smoothstep(0.020f, 0.048f, aRaw);
+                    float dustScale = videoBgRemoved
+                        ? mix(support * floorRamp, 1.0f, smoothstep(0.20f, 0.36f, aRaw))
+                        : mix(support * floorRamp, 1.0f, smoothstep(0.10f, 0.18f, aRaw));
                     aClean = aRaw * dustScale;
                 }
 
@@ -1867,9 +1907,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         bool isHlg = u.layerFlags.y > 0.5f;
         float3 rgb = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(rgbUvGl), isHlg, is10Bit, isFullRange);
         if (inwardDecontamW > 0.005f) {
-            float2 inUv = clamp(rgbUvGl + inwardGrad * texStep * 1.55f, rMinGl, rMaxGl);
-            float3 rgbIn = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(inUv), isHlg, is10Bit, isFullRange);
-            rgb = mix(rgb, rgbIn, inwardDecontamW);
+            float2 inUvA = clamp(rgbUvGl + inwardGrad * texStep * 1.80f, rMinGl, rMaxGl);
+            float2 inUvB = clamp(rgbUvGl + inwardGrad * texStep * 3.20f, rMinGl, rMaxGl);
+            float3 rgbInA = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(inUvA), isHlg, is10Bit, isFullRange);
+            float3 rgbInB = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(inUvB), isHlg, is10Bit, isFullRange);
+            rgb = mix(rgb, 0.60f * rgbInA + 0.40f * rgbInB, inwardDecontamW);
         }
         if (fringeRgbAaW > 0.005f) {
             float2 rtUvA = clamp(rgbUvGl + fringeTang * texStep * 1.15f, rMinGl, rMaxGl);
@@ -5145,11 +5187,52 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         emitPlayerStateIfNeeded(force: true)
     }
 
-    public func resetNativeTrackingState(reason: String, mode: String, isolateEval: Bool = false, postureMode: String? = nil) {
+    public func resumeDisplayLinkIfNeeded() {
+        if Thread.isMainThread {
+            if isActive && renderMode != .idle {
+                if displayLink == nil {
+                    startDisplayLink()
+                } else {
+                    displayLink?.isPaused = false
+                }
+            }
+            setNeedsLayout()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.resumeDisplayLinkIfNeeded()
+            }
+        }
+    }
+
+    public func recenterOriginPreservingManualOffset() {
+        poseFusion.reset(
+            reason: "orientation",
+            mode: "world",
+            isolateEval: false,
+            postureMode: v2PostureMode,
+            preserveManualOffset: true
+        )
+    }
+
+    public func resetNativeTrackingState(
+        reason: String,
+        mode: String,
+        isolateEval: Bool = false,
+        postureMode: String? = nil,
+        preserveManualOffset: Bool? = nil
+    ) {
         if let pm = postureMode {
             v2PostureMode = NativePoseFusionEngine.normalizePostureMode(pm)
         }
-        poseFusion.reset(reason: reason, mode: mode, isolateEval: isolateEval, postureMode: postureMode)
+        let defaultPreserve = !isolateEval && (reason == "recenter" || reason == "sensor_on" || reason == "orientation")
+        let shouldPreserve = preserveManualOffset ?? defaultPreserve
+        poseFusion.reset(
+            reason: reason,
+            mode: mode,
+            isolateEval: isolateEval,
+            postureMode: postureMode,
+            preserveManualOffset: shouldPreserve
+        )
         gazeZoneIdx = -1
         gazeDwellStartSec = 0.0
         gazeFiredForZone = false
@@ -5693,6 +5776,91 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
+    private static func smartClipSceneHarmonyTint(
+        envSpec: SplatEnvSpec,
+        spatialMeta: [String: Any],
+        isCutout: Bool
+    ) -> SIMD4<Float> {
+        let base = roomAmbientTintForEnv(envSpec, isCutout: isCutout)
+        guard envSpec.isRoomShellEnv else { return base }
+        let roomAmb: SIMD3<Float>
+        switch envSpec.canonicalId {
+        case "cozy_pink_bedroom":
+            roomAmb = SIMD3<Float>(1.2015, 0.9934, 0.8051)
+        case "seaside_villa_suite":
+            roomAmb = SIMD3<Float>(1.1728, 1.0050, 0.8222)
+        case "alpine_terrace":
+            roomAmb = SIMD3<Float>(0.8155, 1.0456, 1.1389)
+        case "sky_lounge":
+            roomAmb = SIMD3<Float>(0.8126, 0.9051, 1.2500)
+        default:
+            roomAmb = SIMD3<Float>(base.x, base.y, base.z)
+        }
+        var clipTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        if let sl = spatialMeta["scene_lighting"] as? [String: Any],
+           let arr = sl["tint_rgb"] as? [NSNumber], arr.count >= 3 {
+            clipTint = SIMD3<Float>(
+                min(max(arr[0].floatValue, 0.72), 1.32),
+                min(max(arr[1].floatValue, 0.72), 1.32),
+                min(max(arr[2].floatValue, 0.72), 1.32)
+            )
+        }
+        let adaptWb: Float = isCutout ? 0.34 : 0.20
+        let raw = SIMD3<Float>(
+            min(max(1.0 + (roomAmb.x / max(0.55, clipTint.x) - 1.0) * adaptWb, 0.86), 1.14),
+            min(max(1.0 + (roomAmb.y / max(0.55, clipTint.y) - 1.0) * adaptWb, 0.86), 1.14),
+            min(max(1.0 + (roomAmb.z / max(0.55, clipTint.z) - 1.0) * adaptWb, 0.86), 1.14)
+        )
+        let mean = max(0.5, (raw.x + raw.y + raw.z) / 3.0)
+        let normTint = raw / mean
+        let effStr: Float = isCutout ? 0.38 : 0.22
+        return SIMD4<Float>(normTint.x, normTint.y, normTint.z, effStr)
+    }
+
+    private static func computeRoomShellComfortOffset(
+        eyeW: SIMD3<Float>,
+        canonicalEnvId: String,
+        floorY: Float
+    ) -> SIMD3<Float> {
+        let safeR: Float
+        let ceilY: Float
+        switch canonicalEnvId {
+        case "cozy_pink_bedroom":
+            safeR = 0.628
+            ceilY = 1.351
+        case "seaside_villa_suite":
+            safeR = 0.716
+            ceilY = 1.368
+        default:
+            safeR = 1.35
+            ceilY = 3.50
+        }
+        let rFree = min(0.36, safeR * 0.55)
+        let rCap = max(0.14, safeR * 0.85 - rFree)
+        let rXz = hypotf(eyeW.x, eyeW.z)
+        var ox: Float = 0.0
+        var oz: Float = 0.0
+        if rXz > rFree && rXz > 1e-6 {
+            let excess = rXz - rFree
+            let rEff = rFree + rCap * tanhf(excess / rCap)
+            let shift = rXz - rEff
+            ox = (eyeW.x / rXz) * shift
+            oz = (eyeW.z / rXz) * shift
+        }
+        let minCamY = floorY + 0.35
+        let maxCamY = ceilY - 0.30
+        var oy: Float = 0.0
+        if eyeW.y < minCamY { oy = eyeW.y - minCamY }
+        else if eyeW.y > maxCamY { oy = eyeW.y - maxCamY }
+        return SIMD3<Float>(ox, oy, oz)
+    }
+
+    private static func shellTranslationMatrix(_ offset: SIMD3<Float>) -> simd_float4x4 {
+        var m = matrix_identity_float4x4
+        m.columns.3 = SIMD4<Float>(offset.x, offset.y, offset.z, 1.0)
+        return m
+    }
+
     private static func computeWindowWorldMetrics(
         srcW: Float,
         srcH: Float,
@@ -5783,9 +5951,50 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             baseYOffsetM = 0.0
         }
 
-        let longEdgeM = 2.0 * winDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
-        let winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
-        let winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
+        let rsoDictAll = spatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
+        let framingKind = (rsoDictAll["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetFrameHRaw = SpatialHdrMetalView.numericFloat(rsoDictAll["target_frame_height_m"]) ?? 0.0
+        let metaBaseDistRaw = SpatialHdrMetalView.numericFloat(vwDict["window_dist_m"]) ?? 0.0
+        let rsoRefDistRaw = SpatialHdrMetalView.numericFloat(rsoDictAll["recommended_window_dist_m"]) ?? 0.0
+        let refDistForLock: Float = (rsoRefDistRaw.isFinite && rsoRefDistRaw > 0.0)
+            ? min(max(rsoRefDistRaw, 1.05), 2.00)
+            : ((metaBaseDistRaw.isFinite && metaBaseDistRaw > 0.0) ? min(max(metaBaseDistRaw, 0.85), 2.00) : 1.40)
+
+        let winW: Float
+        let winH: Float
+        if isRealRoom && !immersiveTheater {
+            // Depth-invariant physical world height (meters) matched to real room architecture & furniture!
+            // Moving winDistM / offsetZ farther away obeys true perspective instead of inflating into giants.
+            let basePhysH: Float
+            if targetFrameHRaw.isFinite && targetFrameHRaw > 0.35 {
+                basePhysH = targetFrameHRaw
+            } else if framingKind == "portrait_closeup" {
+                basePhysH = 0.86
+            } else if framingKind == "full_body" {
+                basePhysH = 1.60
+            } else if framingKind == "medium_body" {
+                basePhysH = 1.24
+            } else {
+                basePhysH = aspect >= 1.0 ? 1.12 : 1.32
+            }
+            var clampedH = min(max(basePhysH, 0.68), 1.75) * scale
+            var clampedW = clampedH * aspect
+            if clampedW > 2.15 {
+                clampedW = 2.15
+                clampedH = clampedW / aspect
+            }
+            winH = min(max(clampedH, 0.32), 2.40)
+            winW = winH * aspect
+        } else if !immersiveTheater {
+            // Even outside real rooms, keep physical meters locked to reference distance across depth slider changes
+            let longEdgeM = 2.0 * refDistForLock * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
+            winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
+            winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
+        } else {
+            let longEdgeM = 2.0 * winDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
+            winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
+            winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
+        }
         return (winDistM, winW, winH, winW * 0.5, winH * 0.5, baseYOffsetM)
     }
 
@@ -6742,7 +6951,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? internalReliefAtten
             : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
         let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, 0.0, 0.0)
-        let roomAmbientTintVec = SpatialHdrMetalView.roomAmbientTintForEnv(envSpec, isCutout: videoBgRemoved)
+        let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
+            envSpec: envSpec,
+            spatialMeta: v2SpatialMeta,
+            isCutout: videoBgRemoved
+        )
 
         // HDR Unified Room <-> Video Lighting, Dynamic Range & Color Harmony (Native Apple XDR EDR)
         let hdrActiveNow = isHdrActiveNow()
@@ -6789,14 +7002,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             enc.setViewport(viewport)
             enc.setCullMode(.none)
 
+            // Compute rigid-body 6DoF room comfort offset ONCE so room shell, contact shadows, 3D furniture,
+            // and legacy props move together without ever sliding apart during large 6DoF motion!
+            let shellOff: SIMD3<Float> = use3dRoomShell
+                ? SpatialHdrMetalView.computeRoomShellComfortOffset(
+                    eyeW: eyeW,
+                    canonicalEnvId: envSpec.canonicalId,
+                    floorY: roomFloorY
+                )
+                : .zero
+            let vpShell = use3dRoomShell ? (vp * SpatialHdrMetalView.shellTranslationMatrix(shellOff)) : vp
+            let eyeRel = eyeW - shellOff
+
             // 1. True 6DoF Depth-Displaced 3D Room Shell (depthWrite = true) OR non-room Cinema/Void backdrop
             if use3dRoomShell, let sPipe = activeShellPipe, let pTex = boundPanoTex,
                let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
                 var rsu = RoomShellUniforms(
-                    viewProj: vp,
+                    viewProj: vpShell,
                     winInvMat: winInv,
                     portalParams: SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM),
-                    eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, roomFloorY),
+                    eyeWorldAndFloor: SIMD4<Float>(eyeRel.x, eyeRel.y, eyeRel.z, roomFloorY),
                     modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, preDistortBgraFlag),
                     panoParams: SIMD4<Float>(roomExposure, usePortalStencilEff ? 1.0 : 0.0, boxFrameBoostEff, 0.0),
                     hdrHarmony0: roomHdrHarmony0,
@@ -6837,7 +7062,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         enc: enc,
                         shadowPipe: shPipe,
                         dsRead: dsRead,
-                        vp: vp,
+                        vp: vpShell,
                         daylight: daylightMode,
                         isBgra8Out: preDistortBgraFlag
                     )
@@ -6847,7 +7072,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         enc: enc,
                         shadowPipe: shPipe,
                         dsRead: dsRead,
-                        vp: vp,
+                        vp: vpShell,
                         floorY: roomFloorY,
                         daylight: daylightMode,
                         isBgra8Out: preDistortBgraFlag
@@ -6879,8 +7104,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     enc: enc,
                     meshPipe: mPipe,
                     dsWrite: dsWrite,
-                    vp: vp,
-                    eyeW: eyeW,
+                    vp: vpShell,
+                    eyeW: eyeRel,
                     envCanonicalId: envSpec.canonicalId,
                     envErpTex: hasPano ? activePanoTex : nil,
                     hasEnv: hasPano,
@@ -7044,8 +7269,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     enc: enc,
                     propPipe: pPipe,
                     dsRead: dsRead,
-                    vp: vp,
-                    eyeW: eyeW,
+                    vp: vpShell,
+                    eyeW: eyeRel,
                     floorY: roomFloorY,
                     exposure: roomExposure,
                     isBgra8Out: preDistortBgraFlag,
@@ -8569,7 +8794,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, splatProbeLuma, hdrTuningVec.x)
         let roomHdrHarmony1 = SIMD4<Float>(splatAvgTint.x, splatAvgTint.y, splatAvgTint.z, 0.0)
         let roomWinCenterAndBounce = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
-        let roomAmbientTintVec = SpatialHdrMetalView.roomAmbientTintForEnv(envSpec, isCutout: !isFullMode)
+        let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
+            envSpec: envSpec,
+            spatialMeta: v2SpatialMeta,
+            isCutout: !isFullMode
+        )
 
         let headQuatFrame: simd_quatf
         if let hq = parseVec4(state["poseHeadQuat"]) {
@@ -8698,15 +8927,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let vp = projMat * viewMat
                 let invVp = simd_inverse(vp)
                 let distToAnchor = simd_distance(eyeW, anchorPos)
+                let shellOff3d: SIMD3<Float> = (externalBackdropFlag > 0.5)
+                    ? SpatialHdrMetalView.computeRoomShellComfortOffset(
+                        eyeW: eyeW,
+                        canonicalEnvId: envSpec.canonicalId,
+                        floorY: floorY
+                    )
+                    : .zero
+                let vpShell3d = (externalBackdropFlag > 0.5) ? (vp * SpatialHdrMetalView.shellTranslationMatrix(shellOff3d)) : vp
+                let eyeRel3d = eyeW - shellOff3d
 
                 // 2a. True 6DoF Depth-Displaced 3D Room Shell (both `full` and `scene` modes!)
                 if externalBackdropFlag > 0.5, let shPipe = activeShellPipe,
                    let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
                     var rsu = RoomShellUniforms(
-                        viewProj: vp,
+                        viewProj: vpShell3d,
                         winInvMat: matrix_identity_float4x4,
                         portalParams: .zero,
-                        eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, floorY),
+                        eyeWorldAndFloor: SIMD4<Float>(eyeRel3d.x, eyeRel3d.y, eyeRel3d.z, floorY),
                         modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, resolveBgraFlag),
                         panoParams: SIMD4<Float>(roomExposure, 0.0, 0.0, 0.0),
                         hdrHarmony0: roomHdrHarmony0,
@@ -8728,7 +8966,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                                 enc: enc2,
                                 shadowPipe: flPipe,
                                 dsRead: dsRead,
-                                vp: vp,
+                                vp: vpShell3d,
                                 daylight: daylightMode,
                                 isBgra8Out: resolveBgraFlag
                             )
@@ -8738,7 +8976,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                                 enc: enc2,
                                 shadowPipe: flPipe,
                                 dsRead: dsRead,
-                                vp: vp,
+                                vp: vpShell3d,
                                 floorY: floorY,
                                 daylight: daylightMode,
                                 isBgra8Out: resolveBgraFlag
@@ -8769,8 +9007,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             enc: enc2,
                             meshPipe: mPipe,
                             dsWrite: dsWrite,
-                            vp: vp,
-                            eyeW: eyeW,
+                            vp: vpShell3d,
+                            eyeW: eyeRel3d,
                             envCanonicalId: envSpec.canonicalId,
                             envErpTex: hasPano ? activePanoTex : nil,
                             hasEnv: hasPano,
@@ -8790,8 +9028,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             enc: enc2,
                             propPipe: pPipe,
                             dsRead: dsRead,
-                            vp: vp,
-                            eyeW: eyeW,
+                            vp: vpShell3d,
+                            eyeW: eyeRel3d,
                             floorY: floorY,
                             exposure: roomExposure,
                             isBgra8Out: resolveBgraFlag,
@@ -8830,8 +9068,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         enc: enc2,
                         propPipe: pPipe,
                         dsRead: dsRead,
-                        vp: vp,
-                        eyeW: eyeW,
+                        vp: vpShell3d,
+                        eyeW: eyeRel3d,
                         floorY: floorY,
                         exposure: roomExposure,
                         isBgra8Out: resolveBgraFlag,
@@ -10651,10 +10889,10 @@ private enum SpzCodec {
                         texture: "meshes/pink_king_bed_albedo.jpg",
                         normal: "meshes/pink_king_bed_normal.jpg",
                         orm: "meshes/pink_king_bed_orm.jpg",
-                        pos: SIMD3<Float>(2.05, -1.35, -0.82),
-                        yawDeg: -84.0,
-                        scale: 1.0,
-                        shadowRadiusM: 1.25
+                        pos: SIMD3<Float>(1.02, -1.35, -0.45),
+                        yawDeg: -90.0,
+                        scale: 0.58,
+                        shadowRadiusM: 0.87
                     ),
                     RoomMeshSpec(
                         id: "oak_nightstand_lamp",
@@ -10662,10 +10900,10 @@ private enum SpzCodec {
                         texture: "meshes/oak_nightstand_lamp_albedo.jpg",
                         normal: "meshes/oak_nightstand_lamp_normal.jpg",
                         orm: "meshes/oak_nightstand_lamp_orm.jpg",
-                        pos: SIMD3<Float>(2.08, -1.35, -2.28),
-                        yawDeg: -56.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.42
+                        pos: SIMD3<Float>(1.155, -1.35, -1.488),
+                        yawDeg: -52.0,
+                        scale: 0.78,
+                        shadowRadiusM: 0.25
                     ),
                     RoomMeshSpec(
                         id: "blush_armchair",
@@ -10673,10 +10911,10 @@ private enum SpzCodec {
                         texture: "meshes/blush_armchair_albedo.jpg",
                         normal: "meshes/blush_armchair_normal.jpg",
                         orm: "meshes/blush_armchair_orm.jpg",
-                        pos: SIMD3<Float>(-2.05, -1.35, -1.35),
-                        yawDeg: 52.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.48
+                        pos: SIMD3<Float>(-1.24, -1.35, -0.72),
+                        yawDeg: 55.0,
+                        scale: 0.80,
+                        shadowRadiusM: 0.35
                     ),
                     RoomMeshSpec(
                         id: "fiddle_plant_basket",
@@ -10684,10 +10922,10 @@ private enum SpzCodec {
                         texture: "meshes/fiddle_plant_basket_albedo.jpg",
                         normal: "meshes/fiddle_plant_basket_normal.jpg",
                         orm: "meshes/fiddle_plant_basket_orm.jpg",
-                        pos: SIMD3<Float>(-1.80, -1.35, -2.18),
+                        pos: SIMD3<Float>(-0.993, -1.35, -1.545),
                         yawDeg: 32.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.45
+                        scale: 0.76,
+                        shadowRadiusM: 0.22
                     ),
                     RoomMeshSpec(
                         id: "boucle_bed_bench",
@@ -10695,10 +10933,10 @@ private enum SpzCodec {
                         texture: "meshes/boucle_bed_bench_albedo.jpg",
                         normal: "meshes/boucle_bed_bench_normal.jpg",
                         orm: "meshes/boucle_bed_bench_orm.jpg",
-                        pos: SIMD3<Float>(-0.08, -1.35, -2.35),
+                        pos: SIMD3<Float>(0.02, -1.35, -1.86),
                         yawDeg: 0.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.72
+                        scale: 0.78,
+                        shadowRadiusM: 0.56
                     )
                 ]
             ),
@@ -10720,10 +10958,10 @@ private enum SpzCodec {
                         texture: "meshes/villa_white_bed_albedo.jpg",
                         normal: "meshes/villa_white_bed_normal.jpg",
                         orm: "meshes/villa_white_bed_orm.jpg",
-                        pos: SIMD3<Float>(2.12, -1.35, 0.25),
-                        yawDeg: -90.0,
-                        scale: 1.0,
-                        shadowRadiusM: 1.30
+                        pos: SIMD3<Float>(-2.653, -1.35, 0.447),
+                        yawDeg: 86.0,
+                        scale: 0.78,
+                        shadowRadiusM: 1.18
                     ),
                     RoomMeshSpec(
                         id: "rattan_lounge_chair",
@@ -10731,10 +10969,10 @@ private enum SpzCodec {
                         texture: "meshes/rattan_lounge_chair_albedo.jpg",
                         normal: "meshes/rattan_lounge_chair_normal.jpg",
                         orm: "meshes/rattan_lounge_chair_orm.jpg",
-                        pos: SIMD3<Float>(-1.95, -1.35, -1.05),
-                        yawDeg: 54.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.72
+                        pos: SIMD3<Float>(-1.30, -1.35, 0.12),
+                        yawDeg: 78.0,
+                        scale: 0.62,
+                        shadowRadiusM: 0.49
                     ),
                     RoomMeshSpec(
                         id: "palm_planter_lantern",
@@ -10742,10 +10980,10 @@ private enum SpzCodec {
                         texture: "meshes/palm_planter_lantern_albedo.jpg",
                         normal: "meshes/palm_planter_lantern_normal.jpg",
                         orm: "meshes/palm_planter_lantern_orm.jpg",
-                        pos: SIMD3<Float>(1.72, -1.35, -1.32),
+                        pos: SIMD3<Float>(0.77, -1.35, -0.507),
                         yawDeg: -45.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.62
+                        scale: 0.62,
+                        shadowRadiusM: 0.36
                     ),
                     RoomMeshSpec(
                         id: "teak_coffee_table",
@@ -10753,10 +10991,10 @@ private enum SpzCodec {
                         texture: "meshes/teak_coffee_table_albedo.jpg",
                         normal: "meshes/teak_coffee_table_normal.jpg",
                         orm: "meshes/teak_coffee_table_orm.jpg",
-                        pos: SIMD3<Float>(-0.82, -1.35, -1.88),
-                        yawDeg: 14.0,
-                        scale: 1.0,
-                        shadowRadiusM: 0.72
+                        pos: SIMD3<Float>(-0.64, -1.35, -0.74),
+                        yawDeg: 22.0,
+                        scale: 0.54,
+                        shadowRadiusM: 0.39
                     )
                 ]
             ),
@@ -11339,7 +11577,7 @@ private enum SpzCodec {
         let safeDMin = max(0.35, dMinM)
         let safeDMax = max(safeDMin + 0.5, dMaxM)
         let depthRatio = safeDMax / safeDMin
-        let minFloorY = floorY - 0.15
+        let minFloorY = floorY - 0.002
 
         // Fallback physical 3D room box dimensions (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m)
         let boxRx: Float = 4.0

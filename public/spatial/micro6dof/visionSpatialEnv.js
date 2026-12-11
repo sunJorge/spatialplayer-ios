@@ -189,12 +189,36 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       dMinM: 1.15,
       dMaxM: 28.0,
       floorY: -1.35,
-      ceilY: 2.2,
-      rx: 3.6,
-      rz: 4.4,
-      yawOffsetDeg: 0,
+      ceilY: 1.351,
+      rx: 1.95,
+      rz: 2.50,
+      yawOffsetDeg: -90,
       exposure: 0.98,
       fallbackTheme: 2,
+      roomMetrics: {
+        floorY: -1.35,
+        ceilY: 1.351,
+        roomHeightM: 2.701,
+        frontWallDistM: 2.498,
+        leftWallDistM: 1.967,
+        rightWallDistM: 1.753,
+        backWallDistM: 1.146,
+        minWallDistM: 1.141,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 0.628,
+        isOutdoor: false,
+      },
+      lighting: {
+        ambientRgb: [1.2015, 0.9934, 0.8051],
+        keyRgb: [1.01, 1.0151, 0.9749],
+        keyDir: [-0.008, 0.285, -0.959],
+        colorTempK: 5184,
+        meanLumaLin: 0.4291,
+        contrast: 2.761,
+        saturation: 0.1608,
+        daylight: true,
+      },
+      defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
       meshes: [],
       props: [],
     },
@@ -206,12 +230,36 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       dMinM: 1.15,
       dMaxM: 48.0,
       floorY: -1.35,
-      ceilY: 2.2,
-      rx: 4.2,
-      rz: 5.0,
-      yawOffsetDeg: 0,
+      ceilY: 1.368,
+      rx: 2.6,
+      rz: 1.38,
+      yawOffsetDeg: -90,
       exposure: 0.98,
       fallbackTheme: 3,
+      roomMetrics: {
+        floorY: -1.35,
+        ceilY: 1.368,
+        roomHeightM: 2.718,
+        frontWallDistM: 1.341,
+        leftWallDistM: 3.871,
+        rightWallDistM: 1.496,
+        backWallDistM: 1.371,
+        minWallDistM: 1.302,
+        safeStageDistM: 1.12,
+        safeWalkRadiusM: 0.716,
+        isOutdoor: false,
+      },
+      lighting: {
+        ambientRgb: [1.1728, 1.005, 0.8222],
+        keyRgb: [0.9094, 1.0024, 1.0882],
+        keyDir: [0.168, 0.25, -0.954],
+        colorTempK: 5318,
+        meanLumaLin: 0.384,
+        contrast: 4.072,
+        saturation: 0.1961,
+        daylight: true,
+      },
+      defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
       meshes: [],
       props: [],
     },
@@ -223,12 +271,36 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       dMinM: 1.15,
       dMaxM: 48.0,
       floorY: -1.35,
-      ceilY: 2.2,
+      ceilY: 3.5,
       rx: 4.0,
       rz: 4.8,
       yawOffsetDeg: (0.56 - 0.75) * 360,
       exposure: 0.98,
       fallbackTheme: 0,
+      roomMetrics: {
+        floorY: -1.35,
+        ceilY: 3.5,
+        roomHeightM: 4.85,
+        frontWallDistM: 32.735,
+        leftWallDistM: 8.291,
+        rightWallDistM: 24.435,
+        backWallDistM: 40.779,
+        minWallDistM: 3.034,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 1.35,
+        isOutdoor: true,
+      },
+      lighting: {
+        ambientRgb: [0.8155, 1.0456, 1.1389],
+        keyRgb: [0.8103, 0.9797, 1.2099],
+        keyDir: [-0.62, 0.646, -0.444],
+        colorTempK: 7929,
+        meanLumaLin: 0.2349,
+        contrast: 4.308,
+        saturation: 0.3765,
+        daylight: true,
+      },
+      defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
       meshes: [],
       props: [],
     },
@@ -240,17 +312,131 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       dMinM: 1.15,
       dMaxM: 48.0,
       floorY: -1.35,
-      ceilY: 2.2,
+      ceilY: 3.5,
       rx: 4.0,
       rz: 4.8,
       yawOffsetDeg: (0.72 - 0.75) * 360,
       exposure: 0.96,
       fallbackTheme: 1,
+      roomMetrics: {
+        floorY: -1.35,
+        ceilY: 3.5,
+        roomHeightM: 4.85,
+        frontWallDistM: 38.54,
+        leftWallDistM: 35.821,
+        rightWallDistM: 33.758,
+        backWallDistM: 33.777,
+        minWallDistM: 8.541,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 1.35,
+        isOutdoor: true,
+      },
+      lighting: {
+        ambientRgb: [0.8126, 0.9051, 1.25],
+        keyRgb: [1.0277, 0.9864, 0.986],
+        keyDir: [0.793, 0.488, -0.364],
+        colorTempK: 9500,
+        meanLumaLin: 0.2445,
+        contrast: 12.0,
+        saturation: 0.3451,
+        daylight: true,
+      },
+      defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
       meshes: [],
       props: [],
     },
   },
 });
+
+/**
+ * Returns full normalized spatial room metadata (roomMetrics, lighting, defaultPlacement, floorY)
+ * for smart clip-to-scene scale, lighting, and color matching.
+ */
+export function getRoomMetadata(envId) {
+  const id = normalizeSpatialEnvId(envId);
+  const dyn = _dynamicRooms.get(id)?.entry || _builtInRoomOverrides.get(id)?.entry || null;
+  const fb = DEFAULT_ROOMS_MANIFEST.rooms[id] || null;
+  const src = dyn || fb;
+  const isReal = isReal6DofRoomId(id);
+  const isDark = !isReal;
+  const floorY = Number.isFinite(Number(src?.floorY)) ? Number(src.floorY) : (id === 'calib_room' ? -0.55 : -1.20);
+  const ceilY = Number.isFinite(Number(src?.ceilY)) ? Number(src.ceilY) : (isReal ? 2.2 : 3.2);
+  const roomMetrics = src?.roomMetrics || fb?.roomMetrics || {
+    floorY,
+    ceilY,
+    roomHeightM: Math.max(2.1, ceilY - floorY),
+    frontWallDistM: isReal ? 2.6 : 6.0,
+    leftWallDistM: isReal ? 2.2 : 5.0,
+    rightWallDistM: isReal ? 2.2 : 5.0,
+    backWallDistM: isReal ? 1.8 : 4.0,
+    minWallDistM: isReal ? 1.4 : 3.0,
+    safeStageDistM: isReal ? 1.58 : 1.55,
+    safeWalkRadiusM: isReal ? 0.72 : 1.25,
+    isOutdoor: !isReal || id === 'alpine_terrace' || id === 'sky_lounge',
+  };
+  const lighting = src?.lighting || fb?.lighting || {
+    ambientRgb: isDark ? [0.92, 0.96, 1.06] : [1.0, 1.0, 1.0],
+    keyRgb: [1.0, 1.0, 1.0],
+    keyDir: [0.0, 0.45, -0.89],
+    colorTempK: isDark ? 6500 : 5600,
+    meanLumaLin: isDark ? 0.14 : 0.34,
+    contrast: 3.0,
+    saturation: 0.22,
+    daylight: isReal,
+  };
+  const defaultPlacement = src?.defaultPlacement || fb?.defaultPlacement || {
+    preset: 'upright',
+    pitchDeg: 0,
+    yawDeg: 0,
+    rollDeg: 0,
+    offsetX: 0,
+    offsetY: 0,
+    offsetZ: 0,
+  };
+  return {
+    id,
+    isRealRoom: isReal,
+    floorY,
+    ceilY,
+    roomMetrics,
+    lighting,
+    defaultPlacement,
+  };
+}
+
+/**
+ * Pure C∞ anti-distortion comfort offset for depth-displaced 360° room shells during large 6DoF movement.
+ * Inside `rFree`, returns `[0, 0, 0]` so walls, floor, and 3D furniture share 100% locked 1:1 parallax.
+ * When the user walks close to a room wall (beyond `safeWalkRadiusM * 0.55`), smoothly yields the shell
+ * radially so the camera never clips into or grazing-stretches a single-viewpoint ERP wall.
+ */
+export function computeRoomShellComfortOffset(camPos, roomMetrics = null) {
+  if (!camPos) return [0, 0, 0];
+  const cx = Number(Array.isArray(camPos) ? camPos[0] : camPos.x) || 0;
+  const cy = Number(Array.isArray(camPos) ? camPos[1] : camPos.y) || 0;
+  const cz = Number(Array.isArray(camPos) ? camPos[2] : camPos.z) || 0;
+  const safeR = Math.max(0.45, Math.min(2.2, Number(roomMetrics?.safeWalkRadiusM) || 0.72));
+  const rFree = Math.min(0.36, safeR * 0.55);
+  const rCap = Math.max(0.14, safeR * 0.85 - rFree);
+  const rXz = Math.hypot(cx, cz);
+  let ox = 0;
+  let oz = 0;
+  if (rXz > rFree && rXz > 1e-6) {
+    const excess = rXz - rFree;
+    const rEff = rFree + rCap * Math.tanh(excess / rCap);
+    const shift = rXz - rEff;
+    ox = (cx / rXz) * shift;
+    oz = (cz / rXz) * shift;
+  }
+  const floorY = Number.isFinite(Number(roomMetrics?.floorY)) ? Number(roomMetrics.floorY) : -1.35;
+  const ceilY = Number.isFinite(Number(roomMetrics?.ceilY)) ? Number(roomMetrics.ceilY) : 1.65;
+  const minCamY = floorY + 0.35;
+  const maxCamY = ceilY - 0.30;
+  let oy = 0;
+  if (cy < minCamY) oy = cy - minCamY;
+  else if (cy > maxCamY) oy = cy - maxCamY;
+  return [ox, oy, oz];
+}
 
 export const SM3D_MAGIC = 'SM3D';
 export const SM3D_VERSION = 1;
@@ -590,7 +776,7 @@ export function buildMetricRoomShellPositions(
     const invP = Math.pow(1 / tx, 6) + Math.pow(1 / tz, 6) + Math.pow(1 / ty, 6);
     const t = Math.max(1.0, Math.min(9.5, Math.pow(Math.max(invP, 1e-12), -1 / 6)));
     let py = dy * t;
-    const minY = safeFloorY - 0.15;
+    const minY = safeFloorY - 0.002;
     if (py < minY) py = minY;
     out[i3] = dx * t;
     out[i3 + 1] = py;
@@ -600,9 +786,9 @@ export function buildMetricRoomShellPositions(
 }
 
 /**
- * Displaces every vertex of the `96×48` spherical UV room shell radially using an 8-bit log-depth
+ * Displaces every vertex of the `160×80` spherical UV room shell radially using an 8-bit log-depth
  * image (`RGBA` Uint8Array/Uint8ClampedArray or 1-channel Uint8Array), clamping floor vertices
- * to `y >= floorY - 0.15` so the floor stays solid underfoot in 6DoF.
+ * tightly to `y >= floorY - 0.002` so grounded 3D furniture never hovers over a sagging floor.
  */
 export function displaceRoomShellByDepth(
   unitDirs,
@@ -620,7 +806,7 @@ export function displaceRoomShellByDepth(
   const safeW = Math.max(1, imgW | 0);
   const safeH = Math.max(1, imgH | 0);
   const stride = Math.max(1, channels | 0);
-  const minY = (Number.isFinite(floorY) ? Number(floorY) : -1.35) - 0.15;
+  const minY = (Number.isFinite(floorY) ? Number(floorY) : -1.35) - 0.002;
 
   const samplePx = (u, v) => {
     const uc = ((u % 1) + 1) % 1;
@@ -793,6 +979,9 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     yawOffsetDeg,
     exposure: Number.isFinite(Number(src.exposure)) ? Number(src.exposure) : (fb.exposure ?? 0.98),
     fallbackTheme: Number.isFinite(Number(src.fallbackTheme)) ? Number(src.fallbackTheme) : (fb.fallbackTheme ?? 0),
+    roomMetrics: (src.roomMetrics && typeof src.roomMetrics === 'object') ? src.roomMetrics : (fb.roomMetrics || null),
+    lighting: (src.lighting && typeof src.lighting === 'object') ? src.lighting : (fb.lighting || null),
+    defaultPlacement: (src.defaultPlacement && typeof src.defaultPlacement === 'object') ? src.defaultPlacement : (fb.defaultPlacement || null),
     meshes,
     props,
   };
@@ -2992,8 +3181,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
     img.onload = () => {
       shellEntry.loading = false;
       try {
-        const w = Math.min(256, Math.max(16, img.naturalWidth || img.width || 256));
-        const h = Math.min(128, Math.max(16, img.naturalHeight || img.height || 128));
+        const w = Math.min(512, Math.max(16, img.naturalWidth || img.width || 512));
+        const h = Math.min(256, Math.max(16, img.naturalHeight || img.height || 256));
         const cv = document.createElement('canvas');
         cv.width = w;
         cv.height = h;
@@ -4059,6 +4248,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const isVoid = id === 'vision_void';
 
     this._panoSkyMesh.visible = isRealRoom;
+    this._panoSkyMesh.position.set(0, 0, 0);
     this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater;
     this._propsGroup.visible = isRealRoom && !this._immersiveTheater;
     this._alpineGroup.visible = isAlpine;
@@ -4175,6 +4365,22 @@ export class VisionSpatialEnvironment extends THREE.Group {
       mu.uWinCenterW.value.copy(h.winCenterW);
       mu.uScRgbOutput.value = h.scRgbOutput;
     }
+  }
+
+  applyRoomShellComfortOffset(camPos) {
+    if (!this._panoSkyMesh || !this._panoSkyMesh.visible) return;
+    if (!isReal6DofRoomId(this.envId)) {
+      this._panoSkyMesh.position.set(0, 0, 0);
+      if (this._roomMeshesGroup) this._roomMeshesGroup.position.set(0, 0, 0);
+      if (this._propsGroup) this._propsGroup.position.set(0, 0, 0);
+      return;
+    }
+    const meta = getRoomMetadata(this.envId);
+    const [ox, oy, oz] = computeRoomShellComfortOffset(camPos, meta?.roomMetrics);
+    // Keep walls, floor, contact shadows, 3D .sm3d furniture, and props locked as ONE rigid architectural body!
+    this._panoSkyMesh.position.set(ox, oy, oz);
+    if (this._roomMeshesGroup) this._roomMeshesGroup.position.set(ox, oy, oz);
+    if (this._propsGroup) this._propsGroup.position.set(ox, oy, oz);
   }
 
   updateGlowState(glowTexture, winCenterX, winCenterY, winCenterZ, winW, winH, glowStrength) {
