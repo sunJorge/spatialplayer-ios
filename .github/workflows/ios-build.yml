@@ -112,7 +112,7 @@ jobs:
           T1=$(date +%s)
           echo "=== npm ci + npm run build + npx cap sync ios completed in $((T1 - T0))s ==="
 
-      - name: Compile Unsigned iOS App & Package SpatialPlayer-unsigned.ipa
+      - name: Compile Unsigned iOS App & Package Versioned IPA
         env:
           BUILD_CONFIG: ${{ inputs.configuration || 'Debug' }}
         run: |
@@ -121,7 +121,19 @@ jobs:
           SPM_CACHE_DIR="$HOME/.cache/spatialplayer-spm"
           ARCHIVE_PATH="$RUNNER_TEMP/SpatialPlayer.xcarchive"
           STAGE_DIR="$RUNNER_TEMP/ipa_stage"
-          IPA_OUT="$RUNNER_TEMP/SpatialPlayer-unsigned.ipa"
+          PBXPROJ="mobile_app/ios/App/App.xcodeproj/project.pbxproj"
+          APP_VER=$(grep -m1 'MARKETING_VERSION =' "$PBXPROJ" | sed -E 's/.*MARKETING_VERSION = ([^;]+);.*/\1/' | tr -d '[:space:]"')
+          APP_BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION =' "$PBXPROJ" | sed -E 's/.*CURRENT_PROJECT_VERSION = ([^;]+);.*/\1/' | tr -d '[:space:]"')
+          if [[ -z "$APP_VER" || -z "$APP_BUILD" ]]; then
+            echo "ERROR: Could not extract MARKETING_VERSION / CURRENT_PROJECT_VERSION from $PBXPROJ"
+            exit 1
+          fi
+          IPA_NAME="SpatialPlayer-v${APP_VER}-b${APP_BUILD}-unsigned.ipa"
+          IPA_OUT="$RUNNER_TEMP/$IPA_NAME"
+          echo "APP_VER=$APP_VER" >> "$GITHUB_ENV"
+          echo "APP_BUILD=$APP_BUILD" >> "$GITHUB_ENV"
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
+          echo "IPA_OUT=$IPA_OUT" >> "$GITHUB_ENV"
 
           mkdir -p "$SPM_CACHE_DIR"
 
@@ -184,27 +196,27 @@ jobs:
           echo "Total Job Elapsed : ${JOB_ELAPSED}s"
           echo "IPA Output        : $IPA_OUT (${IPA_BYTES} bytes)"
 
-      - name: Inspect & Verify SpatialPlayer-unsigned.ipa
+      - name: Inspect & Verify Versioned IPA
         run: |
           set -euo pipefail
-          python3 tools/inspect_ipa.py "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" \
+          python3 tools/inspect_ipa.py "$IPA_OUT" \
             --verify-www-dir mobile_app/www \
             --require-updater-plugin \
             --require-arkit \
             --require-4dgs-client
           set +o pipefail
-          unzip -l "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" | grep -E "Info\.plist|public/index\.html|public/client/" | head -n 40
+          unzip -l "$IPA_OUT" | grep -E "Info\.plist|public/index\.html|public/client/" | head -n 40
 
-      - name: Upload SpatialPlayer-unsigned.ipa Artifact
+      - name: Upload Versioned IPA Artifact
         continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
-          name: SpatialPlayer-unsigned
-          path: ${{ runner.temp }}/SpatialPlayer-unsigned.ipa
+          name: ${{ env.IPA_NAME }}
+          path: ${{ env.IPA_OUT }}
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish Unsigned IPA to Rolling GitHub Pre-Release
+      - name: Publish Versioned Unsigned IPA to Rolling GitHub Pre-Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -212,17 +224,18 @@ jobs:
           TAG="ios-v5-ci-latest"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" \
-              "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" \
+              "$IPA_OUT" \
               --prerelease \
               --target "${{ github.sha }}" \
               --title "SpatialPlayer iOS V5 Unsigned CI Build ($TAG)" \
-              --notes "Automated unsigned iOS IPA build from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore."
+              --notes "Automated unsigned iOS IPA build ${IPA_NAME} from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore."
           else
             gh release edit "$TAG" \
               --target "${{ github.sha }}" \
-              --notes "Automated unsigned iOS IPA build from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore." || true
-            gh release upload "$TAG" "$RUNNER_TEMP/SpatialPlayer-unsigned.ipa" --clobber
+              --notes "Automated unsigned iOS IPA build ${IPA_NAME} from commit ${{ github.sha }} (run ${{ github.run_id }}). Install with Sideloadly or SideStore." || true
+            gh release upload "$TAG" "$IPA_OUT" --clobber
           fi
+          gh release delete-asset "$TAG" "SpatialPlayer-unsigned.ipa" -y >/dev/null 2>&1 || true
 
       - name: Build iOS Simulator App & Run Smoke Test
         run: |

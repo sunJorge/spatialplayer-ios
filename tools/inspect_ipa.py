@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import plistlib
+import re
 import struct
 import sys
 import zipfile
@@ -18,6 +19,7 @@ from pathlib import Path
 
 MH_MAGIC_64 = 0xFEEDFACF
 CPU_TYPE_ARM64 = 0x0100000C
+VERSIONED_IPA_NAME_RE = re.compile(r"^SpatialPlayer-v(\d+\.\d+\.\d+)-b(\d+)-unsigned\.ipa$")
 PUBLIC_PREFIX = "Payload/App.app/public/"
 CLIENT_PREFIX = "Payload/App.app/public/client/"
 OTA_BUILTIN_HASHES_REL = "ota-builtin-hashes.json"
@@ -62,6 +64,7 @@ def inspect_ipa(
     require_updater_plugin: bool = False,
     require_arkit: bool = False,
     require_4dgs_client: bool = False,
+    require_versioned_name: bool = True,
 ) -> dict:
     ipa_path = Path(ipa_path)
     if not ipa_path.is_file():
@@ -282,6 +285,31 @@ def inspect_ipa(
         errors.append("Missing CFBundleShortVersionString")
     if not bundle_version:
         errors.append("Missing CFBundleVersion")
+    versioned_name_check = {
+        "required": bool(require_versioned_name),
+        "filename": ipa_path.name,
+        "expectedFilename": (
+            f"SpatialPlayer-v{short_version}-b{bundle_version}-unsigned.ipa"
+            if short_version and bundle_version
+            else None
+        ),
+        "matched": False,
+    }
+    m_ver = VERSIONED_IPA_NAME_RE.match(ipa_path.name)
+    if m_ver:
+        fn_ver, fn_build = m_ver.group(1), m_ver.group(2)
+        if str(short_version or "") == fn_ver and str(bundle_version or "") == fn_build:
+            versioned_name_check["matched"] = True
+        else:
+            errors.append(
+                f"IPA filename version mismatch: filename={ipa_path.name} "
+                f"(v{fn_ver}-b{fn_build}) != Info.plist (v{short_version}-b{bundle_version})"
+            )
+    elif require_versioned_name:
+        errors.append(
+            f"VERSIONED_PACKAGE_GUARD: Unversioned IPA filename rejected: {ipa_path.name!r} "
+            f"(expected {versioned_name_check['expectedFilename']!r})"
+        )
     if not cam_desc or not any("\u4e00" <= ch <= "\u9fff" for ch in cam_desc):
         errors.append(f"NSCameraUsageDescription missing or not Chinese: {cam_desc!r}")
     if magic != MH_MAGIC_64 or cputype != CPU_TYPE_ARM64:
@@ -336,6 +364,7 @@ def inspect_ipa(
         "clientWebAssetsCheck": client_web_assets_check,
         "updaterPluginCheck": updater_plugin_check,
         "wwwHashCheck": www_hash_check,
+        "versionedNameCheck": versioned_name_check,
         "errors": errors,
     }
     return out
@@ -343,7 +372,13 @@ def inspect_ipa(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Inspect unsigned SpatialPlayer iOS IPA")
-    parser.add_argument("ipa", type=Path, help="Path to SpatialPlayer-unsigned.ipa")
+    parser.add_argument("ipa", type=Path, help="Path to versioned SpatialPlayer-v<ver>-b<build>-unsigned.ipa")
+    parser.add_argument(
+        "--allow-unversioned-name",
+        action="store_true",
+        default=False,
+        help="Debug-only escape hatch to allow inspecting an unversioned IPA filename",
+    )
     parser.add_argument(
         "--verify-www-dir",
         type=Path,
@@ -376,6 +411,7 @@ def main() -> int:
         require_updater_plugin=args.require_updater_plugin,
         require_arkit=args.require_arkit,
         require_4dgs_client=args.require_4dgs_client,
+        require_versioned_name=not args.allow_unversioned_name,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     if not result["ok"]:
