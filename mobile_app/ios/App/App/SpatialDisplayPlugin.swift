@@ -7,6 +7,7 @@ import Network
 import Metal
 import AVFoundation
 import ARKit
+import CryptoKit
 import Capacitor
 
 /**
@@ -37,7 +38,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setViewConfig", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setVrOverlayQuads", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "resetTracking", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "captureEvalFrame", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "captureEvalFrame", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getCacheStats", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "clearCache", returnType: CAPPluginReturnPromise)
     ]
 
     private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
@@ -49,9 +52,14 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     private var applyingOwnBrightness: Bool = false
 
     private let remoteProxy = SpatialRemoteProxy()
+    private let spzDiskCache = PersistentSpzDiskCache()
     private let proxyControlQueue = DispatchQueue(
         label: "com.antigravity.spatialplayer.display.proxycontrol",
         qos: .userInitiated
+    )
+    private let cacheControlQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.display.cachecontrol",
+        qos: .utility
     )
     private var splatLoadGeneration: UInt64 = 0
     private var activeSplatDownloadTask: URLSessionDataTask? = nil
@@ -65,6 +73,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         self.boundPosePlugin = posePlugin
         metalView.onPlayerStateChanged = { [weak self] state in
             self?.notifyListeners("nativePlayerState", data: state)
+        }
+        metalView.onNativeVrPoseTick = { [weak self] pose in
+            self?.notifyListeners("nativeVrPose", data: pose)
         }
         metalView.onGazeAction = { [weak self] action in
             self?.notifyListeners("nativeGazeAction", data: action)
@@ -951,20 +962,73 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
 
             metalView.cancelPending3dgsLoad()
-            var req = URLRequest(url: targetUrl)
-            req.httpMethod = "GET"
-            req.cachePolicy = .reloadIgnoringLocalCacheData
-            req.httpShouldHandleCookies = false
-            req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            if let cookies = HTTPCookieStorage.shared.cookies(for: targetUrl), !cookies.isEmpty {
-                for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
-                    req.setValue(v, forHTTPHeaderField: k)
+            let tStart = CACurrentMediaTime()
+
+            let applySpzDataOnMain: (SpatialHdrMetalView, SpatialBridgeViewController, Data) -> Void = { [weak self] mv, vcRef, spzData in
+                mv.configureNative3dgsPlayer(
+                    clipId: clipId,
+                    urlString: spzUrl,
+                    data: spzData,
+                    viewMode: viewMode,
+                    bulletMode: bulletMode,
+                    environmentId: environmentId,
+                    spatialMeta: spatialMeta,
+                    hardwareTierPolicy: tierPolicy,
+                    momentId: momentId
+                ) { [weak self, weak vcRef, weak mv] result in
+                    guard let self = self, let vcRef = vcRef, let mv = mv else {
+                        call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                        return
+                    }
+                    guard self.splatLoadGeneration == myGen else {
+                        call.resolve(["ok": false, "activeBackend": mv.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
+                        return
+                    }
+                    switch result {
+                    case .success(let summary):
+                        vcRef.setWebViewTransparentForNativeHdr(true)
+                        let totalLoadMs = (CACurrentMediaTime() - tStart) * 1000.0
+                        call.resolve([
+                            "ok": true,
+                            "active": mv.isActiveNow(),
+                            "activeBackend": mv.activeBackendName(),
+                            "usingNativeRenderer": mv.isActiveNow(),
+                            "playing": false,
+                            "currentTimeSec": mv.currentPlaybackTimeSec(),
+                            "duration": mv.currentDurationSec(),
+                            "bulletMode": bulletMode,
+                            "momentId": momentId,
+                            "numGaussians": summary.numGaussians,
+                            "loadMs": totalLoadMs
+                        ])
+                    case .failure(let err):
+                        call.resolve([
+                            "ok": false,
+                            "activeBackend": mv.activeBackendName(),
+                            "usingNativeRenderer": false,
+                            "error": err.localizedDescription
+                        ])
+                    }
                 }
             }
 
-            let tStart = CACurrentMediaTime()
-            let session = self.ensureSplatDownloadSessionOnMain()
-            let task = session.dataTask(with: req) { [weak self, weak vc, weak metalView] data, response, error in
+            let spzCache = self.spzDiskCache
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak vc, weak metalView] in
+                if let cachedSpz = spzCache.loadCachedData(for: targetUrl) {
+                    DispatchQueue.main.async {
+                        guard let self = self, let vc = vc, let metalView = metalView else {
+                            call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                            return
+                        }
+                        guard self.splatLoadGeneration == myGen else {
+                            call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
+                            return
+                        }
+                        applySpzDataOnMain(metalView, vc, cachedSpz)
+                    }
+                    return
+                }
+
                 DispatchQueue.main.async {
                     guard let self = self, let vc = vc, let metalView = metalView else {
                         call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
@@ -974,72 +1038,54 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                         call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
                         return
                     }
-                    self.activeSplatDownloadTask = nil
 
-                    guard error == nil,
-                          let http = response as? HTTPURLResponse,
-                          http.statusCode == 200,
-                          let spzData = data,
-                          !spzData.isEmpty,
-                          spzData.count <= 64 * 1024 * 1024 else {
-                        call.resolve([
-                            "ok": false,
-                            "activeBackend": metalView.activeBackendName(),
-                            "usingNativeRenderer": false,
-                            "error": error?.localizedDescription ?? "Failed to download SPZ"
-                        ])
-                        return
+                    var req = URLRequest(url: targetUrl)
+                    req.httpMethod = "GET"
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    req.httpShouldHandleCookies = false
+                    req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                    if let cookies = HTTPCookieStorage.shared.cookies(for: targetUrl), !cookies.isEmpty {
+                        for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                            req.setValue(v, forHTTPHeaderField: k)
+                        }
                     }
 
-                    metalView.configureNative3dgsPlayer(
-                        clipId: clipId,
-                        urlString: spzUrl,
-                        data: spzData,
-                        viewMode: viewMode,
-                        bulletMode: bulletMode,
-                        environmentId: environmentId,
-                        spatialMeta: spatialMeta,
-                        hardwareTierPolicy: tierPolicy,
-                        momentId: momentId
-                    ) { [weak self, weak vc, weak metalView] result in
-                        guard let self = self, let vc = vc, let metalView = metalView else {
-                            call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
-                            return
-                        }
-                        guard self.splatLoadGeneration == myGen else {
-                            call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
-                            return
-                        }
-                        switch result {
-                        case .success(let summary):
-                            vc.setWebViewTransparentForNativeHdr(true)
-                            let totalLoadMs = (CACurrentMediaTime() - tStart) * 1000.0
-                            call.resolve([
-                                "ok": true,
-                                "active": metalView.isActiveNow(),
-                                "activeBackend": metalView.activeBackendName(),
-                                "usingNativeRenderer": metalView.isActiveNow(),
-                                "playing": false,
-                                "currentTimeSec": metalView.currentPlaybackTimeSec(),
-                                "duration": metalView.currentDurationSec(),
-                                "bulletMode": bulletMode,
-                                "momentId": momentId,
-                                "numGaussians": summary.numGaussians,
-                                "loadMs": totalLoadMs
-                            ])
-                        case .failure(let err):
-                            call.resolve([
-                                "ok": false,
-                                "activeBackend": metalView.activeBackendName(),
-                                "usingNativeRenderer": false,
-                                "error": err.localizedDescription
-                            ])
+                    let session = self.ensureSplatDownloadSessionOnMain()
+                    let task = session.dataTask(with: req) { [weak self, weak vc, weak metalView] data, response, error in
+                        DispatchQueue.main.async {
+                            guard let self = self, let vc = vc, let metalView = metalView else {
+                                call.resolve(["ok": false, "activeBackend": "webgl_fallback", "usingNativeRenderer": false])
+                                return
+                            }
+                            guard self.splatLoadGeneration == myGen else {
+                                call.resolve(["ok": false, "activeBackend": metalView.activeBackendName(), "usingNativeRenderer": false, "cancelled": true])
+                                return
+                            }
+                            self.activeSplatDownloadTask = nil
+
+                            guard error == nil,
+                                  let http = response as? HTTPURLResponse,
+                                  http.statusCode == 200,
+                                  let spzData = data,
+                                  !spzData.isEmpty,
+                                  spzData.count <= PersistentSpzDiskCache.maxEntryBytes else {
+                                call.resolve([
+                                    "ok": false,
+                                    "activeBackend": metalView.activeBackendName(),
+                                    "usingNativeRenderer": false,
+                                    "error": error?.localizedDescription ?? "Failed to download SPZ"
+                                ])
+                                return
+                            }
+
+                            self.spzDiskCache.store(data: spzData, for: targetUrl)
+                            applySpzDataOnMain(metalView, vc, spzData)
                         }
                     }
+                    self.activeSplatDownloadTask = task
+                    task.resume()
                 }
             }
-            self.activeSplatDownloadTask = task
-            task.resume()
         }
     }
 
@@ -1367,6 +1413,263 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             "isRemote": status.isRemote
         ])
     }
+
+    // MARK: - Persistent Disk Cache Stats & Manual Clear API
+
+    private static func scanCacheDirectory(_ dir: URL?) -> (bytes: Int64, fileCount: Int) {
+        guard let dir = dir else { return (0, 0) }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dir.path) else { return (0, 0) }
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+        var totalBytes: Int64 = 0
+        var count: Int = 0
+        for case let fileUrl as URL in enumerator {
+            guard let vals = try? fileUrl.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            let name = fileUrl.lastPathComponent
+            if name.hasSuffix(".tmp") { continue }
+            totalBytes += Int64(vals.fileSize ?? 0)
+            if !name.hasSuffix(".meta") && !name.hasSuffix(".rev") {
+                count += 1
+            }
+        }
+        return (totalBytes, count)
+    }
+
+    private static func buildCacheStatsPayload() -> [String: Any] {
+        let media = scanCacheDirectory(ProxyMediaRamCache.diskCacheDir())
+        let spz = scanCacheDirectory(ProxyMediaRamCache.spzCacheDir())
+        let rooms = scanCacheDirectory(ProxyMediaRamCache.roomsCacheDir())
+        let totalBytes = media.bytes + spz.bytes + rooms.bytes
+        let fileCount = media.fileCount + spz.fileCount + rooms.fileCount
+        return [
+            "ok": true,
+            "totalBytes": totalBytes,
+            "mediaBytes": media.bytes,
+            "spzBytes": spz.bytes,
+            "roomsBytes": rooms.bytes,
+            "fileCount": fileCount,
+            "maxMediaBytes": ProxyMediaRamCache.maxDiskTotalBytes,
+            "maxSpzBytes": ProxyMediaRamCache.maxSpzTotalBytes
+        ]
+    }
+
+    @objc func getCacheStats(_ call: CAPPluginCall) {
+        cacheControlQueue.async {
+            let stats = SpatialDisplayPlugin.buildCacheStatsPayload()
+            call.resolve(stats)
+        }
+    }
+
+    @objc func clearCache(_ call: CAPPluginCall) {
+        let rawScope = (call.getString("scope") ?? "all").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let scope: String
+        switch rawScope {
+        case "media", "spz", "rooms", "all":
+            scope = rawScope
+        default:
+            scope = "all"
+        }
+
+        cacheControlQueue.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false, "clearedScope": scope])
+                return
+            }
+            let beforeStats = SpatialDisplayPlugin.buildCacheStatsPayload()
+            let beforeTotal = (beforeStats["totalBytes"] as? Int64) ?? 0
+
+            let performDiskClear = { [weak self] in
+                guard let self = self else {
+                    call.resolve(["ok": false, "clearedScope": scope])
+                    return
+                }
+                self.cacheControlQueue.async { [weak self] in
+                    guard let self = self else {
+                        call.resolve(["ok": false, "clearedScope": scope])
+                        return
+                    }
+                    if scope == "all" || scope == "media" {
+                        self.remoteProxy.clearMediaCache(includeDisk: true)
+                    }
+                    if scope == "all" || scope == "spz" {
+                        self.spzDiskCache.clearSync()
+                    }
+                    if scope == "all" || scope == "rooms" {
+                        if let roomsDir = ProxyMediaRamCache.roomsCacheDir() {
+                            try? FileManager.default.removeItem(at: roomsDir)
+                        }
+                    }
+                    var stats = SpatialDisplayPlugin.buildCacheStatsPayload()
+                    let afterTotal = (stats["totalBytes"] as? Int64) ?? 0
+                    stats["clearedScope"] = scope
+                    stats["clearedBytes"] = max(Int64(0), beforeTotal - afterTotal)
+                    call.resolve(stats)
+                }
+            }
+
+            if scope == "all" || scope == "rooms" {
+                DispatchQueue.main.async { [weak self] in
+                    if let self = self {
+                        let vc = self.bridge?.viewController as? SpatialBridgeViewController
+                        let metalView = vc?.hdrMetalView ?? self.boundMetalView
+                        metalView?.clearRoomCaches()
+                    }
+                    performDiskClear()
+                }
+            } else {
+                performDiskClear()
+            }
+        }
+    }
+}
+
+private final class PersistentSpzDiskCache: @unchecked Sendable {
+    static let maxEntryBytes: Int = 64 * 1024 * 1024
+    static let maxTotalBytes: Int64 = 512 * 1024 * 1024
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private let ioQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.spz.diskcache",
+        qos: .utility
+    )
+
+    private func currentGeneration() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
+    }
+
+    func loadCachedData(for url: URL) -> Data? {
+        let key = ProxyMediaRamCache.canonicalSpzDiskKey(for: url)
+        let hex = ProxyMediaRamCache.sha256Hex(key)
+        let fm = FileManager.default
+
+        // 1. Primary check: Library/Caches/SpatialSpz/<hex>.spz
+        if let spzDir = ProxyMediaRamCache.spzCacheDir() {
+            let spzUrl = spzDir.appendingPathComponent("\(hex).spz", isDirectory: false)
+            if let attrs = try? fm.attributesOfItem(atPath: spzUrl.path),
+               let sizeNum = attrs[.size] as? NSNumber {
+                let sz = sizeNum.intValue
+                if sz >= 1 && sz <= PersistentSpzDiskCache.maxEntryBytes,
+                   let mapped = try? Data(contentsOf: spzUrl, options: .mappedIfSafe),
+                   mapped.count == sz {
+                    if let mtime = attrs[.modificationDate] as? Date, Date().timeIntervalSince(mtime) > 5.0 {
+                        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: spzUrl.path)
+                    }
+                    return mapped
+                }
+            }
+        }
+
+        // 2. Fallback check: Library/Caches/SpatialMedia/<hex>.bin (in case proxy already cached the SPZ)
+        if let mediaDir = ProxyMediaRamCache.diskCacheDir() {
+            let binUrl = mediaDir.appendingPathComponent("\(hex).bin", isDirectory: false)
+            if let attrs = try? fm.attributesOfItem(atPath: binUrl.path),
+               let sizeNum = attrs[.size] as? NSNumber {
+                let sz = sizeNum.intValue
+                if sz >= 1 && sz <= PersistentSpzDiskCache.maxEntryBytes,
+                   let mapped = try? Data(contentsOf: binUrl, options: .mappedIfSafe),
+                   mapped.count == sz {
+                    if let mtime = attrs[.modificationDate] as? Date, Date().timeIntervalSince(mtime) > 5.0 {
+                        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: binUrl.path)
+                    }
+                    return mapped
+                }
+            }
+        }
+
+        return nil
+    }
+
+    func store(data: Data, for url: URL) {
+        guard !data.isEmpty, data.count <= PersistentSpzDiskCache.maxEntryBytes else { return }
+        let key = ProxyMediaRamCache.canonicalSpzDiskKey(for: url)
+        let hex = ProxyMediaRamCache.sha256Hex(key)
+        let gen = currentGeneration()
+
+        ioQueue.async { [weak self] in
+            guard let self = self, self.currentGeneration() == gen else { return }
+            guard let dir = ProxyMediaRamCache.spzCacheDir() else { return }
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                let destUrl = dir.appendingPathComponent("\(hex).spz", isDirectory: false)
+                let tmpUrl = dir.appendingPathComponent("\(hex).spz.\(UUID().uuidString).tmp", isDirectory: false)
+                do {
+                    try data.write(to: tmpUrl, options: [])
+                    if fm.fileExists(atPath: destUrl.path) {
+                        _ = try fm.replaceItemAt(destUrl, withItemAt: tmpUrl)
+                    } else {
+                        try fm.moveItem(at: tmpUrl, to: destUrl)
+                    }
+                } catch {
+                    try? fm.removeItem(at: tmpUrl)
+                    throw error
+                }
+                PersistentSpzDiskCache.evictLruOnQueue(dir: dir, maxTotalBytes: PersistentSpzDiskCache.maxTotalBytes)
+            } catch {
+                // Best-effort persistent cache write
+            }
+        }
+    }
+
+    func clearSync() {
+        lock.lock()
+        generation &+= 1
+        lock.unlock()
+        ioQueue.sync {
+            if let dir = ProxyMediaRamCache.spzCacheDir() {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+    }
+
+    private static func evictLruOnQueue(dir: URL, maxTotalBytes: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let now = Date()
+        var items: [(url: URL, size: Int64, mtime: Date)] = []
+        var totalBytes: Int64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let name = url.lastPathComponent
+            let size = Int64(vals.fileSize ?? 0)
+            let mtime = vals.contentModificationDate ?? Date.distantPast
+            if name.hasSuffix(".tmp") {
+                if now.timeIntervalSince(mtime) > 600.0 {
+                    try? fm.removeItem(at: url)
+                }
+                continue
+            }
+            if name.hasSuffix(".spz") {
+                items.append((url: url, size: size, mtime: mtime))
+                totalBytes += size
+            }
+        }
+        guard totalBytes > maxTotalBytes else { return }
+        let targetBytes = Int64(Double(maxTotalBytes) * 0.90)
+        items.sort { $0.mtime < $1.mtime }
+        for item in items {
+            if totalBytes <= targetBytes { break }
+            try? fm.removeItem(at: item.url)
+            totalBytes = max(0, totalBytes - item.size)
+        }
+    }
 }
 
 // MARK: - Native Loopback Streaming HTTP Proxy (127.0.0.1)
@@ -1404,14 +1707,20 @@ private final class ListenerStartLatch: @unchecked Sendable {
 
 private final class ProxyMediaRamCache: @unchecked Sendable {
     struct Entry: Sendable {
-        let data: Data
+        let data: Data?
+        let fileUrl: URL?
+        let sizeBytes: Int
         let contentType: String
     }
 
     static let maxEntryBytes: Int = 64 * 1024 * 1024
     static let maxTotalBytes: Int = 96 * 1024 * 1024
+    static let maxDiskEntryBytes: Int = 256 * 1024 * 1024
+    static let maxDiskTotalBytes: Int64 = 2 * 1024 * 1024 * 1024
+    static let maxSpzEntryBytes: Int = 64 * 1024 * 1024
+    static let maxSpzTotalBytes: Int64 = 512 * 1024 * 1024
     private static let cacheableExts: Set<String> = [
-        "mp4", "m4v", "spz", "ply", "splat", "jpg", "jpeg", "png", "webp"
+        "mp4", "m4v", "spz", "ply", "splat", "jpg", "jpeg", "png", "webp", "sm3d"
     ]
 
     private let lock = NSLock()
@@ -1419,8 +1728,39 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
     private var lruOrder: [String] = []
     private var totalBytes: Int = 0
     private var generation: UInt64 = 0
+    private var diskGeneration: UInt64 = 0
     private var nextPrefetchToken: UInt64 = 0
-    private var inFlightTasks: [String: (token: UInt64, task: URLSessionDataTask)] = [:]
+    private var inFlightTasks: [String: (token: UInt64, task: URLSessionTask)] = [:]
+    private let diskIoQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.proxy.diskcache",
+        qos: .utility
+    )
+
+    static func diskCacheDir() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent("SpatialMedia", isDirectory: true)
+    }
+
+    static func spzCacheDir() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent("SpatialSpz", isDirectory: true)
+    }
+
+    static func roomsCacheDir() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return caches.appendingPathComponent("SpatialRooms", isDirectory: true)
+    }
+
+    static func sha256Hex(_ raw: String) -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
 
     static func isCacheablePath(_ normalizedTarget: String) -> Bool {
         let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalizedTarget
@@ -1428,9 +1768,57 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         return cacheableExts.contains(ext)
     }
 
+    private static func normalizedCachePathWithVariantQuery(_ normalizedTarget: String) -> String {
+        let parts = normalizedTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let pathOnly = parts.first.map(String.init) ?? normalizedTarget
+        guard parts.count == 2, !parts[1].isEmpty else {
+            return pathOnly
+        }
+        // Strip transient auth tokens (k/token/cfk) while preserving content-version/rendition variants (v, max_h)
+        var kept: [String] = []
+        for item in parts[1].split(separator: "&", omittingEmptySubsequences: true) {
+            let kv = item.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawName = kv.first else { continue }
+            let name = rawName.lowercased()
+            if name == "v" || name == "maxh" || name == "max_h" {
+                kept.append(String(item))
+            }
+        }
+        guard !kept.isEmpty else { return pathOnly }
+        kept.sort()
+        return "\(pathOnly)?\(kept.joined(separator: "&"))"
+    }
+
     static func cacheKey(origin: String, normalizedTarget: String) -> String {
-        let pathOnly = normalizedTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? normalizedTarget
-        return origin + pathOnly
+        return origin + normalizedCachePathWithVariantQuery(normalizedTarget)
+    }
+
+    static func canonicalDiskKey(origin: String, normalizedTarget: String) -> String {
+        let normalized = normalizedCachePathWithVariantQuery(normalizedTarget)
+        if normalized.hasPrefix("/spatial_library/") || normalized.hasPrefix("/spatial/micro6dof/assets/") {
+            return normalized
+        }
+        return origin + normalized
+    }
+
+    static func canonicalSpzDiskKey(for url: URL) -> String {
+        let encPath = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedPath
+        let pathOnly = (encPath?.isEmpty == false) ? encPath! : url.path
+        if pathOnly.hasPrefix("/spatial_library/") || pathOnly.hasPrefix("/spatial/micro6dof/assets/") {
+            return pathOnly
+        }
+        let host = url.host?.lowercased() ?? ""
+        let portPart = url.port.map { ":\($0)" } ?? ""
+        return "\(host)\(portPart)\(pathOnly)"
+    }
+
+    private static func diskFileUrls(forDiskKey diskKey: String) -> (binUrl: URL, metaUrl: URL)? {
+        guard let dir = diskCacheDir() else { return nil }
+        let hex = sha256Hex(diskKey)
+        return (
+            dir.appendingPathComponent("\(hex).bin", isDirectory: false),
+            dir.appendingPathComponent("\(hex).meta", isDirectory: false)
+        )
     }
 
     func currentGeneration() -> UInt64 {
@@ -1439,18 +1827,64 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         return generation
     }
 
-    func get(_ key: String) -> Entry? {
+    private func currentDiskGeneration() -> UInt64 {
         lock.lock()
         defer { lock.unlock() }
-        guard let entry = entries[key] else { return nil }
-        if let idx = lruOrder.firstIndex(of: key) {
-            lruOrder.remove(at: idx)
-            lruOrder.append(key)
-        }
-        return entry
+        return diskGeneration
     }
 
-    func put(_ key: String, data: Data, contentType: String, expectedGeneration: UInt64? = nil) {
+    private func lookupDiskEntry(diskKey: String, touchLru: Bool) -> Entry? {
+        guard let urls = ProxyMediaRamCache.diskFileUrls(forDiskKey: diskKey) else { return nil }
+        let fm = FileManager.default
+        guard let metaData = try? Data(contentsOf: urls.metaUrl),
+              let metaObj = try? JSONSerialization.jsonObject(with: metaData, options: []) as? [String: Any],
+              let expectedSize = (metaObj["sizeBytes"] as? NSNumber)?.intValue,
+              expectedSize > 0,
+              expectedSize <= ProxyMediaRamCache.maxDiskEntryBytes else {
+            return nil
+        }
+        guard let attrs = try? fm.attributesOfItem(atPath: urls.binUrl.path),
+              let actualSize = (attrs[.size] as? NSNumber)?.intValue,
+              actualSize == expectedSize else {
+            return nil
+        }
+        if touchLru {
+            if let mtime = attrs[.modificationDate] as? Date {
+                if Date().timeIntervalSince(mtime) > 5.0 {
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: urls.binUrl.path)
+                }
+            } else {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: urls.binUrl.path)
+            }
+        }
+        let rawType = (metaObj["contentType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let contentType = (rawType?.isEmpty == false) ? rawType! : "application/octet-stream"
+        return Entry(data: nil, fileUrl: urls.binUrl, sizeBytes: expectedSize, contentType: contentType)
+    }
+
+    func hasCached(key: String, diskKey: String? = nil) -> Bool {
+        lock.lock()
+        let inRam = (entries[key] != nil)
+        lock.unlock()
+        if inRam { return true }
+        return lookupDiskEntry(diskKey: diskKey ?? key, touchLru: false) != nil
+    }
+
+    func get(_ key: String, diskKey: String? = nil) -> Entry? {
+        lock.lock()
+        if let entry = entries[key] {
+            if let idx = lruOrder.firstIndex(of: key) {
+                lruOrder.remove(at: idx)
+                lruOrder.append(key)
+            }
+            lock.unlock()
+            return entry
+        }
+        lock.unlock()
+        return lookupDiskEntry(diskKey: diskKey ?? key, touchLru: true)
+    }
+
+    private func storeRamOnly(_ key: String, data: Data, contentType: String, expectedGeneration: UInt64? = nil) {
         guard !data.isEmpty, data.count <= ProxyMediaRamCache.maxEntryBytes else { return }
         lock.lock()
         defer { lock.unlock() }
@@ -1458,7 +1892,7 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
             return
         }
         if let old = entries[key] {
-            totalBytes = max(0, totalBytes - old.data.count)
+            totalBytes = max(0, totalBytes - old.sizeBytes)
             if let idx = lruOrder.firstIndex(of: key) {
                 lruOrder.remove(at: idx)
             }
@@ -1466,15 +1900,171 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         while totalBytes + data.count > ProxyMediaRamCache.maxTotalBytes, !lruOrder.isEmpty {
             let evictKey = lruOrder.removeFirst()
             if let removed = entries.removeValue(forKey: evictKey) {
-                totalBytes = max(0, totalBytes - removed.data.count)
+                totalBytes = max(0, totalBytes - removed.sizeBytes)
             }
         }
-        entries[key] = Entry(data: data, contentType: contentType)
+        entries[key] = Entry(data: data, fileUrl: nil, sizeBytes: data.count, contentType: contentType)
         lruOrder.append(key)
         totalBytes += data.count
     }
 
-    func clear() {
+    func put(_ key: String, diskKey: String? = nil, data: Data, contentType: String, expectedGeneration: UInt64? = nil) {
+        guard !data.isEmpty, data.count <= ProxyMediaRamCache.maxDiskEntryBytes else { return }
+        lock.lock()
+        if let exp = expectedGeneration, exp != generation {
+            lock.unlock()
+            return
+        }
+        let dGen = diskGeneration
+        lock.unlock()
+
+        if data.count <= ProxyMediaRamCache.maxEntryBytes {
+            storeRamOnly(key, data: data, contentType: contentType, expectedGeneration: expectedGeneration)
+        }
+
+        let effDiskKey = diskKey ?? key
+        diskIoQueue.async { [weak self] in
+            guard let self = self, self.currentDiskGeneration() == dGen else { return }
+            self.writeDataToDiskOnQueue(diskKey: effDiskKey, data: data, contentType: contentType)
+        }
+    }
+
+    private func writeDataToDiskOnQueue(diskKey: String, data: Data, contentType: String) {
+        guard let dir = ProxyMediaRamCache.diskCacheDir(),
+              let urls = ProxyMediaRamCache.diskFileUrls(forDiskKey: diskKey) else { return }
+        let fm = FileManager.default
+        let hex = ProxyMediaRamCache.sha256Hex(diskKey)
+        let tmpUrl = dir.appendingPathComponent("\(hex).bin.\(UUID().uuidString).tmp", isDirectory: false)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+            try data.write(to: tmpUrl, options: [])
+            if fm.fileExists(atPath: urls.binUrl.path) {
+                _ = try fm.replaceItemAt(urls.binUrl, withItemAt: tmpUrl)
+            } else {
+                try fm.moveItem(at: tmpUrl, to: urls.binUrl)
+            }
+            let metaObj: [String: Any] = [
+                "contentType": contentType,
+                "sizeBytes": data.count,
+                "path": diskKey,
+                "savedAtMs": Int64(Date().timeIntervalSince1970 * 1000.0)
+            ]
+            if let metaBytes = try? JSONSerialization.data(withJSONObject: metaObj, options: []) {
+                try metaBytes.write(to: urls.metaUrl, options: .atomic)
+            }
+            ProxyMediaRamCache.evictDiskLruOnQueue(dir: dir, maxTotalBytes: ProxyMediaRamCache.maxDiskTotalBytes)
+        } catch {
+            try? fm.removeItem(at: tmpUrl)
+        }
+    }
+
+    private func commitStagedDiskFile(
+        stagedTmpUrl: URL,
+        diskKey: String,
+        contentType: String,
+        sizeBytes: Int,
+        expectedDiskGeneration: UInt64
+    ) {
+        diskIoQueue.async { [weak self] in
+            let fm = FileManager.default
+            guard let self = self,
+                  self.currentDiskGeneration() == expectedDiskGeneration,
+                  let dir = ProxyMediaRamCache.diskCacheDir(),
+                  let urls = ProxyMediaRamCache.diskFileUrls(forDiskKey: diskKey) else {
+                try? fm.removeItem(at: stagedTmpUrl)
+                return
+            }
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                if fm.fileExists(atPath: urls.binUrl.path) {
+                    _ = try fm.replaceItemAt(urls.binUrl, withItemAt: stagedTmpUrl)
+                } else {
+                    try fm.moveItem(at: stagedTmpUrl, to: urls.binUrl)
+                }
+                let metaObj: [String: Any] = [
+                    "contentType": contentType,
+                    "sizeBytes": sizeBytes,
+                    "path": diskKey,
+                    "savedAtMs": Int64(Date().timeIntervalSince1970 * 1000.0)
+                ]
+                if let metaBytes = try? JSONSerialization.data(withJSONObject: metaObj, options: []) {
+                    try metaBytes.write(to: urls.metaUrl, options: .atomic)
+                }
+                ProxyMediaRamCache.evictDiskLruOnQueue(dir: dir, maxTotalBytes: ProxyMediaRamCache.maxDiskTotalBytes)
+            } catch {
+                try? fm.removeItem(at: stagedTmpUrl)
+            }
+        }
+    }
+
+    private static func evictDiskLruOnQueue(dir: URL, maxTotalBytes: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let now = Date()
+        var binSizes: [String: Int64] = [:]
+        var binMtimes: [String: Date] = [:]
+        var metaSizes: [String: Int64] = [:]
+        var totalBytes: Int64 = 0
+
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else {
+                continue
+            }
+            let name = url.lastPathComponent
+            let size = Int64(vals.fileSize ?? 0)
+            let mtime = vals.contentModificationDate ?? Date.distantPast
+
+            if name.hasSuffix(".tmp") {
+                if now.timeIntervalSince(mtime) > 600.0 {
+                    try? fm.removeItem(at: url)
+                }
+                continue
+            }
+            if name.hasSuffix(".bin") {
+                let stem = String(name.dropLast(4))
+                binSizes[stem] = size
+                binMtimes[stem] = mtime
+                totalBytes += size
+            } else if name.hasSuffix(".meta") {
+                let stem = String(name.dropLast(5))
+                metaSizes[stem] = size
+                totalBytes += size
+            }
+        }
+
+        for (stem, mSize) in metaSizes where binSizes[stem] == nil {
+            let metaUrl = dir.appendingPathComponent("\(stem).meta", isDirectory: false)
+            try? fm.removeItem(at: metaUrl)
+            totalBytes = max(0, totalBytes - mSize)
+        }
+
+        guard totalBytes > maxTotalBytes else { return }
+        let targetBytes = Int64(Double(maxTotalBytes) * 0.90)
+        let sortedStems = binSizes.keys.sorted { (a, b) -> Bool in
+            let ma = binMtimes[a] ?? Date.distantPast
+            let mb = binMtimes[b] ?? Date.distantPast
+            return ma < mb
+        }
+
+        for stem in sortedStems {
+            if totalBytes <= targetBytes { break }
+            let binUrl = dir.appendingPathComponent("\(stem).bin", isDirectory: false)
+            let metaUrl = dir.appendingPathComponent("\(stem).meta", isDirectory: false)
+            try? fm.removeItem(at: binUrl)
+            try? fm.removeItem(at: metaUrl)
+            totalBytes = max(0, totalBytes - (binSizes[stem] ?? 0) - (metaSizes[stem] ?? 0))
+        }
+    }
+
+    func clearRamOnly() {
         lock.lock()
         generation &+= 1
         entries.removeAll()
@@ -1489,18 +2079,59 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         }
     }
 
+    func clear() {
+        clearRamOnly()
+    }
+
+    func clearDiskCache() {
+        lock.lock()
+        generation &+= 1
+        diskGeneration &+= 1
+        entries.removeAll()
+        lruOrder.removeAll()
+        totalBytes = 0
+        let tasksToCancel = inFlightTasks.values.map { $0.task }
+        inFlightTasks.removeAll()
+        lock.unlock()
+
+        for task in tasksToCancel {
+            task.cancel()
+        }
+
+        diskIoQueue.sync {
+            if let dir = ProxyMediaRamCache.diskCacheDir() {
+                try? FileManager.default.removeItem(at: dir)
+            }
+        }
+    }
+
     func prefetchInBackgroundIfNeeded(
         key: String,
+        diskKey: String? = nil,
         url: URL,
         token: String,
         session: URLSession
     ) {
+        let effDiskKey = diskKey ?? key
         lock.lock()
-        if entries[key] != nil || inFlightTasks[key] != nil {
+        if entries[key] != nil || inFlightTasks[effDiskKey] != nil {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+
+        // Skip network prefetch completely if asset is already persisted on disk!
+        if lookupDiskEntry(diskKey: effDiskKey, touchLru: false) != nil {
+            return
+        }
+
+        lock.lock()
+        if entries[key] != nil || inFlightTasks[effDiskKey] != nil {
             lock.unlock()
             return
         }
         let gen = generation
+        let dGen = diskGeneration
         nextPrefetchToken &+= 1
         let pfToken = nextPrefetchToken
         lock.unlock()
@@ -1514,33 +2145,67 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
             req.setValue("cfk=\(token)", forHTTPHeaderField: "Cookie")
         }
 
-        let task = session.dataTask(with: req) { [weak self] data, response, error in
+        // Stream directly to disk via downloadTask so 150-250 MB 4K HDR videos incur ZERO RAM spike!
+        let task = session.downloadTask(with: req) { [weak self] tempUrl, response, error in
             guard let self = self else { return }
             defer {
                 self.lock.lock()
-                if self.inFlightTasks[key]?.token == pfToken {
-                    self.inFlightTasks.removeValue(forKey: key)
+                if self.inFlightTasks[effDiskKey]?.token == pfToken {
+                    self.inFlightTasks.removeValue(forKey: effDiskKey)
                 }
                 self.lock.unlock()
             }
             guard error == nil,
                   let http = response as? HTTPURLResponse,
                   http.statusCode == 200,
-                  let data = data,
-                  !data.isEmpty,
-                  data.count <= ProxyMediaRamCache.maxEntryBytes else {
+                  let tempUrl = tempUrl else {
                 return
             }
+            guard self.currentDiskGeneration() == dGen else {
+                return
+            }
+            let fm = FileManager.default
+            guard let dir = ProxyMediaRamCache.diskCacheDir(),
+                  let attrs = try? fm.attributesOfItem(atPath: tempUrl.path),
+                  let sizeNum = attrs[.size] as? NSNumber else {
+                return
+            }
+            let sizeBytes = sizeNum.intValue
+            guard sizeBytes >= 1, sizeBytes <= ProxyMediaRamCache.maxDiskEntryBytes else {
+                return
+            }
+
+            let hex = ProxyMediaRamCache.sha256Hex(effDiskKey)
+            let stagedTmpUrl = dir.appendingPathComponent("\(hex).bin.\(UUID().uuidString).tmp", isDirectory: false)
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                try fm.moveItem(at: tempUrl, to: stagedTmpUrl)
+            } catch {
+                try? fm.removeItem(at: stagedTmpUrl)
+                return
+            }
+
             let ctype = http.value(forHTTPHeaderField: "Content-Type") ?? "application/octet-stream"
-            self.put(key, data: data, contentType: ctype, expectedGeneration: gen)
+            if sizeBytes <= 32 * 1024 * 1024,
+               let memData = try? Data(contentsOf: stagedTmpUrl),
+               !memData.isEmpty {
+                self.storeRamOnly(key, data: memData, contentType: ctype, expectedGeneration: gen)
+            }
+            self.commitStagedDiskFile(
+                stagedTmpUrl: stagedTmpUrl,
+                diskKey: effDiskKey,
+                contentType: ctype,
+                sizeBytes: sizeBytes,
+                expectedDiskGeneration: dGen
+            )
         }
 
         lock.lock()
-        if generation != gen || entries[key] != nil || inFlightTasks[key] != nil {
+        if generation != gen || diskGeneration != dGen || entries[key] != nil || inFlightTasks[effDiskKey] != nil {
             lock.unlock()
             return
         }
-        inFlightTasks[key] = (token: pfToken, task: task)
+        inFlightTasks[effDiskKey] = (token: pfToken, task: task)
         lock.unlock()
 
         task.resume()
@@ -1618,7 +2283,7 @@ private final class SpatialRemoteProxy: @unchecked Sendable {
         let pfDelegate = ProxyPrefetchSessionDelegate()
         let pfCfg = URLSessionConfiguration.ephemeral
         pfCfg.timeoutIntervalForRequest = 30.0
-        pfCfg.timeoutIntervalForResource = 120.0
+        pfCfg.timeoutIntervalForResource = 600.0
         pfCfg.httpShouldSetCookies = false
         pfCfg.httpCookieAcceptPolicy = .never
         pfCfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -1633,12 +2298,20 @@ private final class SpatialRemoteProxy: @unchecked Sendable {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            self?.mediaCache.clear()
+            self?.mediaCache.clearRamOnly()
         }
     }
 
     deinit {
         shutdown()
+    }
+
+    func clearMediaCache(includeDisk: Bool) {
+        if includeDisk {
+            mediaCache.clearDiskCache()
+        } else {
+            mediaCache.clearRamOnly()
+        }
     }
 
     func configure(remoteOrigin: String, token: String, isRemote: Bool) throws -> UInt16 {
@@ -1657,13 +2330,13 @@ private final class SpatialRemoteProxy: @unchecked Sendable {
             let existingPort = proxyPort
             stateLock.unlock()
             if originChanged {
-                mediaCache.clear()
+                mediaCache.clearRamOnly()
             }
             return existingPort
         }
         stateLock.unlock()
         if originChanged {
-            mediaCache.clear()
+            mediaCache.clearRamOnly()
         }
 
         let params = NWParameters.tcp
@@ -1796,7 +2469,7 @@ private final class SpatialRemoteProxy: @unchecked Sendable {
             conn.cancelFromOwner()
         }
         sessionDelegate.cancelAll()
-        mediaCache.clear()
+        mediaCache.clearRamOnly()
         urlSession.invalidateAndCancel()
         prefetchSession.invalidateAndCancel()
     }
@@ -1983,6 +2656,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
     private var requestDispatched: Bool = false
     private var headersSent: Bool = false
     private var closed: Bool = false
+    private var activeCacheFileHandle: FileHandle? = nil
 
     // Protected by flowLock
     private var activeTask: URLSessionDataTask? = nil
@@ -1993,6 +2667,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
     private var taskSuspended: Bool = false
     private var transferCancelled: Bool = false
     private var pendingCacheKey: String? = nil
+    private var pendingCacheDiskKey: String? = nil
     private var pendingCacheGeneration: UInt64 = 0
     private var pendingCacheContentType: String = "application/octet-stream"
     private var pendingCacheStatusOk: Bool = false
@@ -2224,12 +2899,14 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
             return
         }
 
-        // 0ms local RAM media cache for MP4/SPZ/JPG assets (eliminates iOS AVPlayer loop stalls over Tunnel
-        // without needing WKWebView blob: URLs!)
+        // 0ms local RAM + Persistent Disk LRU media cache for MP4/SPZ/JPG assets (eliminates iOS AVPlayer loop stalls
+        // over Tunnel and shares cached /spatial_library/ assets across LAN & Oracle Cloud!)
         let isCacheable = (method == "GET" || method == "HEAD") && ProxyMediaRamCache.isCacheablePath(normalizedTarget)
         let cacheKey = isCacheable ? ProxyMediaRamCache.cacheKey(origin: targetCfg.remoteOrigin, normalizedTarget: normalizedTarget) : nil
-        if let key = cacheKey, let cached = mediaCache.get(key) {
-            serveCachedMedia(entry: cached, method: method, rangeHeader: headers["range"])
+        let diskKey = isCacheable ? ProxyMediaRamCache.canonicalDiskKey(origin: targetCfg.remoteOrigin, normalizedTarget: normalizedTarget) : nil
+        if let key = cacheKey,
+           let cached = mediaCache.get(key, diskKey: diskKey),
+           serveCachedMedia(entry: cached, method: method, rangeHeader: headers["range"]) {
             return
         }
 
@@ -2254,9 +2931,10 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
 
         let hasRangeReq = !(headers["range"]?.isEmpty ?? true)
         if let key = cacheKey, method == "GET", hasRangeReq {
-            // Stream the active range request immediately while warming the full asset into local RAM in background
+            // Stream the active range request immediately while warming the full asset to persistent disk LRU in background
             mediaCache.prefetchInBackgroundIfNeeded(
                 key: key,
+                diskKey: diskKey,
                 url: upstreamUrl,
                 token: targetCfg.token,
                 session: prefetchSession
@@ -2277,11 +2955,13 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         isHeadRequest = (method == "HEAD")
         if let key = cacheKey, method == "GET", !hasRangeReq {
             pendingCacheKey = key
+            pendingCacheDiskKey = diskKey
             pendingCacheGeneration = cacheGen
             pendingCacheBuffer = Data()
             pendingCacheStatusOk = false
         } else {
             pendingCacheKey = nil
+            pendingCacheDiskKey = nil
             pendingCacheGeneration = 0
             pendingCacheBuffer = nil
             pendingCacheStatusOk = false
@@ -2292,9 +2972,9 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         task.resume()
     }
 
-    private func serveCachedMedia(entry: ProxyMediaRamCache.Entry, method: String, rangeHeader: String?) {
-        guard !closed else { return }
-        let total = entry.data.count
+    private func serveCachedMedia(entry: ProxyMediaRamCache.Entry, method: String, rangeHeader: String?) -> Bool {
+        guard !closed else { return true }
+        let total = entry.sizeBytes
         var statusCode = 200
         var start = 0
         var end = max(0, total - 1)
@@ -2342,12 +3022,26 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
                     ].joined(separator: "\r\n")
                     headersSent = true
                     sendFinalResponseAndClose(Data(resp416.utf8))
-                    return
+                    return true
                 }
             }
         }
 
         let sliceLen = total > 0 ? (end - start + 1) : 0
+        if method != "HEAD" && sliceLen > 0 && entry.data == nil {
+            guard let fileUrl = entry.fileUrl,
+                  let fh = try? FileHandle(forReadingFrom: fileUrl) else {
+                return false
+            }
+            do {
+                try fh.seek(toOffset: UInt64(start))
+            } catch {
+                try? fh.close()
+                return false
+            }
+            activeCacheFileHandle = fh
+        }
+
         var headerLines: [String] = [
             "HTTP/1.1 \(statusCode) \(ProxyConnectionHandler.httpReasonPhrase(for: statusCode))",
             "Content-Type: \(ProxyConnectionHandler.sanitizeHeaderValue(entry.contentType))",
@@ -2368,9 +3062,9 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         headersSent = true
         if method == "HEAD" || sliceLen == 0 {
             sendFinalResponseAndClose(headerData)
-            return
+            return true
         }
-        // Stream cached RAM slice in bounded 256 KB chunks sequentially over loopback so we never
+        // Stream cached RAM or Disk slice in bounded 256 KB chunks sequentially over loopback so we never
         // allocate a duplicate multi-megabyte buffer per Range request (protects 4 GB iPhone 12 from Jetsam).
         // NOTE: Every `.defaultMessage` send MUST pass `isComplete: true` so Network.framework completes the
         // logical message block and never deadlocks the subsequent `.finalMessage` (TCP FIN) send!
@@ -2387,6 +3081,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
                 self.sendNextCachedChunk(entry: entry, nextOffset: start, endInclusive: end)
             }
         )
+        return true
     }
 
     private func sendNextCachedChunk(
@@ -2408,10 +3103,23 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
             return
         }
         let chunkLen = min(ProxyConnectionHandler.cachedStreamChunkBytes, remaining)
-        let chunkEnd = nextOffset + chunkLen
-        let isLast = chunkEnd > endInclusive
-        let baseIdx = entry.data.startIndex
-        let chunk = entry.data.subdata(in: (baseIdx + nextOffset)..<(baseIdx + chunkEnd))
+        let chunk: Data
+        if let memData = entry.data {
+            let chunkEnd = nextOffset + chunkLen
+            let baseIdx = memData.startIndex
+            chunk = memData.subdata(in: (baseIdx + nextOffset)..<(baseIdx + chunkEnd))
+        } else if let fh = activeCacheFileHandle {
+            guard let diskChunk = try? fh.read(upToCount: chunkLen), !diskChunk.isEmpty else {
+                self.closeAndCleanup()
+                return
+            }
+            chunk = diskChunk
+        } else {
+            self.closeAndCleanup()
+            return
+        }
+        let actualEnd = nextOffset + chunk.count
+        let isLast = actualEnd > endInclusive
         connection.send(
             content: chunk,
             contentContext: isLast ? .finalMessage : .defaultMessage,
@@ -2422,7 +3130,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
                     self.closeAndCleanup()
                     return
                 }
-                self.sendNextCachedChunk(entry: entry, nextOffset: chunkEnd, endInclusive: endInclusive)
+                self.sendNextCachedChunk(entry: entry, nextOffset: actualEnd, endInclusive: endInclusive)
             }
         )
     }
@@ -2456,6 +3164,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
                     pendingCacheContentType = ctype
                 } else {
                     pendingCacheKey = nil
+                    pendingCacheDiskKey = nil
                     pendingCacheBuffer = nil
                     pendingCacheStatusOk = false
                 }
@@ -2512,6 +3221,7 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
                 pendingCacheBuffer?.append(data)
             } else {
                 pendingCacheKey = nil
+                pendingCacheDiskKey = nil
                 pendingCacheBuffer = nil
                 pendingCacheStatusOk = false
             }
@@ -2558,17 +3268,19 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         activeTask = nil
         taskSuspended = false
         let commitKey = (error == nil && pendingCacheStatusOk) ? pendingCacheKey : nil
+        let commitDiskKey = (commitKey != nil) ? pendingCacheDiskKey : nil
         let commitGen = pendingCacheGeneration
         let commitData = (commitKey != nil) ? pendingCacheBuffer : nil
         let commitType = pendingCacheContentType
         pendingCacheKey = nil
+        pendingCacheDiskKey = nil
         pendingCacheGeneration = 0
         pendingCacheBuffer = nil
         pendingCacheStatusOk = false
         flowLock.unlock()
 
         if let k = commitKey, let d = commitData, !d.isEmpty {
-            mediaCache.put(k, data: d, contentType: commitType, expectedGeneration: commitGen)
+            mediaCache.put(k, diskKey: commitDiskKey, data: d, contentType: commitType, expectedGeneration: commitGen)
         }
 
         connQueue.async { [weak self] in
@@ -2629,12 +3341,18 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         guard !closed else { return }
         closed = true
 
+        if let fh = activeCacheFileHandle {
+            activeCacheFileHandle = nil
+            try? fh.close()
+        }
+
         flowLock.lock()
         transferCancelled = true
         let taskToCancel = activeTask
         activeTask = nil
         taskSuspended = false
         pendingCacheKey = nil
+        pendingCacheDiskKey = nil
         pendingCacheBuffer = nil
         pendingCacheStatusOk = false
         flowLock.unlock()

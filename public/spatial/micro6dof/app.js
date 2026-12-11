@@ -457,6 +457,8 @@ const btnBulletSmaller = document.getElementById('btn-bullet-smaller');
 const btnBulletLarger = document.getElementById('btn-bullet-larger');
 const btnBulletExit = document.getElementById('btn-bullet-exit');
 const errBanner = document.getElementById('error-banner');
+const localCacheStatusEl = document.getElementById('local-cache-status');
+const btnCacheClear = document.getElementById('btn-cache-clear');
 const presetButtons = Array.from(document.querySelectorAll('.preset-btn'));
 
 const _uaBoot = navigator.userAgent || '';
@@ -779,6 +781,7 @@ const state = {
   playbackRate: 1.0,
   speedPopoverOpen: false,
   supportsNativeVrOverlay: false,
+  _lastVrGazeFromNative: false,
   _nativeVrOverlaySentActive: false,
   _lastNativeVrOverlaySig: '',
   _lastNativeVrOverlayPushMs: 0,
@@ -1031,12 +1034,15 @@ const vrBoxUi = new Micro6dofVrBoxUi({
     }
     syncTouchSheetUi();
   },
-  onSubModalOpen() {
+  onSubModalOpen(modalKind) {
     if (state.placementOpen) {
       togglePlacementModal(false);
     }
     if (state.hdrTuneOpen) {
       toggleHdrTuneModal(false);
+    }
+    if (modalKind === 'server') {
+      refreshLocalCacheStatus().catch(() => {});
     }
   },
   isAnySubModalOpen() {
@@ -1509,6 +1515,10 @@ let lastRafTs = 0;
 let lastHudTs = 0;
 const _forwardLocal = [0, 0, -1];
 const _forwardWorld = [0, 0, -1];
+const _nativeVrGazePosScratch = new Float32Array(3);
+const _nativeVrGazeQuatScratch = new Float32Array(4);
+const _nativeVrGazePoseOut = { pos: _nativeVrGazePosScratch, quat: _nativeVrGazeQuatScratch, fromNative: true };
+const _jsVrGazePoseOut = { pos: null, quat: null, fromNative: false };
 
 function recordFrameDelta(now) {
   let dtSec = 1 / 60;
@@ -2407,6 +2417,180 @@ function canUseNativePlayerV2() {
   );
 }
 
+function ingestNativePoseTelemetryEvent(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  const rawPos = ev.headPos;
+  const rawQuat = ev.headQuat;
+  const hasPos = (Array.isArray(rawPos) || ArrayBuffer.isView(rawPos))
+    && rawPos.length >= 3
+    && Number.isFinite(rawPos[0])
+    && Number.isFinite(rawPos[1])
+    && Number.isFinite(rawPos[2]);
+  let hasQuat = false;
+  let qx = 0;
+  let qy = 0;
+  let qz = 0;
+  let qw = 1;
+  if (
+    (Array.isArray(rawQuat) || ArrayBuffer.isView(rawQuat))
+    && rawQuat.length >= 4
+    && Number.isFinite(rawQuat[0])
+    && Number.isFinite(rawQuat[1])
+    && Number.isFinite(rawQuat[2])
+    && Number.isFinite(rawQuat[3])
+  ) {
+    qx = rawQuat[0];
+    qy = rawQuat[1];
+    qz = rawQuat[2];
+    qw = rawQuat[3];
+    const lenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+    if (Number.isFinite(lenSq) && lenSq > 1e-6) {
+      const invLen = 1 / Math.sqrt(lenSq);
+      qx *= invLen;
+      qy *= invLen;
+      qz *= invLen;
+      qw *= invLen;
+      hasQuat = true;
+    }
+  }
+  if (!hasPos || !hasQuat) return false;
+  const prevResetSeq = state.nativePoseTelemetry?.resetSeq ?? null;
+  const hasResetSeq = Number.isFinite(ev.resetSeq);
+  const nextResetSeq = hasResetSeq ? ev.resetSeq : prevResetSeq;
+  state.nativePoseTelemetry = {
+    headPos: [rawPos[0], rawPos[1], rawPos[2]],
+    headQuat: [qx, qy, qz, qw],
+    dof: Number.isFinite(ev.dof) ? ev.dof : (state.nativePoseTelemetry?.dof ?? 0),
+    trackingState: typeof ev.trackingState === 'string'
+      ? ev.trackingState
+      : (state.nativePoseTelemetry?.trackingState || 'unknown'),
+    resetSeq: nextResetSeq,
+    ts: performance.now(),
+  };
+  if (hasResetSeq && prevResetSeq !== null && ev.resetSeq !== prevResetSeq) {
+    vrBoxUi.onRecenter();
+  }
+  return true;
+}
+
+function resolveActiveVrGazePose(sampled, nowMs = performance.now()) {
+  const tel = state.nativePoseTelemetry;
+  if (isNativeVrOverlayActive() && !state.replayActive && tel) {
+    const telTs = tel.ts || 0;
+    if (Number.isFinite(telTs) && telTs > 0 && (nowMs - telTs) < 450) {
+      const hp = tel.headPos;
+      const hq = tel.headQuat;
+      if (
+        (Array.isArray(hp) || ArrayBuffer.isView(hp)) && hp.length >= 3 &&
+        Number.isFinite(hp[0]) && Number.isFinite(hp[1]) && Number.isFinite(hp[2]) &&
+        (Array.isArray(hq) || ArrayBuffer.isView(hq)) && hq.length >= 4 &&
+        Number.isFinite(hq[0]) && Number.isFinite(hq[1]) && Number.isFinite(hq[2]) && Number.isFinite(hq[3])
+      ) {
+        const lenSq = hq[0] * hq[0] + hq[1] * hq[1] + hq[2] * hq[2] + hq[3] * hq[3];
+        if (Number.isFinite(lenSq) && lenSq > 1e-6) {
+          const invLen = 1 / Math.sqrt(lenSq);
+          _nativeVrGazePosScratch[0] = hp[0];
+          _nativeVrGazePosScratch[1] = hp[1];
+          _nativeVrGazePosScratch[2] = hp[2];
+          _nativeVrGazeQuatScratch[0] = hq[0] * invLen;
+          _nativeVrGazeQuatScratch[1] = hq[1] * invLen;
+          _nativeVrGazeQuatScratch[2] = hq[2] * invLen;
+          _nativeVrGazeQuatScratch[3] = hq[3] * invLen;
+          return _nativeVrGazePoseOut;
+        }
+      }
+    }
+  }
+  _jsVrGazePoseOut.pos = sampled.pos;
+  _jsVrGazePoseOut.quat = sampled.quat;
+  return _jsVrGazePoseOut;
+}
+
+function formatBytesMb(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '0.0 MB';
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function normalizeCacheStats(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {};
+  const pickNum = (...vals) => {
+    for (const v of vals) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) return v;
+    }
+    return 0;
+  };
+  const mediaBytes = pickNum(r.mediaBytes, r.videoBytes, r.media?.bytes, r.buckets?.media?.bytes);
+  const spzBytes = pickNum(r.spzBytes, r.splatBytes, r.spz?.bytes, r.buckets?.spz?.bytes);
+  const roomsBytes = pickNum(r.roomsBytes, r.roomBytes, r.rooms?.bytes, r.buckets?.rooms?.bytes);
+  const summedBytes = mediaBytes + spzBytes + roomsBytes;
+  const totalBytes = pickNum(r.totalBytes, r.bytes, r.totalDiskBytes) || summedBytes;
+  const mediaCount = pickNum(r.mediaCount, r.mediaFiles, r.videoCount, r.media?.count, r.media?.files, r.buckets?.media?.count);
+  const spzCount = pickNum(r.spzCount, r.spzFiles, r.splatCount, r.spz?.count, r.spz?.files, r.buckets?.spz?.count);
+  const roomsCount = pickNum(r.roomsCount, r.roomsFiles, r.roomCount, r.rooms?.count, r.rooms?.files, r.buckets?.rooms?.count);
+  const summedCount = mediaCount + spzCount + roomsCount;
+  const itemCount = pickNum(r.totalCount, r.totalFiles, r.itemCount, r.fileCount, r.entryCount, r.count) || summedCount;
+  return { totalBytes, mediaBytes, spzBytes, roomsBytes, itemCount };
+}
+
+async function refreshLocalCacheStatus() {
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  if (!dispPlugin || typeof dispPlugin.getCacheStats !== 'function') {
+    if (localCacheStatusEl) localCacheStatusEl.textContent = '本地缓存：浏览器自动管理';
+    if (btnCacheClear) btnCacheClear.hidden = true;
+    return null;
+  }
+  if (btnCacheClear) btnCacheClear.hidden = false;
+  try {
+    const raw = await dispPlugin.getCacheStats();
+    const stats = normalizeCacheStats(raw);
+    const text = (stats.totalBytes <= 0 && stats.itemCount <= 0)
+      ? '本地缓存：0.0 MB（暂无缓存）'
+      : stats.itemCount > 0
+        ? `本地缓存：共 ${formatBytesMb(stats.totalBytes)}（视频 ${formatBytesMb(stats.mediaBytes)} · 3DGS ${formatBytesMb(stats.spzBytes)} · 场景 ${formatBytesMb(stats.roomsBytes)}，${stats.itemCount} 项）`
+        : `本地缓存：共 ${formatBytesMb(stats.totalBytes)}（视频 ${formatBytesMb(stats.mediaBytes)} · 3DGS ${formatBytesMb(stats.spzBytes)} · 场景 ${formatBytesMb(stats.roomsBytes)}）`;
+    if (localCacheStatusEl) localCacheStatusEl.textContent = text;
+    return { ...stats, text };
+  } catch (err) {
+    if (localCacheStatusEl) {
+      localCacheStatusEl.textContent = `本地缓存：读取失败 (${err?.message || err})`;
+    }
+    return null;
+  }
+}
+
+async function clearLocalCache(scope = 'all') {
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  if (!dispPlugin || typeof dispPlugin.clearCache !== 'function') {
+    if (localCacheStatusEl) localCacheStatusEl.textContent = '本地缓存：浏览器自动管理';
+    return { ok: false, unsupported: true };
+  }
+  if (btnCacheClear) {
+    btnCacheClear.disabled = true;
+    btnCacheClear.textContent = '清理中…';
+  }
+  try {
+    const result = await dispPlugin.clearCache({ scope: scope || 'all' });
+    const stats = await refreshLocalCacheStatus();
+    const msg = '已清理本地缓存';
+    if (localCacheStatusEl && (!stats || stats.totalBytes <= 0)) {
+      localCacheStatusEl.textContent = `本地缓存：0.0 MB（${msg}）`;
+    }
+    if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 2000);
+    else if (typeof monoToast !== 'undefined' && monoToast) monoToast.show(msg, 2000);
+    return { ok: true, result, stats };
+  } catch (err) {
+    const errText = `清理缓存失败: ${err?.message || err}`;
+    if (localCacheStatusEl) localCacheStatusEl.textContent = errText;
+    return { ok: false, error: err?.message || String(err) };
+  } finally {
+    if (btnCacheClear) {
+      btnCacheClear.disabled = false;
+      btnCacheClear.textContent = '🧹 清理缓存';
+    }
+  }
+}
+
 async function probeNativeCapabilities() {
   const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   let caps = { kernelApiVersion: 1, rendererBackend: 'webgl_fallback' };
@@ -2460,14 +2644,7 @@ async function probeNativeCapabilities() {
         if (Number.isFinite(ev.effectiveEdrCap)) {
           state.liveEffectiveEdrCap = ev.effectiveEdrCap;
         }
-        if (Array.isArray(ev.headPos) || Array.isArray(ev.headQuat) || Number.isFinite(ev.dof) || typeof ev.trackingState === 'string') {
-          state.nativePoseTelemetry = {
-            headPos: Array.isArray(ev.headPos) ? ev.headPos.slice(0, 3) : (state.nativePoseTelemetry?.headPos || [0, 0, 0]),
-            headQuat: Array.isArray(ev.headQuat) ? ev.headQuat.slice(0, 4) : (state.nativePoseTelemetry?.headQuat || [0, 0, 0, 1]),
-            dof: Number.isFinite(ev.dof) ? ev.dof : (state.nativePoseTelemetry?.dof ?? 0),
-            trackingState: typeof ev.trackingState === 'string' ? ev.trackingState : (state.nativePoseTelemetry?.trackingState || 'unknown'),
-          };
-        }
+        ingestNativePoseTelemetryEvent(ev);
       });
       if (h1) state._nativeV2ListenerHandles.push(h1);
     } catch (_) {}
@@ -2480,6 +2657,13 @@ async function probeNativeCapabilities() {
         }
       });
       if (h2) state._nativeV2ListenerHandles.push(h2);
+    } catch (_) {}
+    try {
+      const h3 = await dispPlugin.addListener('nativeVrPose', (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        ingestNativePoseTelemetryEvent(ev);
+      });
+      if (h3) state._nativeV2ListenerHandles.push(h3);
     } catch (_) {}
   }
   return caps;
@@ -2501,6 +2685,7 @@ function stripPngDataUrl(canvasEl) {
 }
 
 function disableNativeVrOverlayQuadsIfNeeded() {
+  state._lastVrGazeFromNative = false;
   if (!state._nativeVrOverlaySentActive) return;
   state._nativeVrOverlaySentActive = false;
   state._lastNativeVrOverlaySig = '';
@@ -3764,24 +3949,45 @@ function renderStandbyFrame(dtSec = 1 / 60) {
 
   if (state.viewMode === 'sbs') {
     let gazeState = null;
+    let renderPos = sampled.pos;
+    let renderQuat = sampled.quat;
     if (!captureMode) {
-      quatRotateVec3(_forwardWorld, sampled.quat, _forwardLocal);
+      const vrPose = resolveActiveVrGazePose(sampled, now);
+      state._lastVrGazeFromNative = Boolean(vrPose.fromNative);
+      if (vrPose.fromNative) {
+        state.headPos[0] = vrPose.pos[0];
+        state.headPos[1] = vrPose.pos[1];
+        state.headPos[2] = vrPose.pos[2];
+        state.headQuat[0] = vrPose.quat[0];
+        state.headQuat[1] = vrPose.quat[1];
+        state.headQuat[2] = vrPose.quat[2];
+        state.headQuat[3] = vrPose.quat[3];
+        renderPos = vrPose.pos;
+        renderQuat = vrPose.quat;
+      }
+      quatRotateVec3(_forwardWorld, vrPose.quat, _forwardLocal);
       const cap = renderer.getCapsuleWorldLayout();
+      const gazeSampled = vrPose.fromNative
+        ? { ...sampled, pos: vrPose.pos, quat: vrPose.quat }
+        : sampled;
       gazeState = vrBoxUi.updateGaze(
         now,
         dtSec,
-        sampled.pos,
+        vrPose.pos,
         _forwardWorld,
         cap.pos,
         cap.halfW,
         cap.halfH,
-        buildVrGazeMetaState(sampled)
+        buildVrGazeMetaState(gazeSampled)
       );
-      updateVrAssist(now, sampled);
+      updateVrAssist(now, gazeSampled);
       pushNativeVrOverlayQuads(gazeState, now);
+    } else {
+      state._lastVrGazeFromNative = false;
     }
-    renderer.renderSbsStandbyFrame(sampled.pos, sampled.quat, gazeState);
+    renderer.renderSbsStandbyFrame(renderPos, renderQuat, gazeState);
   } else {
+    state._lastVrGazeFromNative = false;
     renderer.renderEnvironmentPreview(sampled.pos, sampled.quat);
   }
   fulfillPendingRafPngCapture();
@@ -3826,32 +4032,53 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     }
   }
 
-  // Sync window-relative clamped physPose for HUD & backward-compatible getPose()
-  const clamped = clampPhysPose(sampled.pos[0], sampled.pos[1], -sampled.pos[2], state.meta.pose_limits);
-  state.physPose.dxM = clamped.dxM;
-  state.physPose.dyM = clamped.dyM;
-  state.physPose.dzM = clamped.dzM;
-
   let gazeState = null;
+  let renderPos = sampled.pos;
+  let renderQuat = sampled.quat;
   if (state.viewMode === 'sbs' && !captureMode) {
-    quatRotateVec3(_forwardWorld, sampled.quat, _forwardLocal);
+    const vrPose = resolveActiveVrGazePose(sampled, now);
+    state._lastVrGazeFromNative = Boolean(vrPose.fromNative);
+    if (vrPose.fromNative) {
+      state.headPos[0] = vrPose.pos[0];
+      state.headPos[1] = vrPose.pos[1];
+      state.headPos[2] = vrPose.pos[2];
+      state.headQuat[0] = vrPose.quat[0];
+      state.headQuat[1] = vrPose.quat[1];
+      state.headQuat[2] = vrPose.quat[2];
+      state.headQuat[3] = vrPose.quat[3];
+      renderPos = vrPose.pos;
+      renderQuat = vrPose.quat;
+    }
+    quatRotateVec3(_forwardWorld, vrPose.quat, _forwardLocal);
     const cap = renderer.getCapsuleWorldLayout();
+    const gazeSampled = vrPose.fromNative
+      ? { ...sampled, pos: vrPose.pos, quat: vrPose.quat }
+      : sampled;
     gazeState = vrBoxUi.updateGaze(
       now,
       dtSec,
-      sampled.pos,
+      vrPose.pos,
       _forwardWorld,
       cap.pos,
       cap.halfW,
       cap.halfH,
-      buildVrGazeMetaState(sampled)
+      buildVrGazeMetaState(gazeSampled)
     );
-    updateVrAssist(now, sampled);
+    updateVrAssist(now, gazeSampled);
     pushNativeVrOverlayQuads(gazeState, now);
-  } else if (!captureMode) {
-    disableNativeVrOverlayQuadsIfNeeded();
-    vrStatusNotices.update(now, { videoDriven: !state.nativeHdrMetalActive && !state.bulletActive });
+  } else {
+    state._lastVrGazeFromNative = false;
+    if (!captureMode) {
+      disableNativeVrOverlayQuadsIfNeeded();
+      vrStatusNotices.update(now, { videoDriven: !state.nativeHdrMetalActive && !state.bulletActive });
+    }
   }
+
+  // Sync window-relative clamped physPose for HUD & backward-compatible getPose()
+  const clamped = clampPhysPose(renderPos[0], renderPos[1], -renderPos[2], state.meta.pose_limits);
+  state.physPose.dxM = clamped.dxM;
+  state.physPose.dyM = clamped.dyM;
+  state.physPose.dzM = clamped.dzM;
 
   const hasRvfc = !state.nativePlayerV2Active && typeof video.requestVideoFrameCallback === 'function';
   if (hasRvfc && !video.paused && state._rvfcHandle === null) {
@@ -3869,7 +4096,7 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     && Math.abs(curVidTime - state._lastUploadedVideoTime) > 1e-4;
   const portalVisible = !renderer.bulletTime || renderer.bulletTime.fade < 0.55;
   const shouldUpload = !state.nativeHdrMetalActive && !state.nativePlayerV2Active && portalVisible && (forceTexUpload || state.videoDirty || fallbackFrameAdvanced);
-  const pose = renderer.renderSixDofFrame(sampled.pos, sampled.quat, shouldUpload, gazeState);
+  const pose = renderer.renderSixDofFrame(renderPos, renderQuat, shouldUpload, gazeState);
   if (shouldUpload) {
     state.videoDirty = false;
     state._lastUploadedVideoTime = curVidTime;
@@ -3983,18 +4210,24 @@ function setHeadPose(opts = {}, shouldRender = true) {
 }
 
 function getHeadPose() {
-  const sampled = poseController.sample(performance.now());
-  const euler = quatToEulerDeg(sampled.quat);
+  const now = performance.now();
+  const sampled = poseController.sample(now);
+  const vrPose = resolveActiveVrGazePose(sampled, now);
+  const pos = vrPose.pos;
+  const quat = vrPose.quat;
+  const euler = quatToEulerDeg(quat);
   return {
-    x: +sampled.pos[0].toFixed(4),
-    y: +sampled.pos[1].toFixed(4),
-    z: +sampled.pos[2].toFixed(4),
+    x: +pos[0].toFixed(4),
+    y: +pos[1].toFixed(4),
+    z: +pos[2].toFixed(4),
     yawDeg: euler.yawDeg,
     pitchDeg: euler.pitchDeg,
     rollDeg: euler.rollDeg,
-    quat: [sampled.quat[0], sampled.quat[1], sampled.quat[2], sampled.quat[3]],
-    source: sampled.source,
-    trackingState: sampled.trackingState,
+    quat: [quat[0], quat[1], quat[2], quat[3]],
+    source: vrPose.fromNative ? 'native' : sampled.source,
+    trackingState: vrPose.fromNative
+      ? (state.nativePoseTelemetry?.trackingState || sampled.trackingState)
+      : sampled.trackingState,
   };
 }
 
@@ -4651,6 +4884,14 @@ function recenterAll({ lieDown = null, postureMode = null, anchorYawRad = null, 
   state.headQuat[1] = 0;
   state.headQuat[2] = 0;
   state.headQuat[3] = 1;
+  if (state.nativePoseTelemetry) {
+    state.nativePoseTelemetry = {
+      ...state.nativePoseTelemetry,
+      headPos: [0, 0, 0],
+      headQuat: [0, 0, 0, 1],
+      ts: performance.now(),
+    };
+  }
   if (state.bulletActive && renderer) {
     renderer.resetBulletTimeTransform();
   }
@@ -6022,6 +6263,7 @@ window.__MICRO6DOF_TEST__ = {
     supported: Boolean(state.supportsNativeVrOverlay),
     active: isNativeVrOverlayActive(),
     sentActive: Boolean(state._nativeVrOverlaySentActive),
+    vrGazePoseSource: state._lastVrGazeFromNative ? 'native_sot' : 'js_pose',
   }),
   setHudHidden: (hidden) => setHudHidden(hidden),
   setEnvironment,
@@ -6202,6 +6444,8 @@ window.__MICRO6DOF_TEST__ = {
   }),
   getOtaSummary: () => (otaUpdater ? otaUpdater.getSummary() : null),
   checkOtaUpdate: (opts) => runMicro6dofOtaCheck(opts || { manual: true, applyNow: false }),
+  refreshLocalCacheStatus,
+  clearLocalCache,
   startNativeWorld: (opts) => poseController.startNativeWorld(opts),
   startNativeReplay: (opts) => poseController.startNativeReplay(opts),
   getStats() {
@@ -6828,6 +7072,11 @@ bindElClick('btn-vts-replay', () => {
 bindElClick('btn-vts-open-placement', () => togglePlacementModal(true));
 bindElClick('btn-vts-open-calib', () => vrBoxUi.toggleCalibModal(true));
 bindElClick('btn-vts-open-server', () => vrBoxUi.toggleServerModal(true));
+if (btnCacheClear) {
+  btnCacheClear.addEventListener('click', () => {
+    clearLocalCache('all');
+  });
+}
 if (vrTouchSheetEl) {
   for (const tBtn of Array.from(vrTouchSheetEl.querySelectorAll('.vts-track-btn'))) {
     tBtn.addEventListener('click', () => {
@@ -7348,6 +7597,7 @@ async function runIosSimSmoke() {
       }
     }
     await probeNativeCapabilities();
+    refreshLocalCacheStatus().catch(() => {});
     refreshHdrCapability();
     if (initialReplayPreset) {
       poseController.startReplayTrace(initialReplayPreset, { loop: true });

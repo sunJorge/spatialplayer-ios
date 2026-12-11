@@ -3318,12 +3318,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeRoomUCenterOffset: Float = 0.50
     private var roomLoadGeneration: UInt64 = 0
     private let roomLoadQueue = DispatchQueue(label: "com.antigravity.spatialplayer.room.load", qos: .userInitiated)
+    private let roomBgRefreshQueue = DispatchQueue(label: "com.antigravity.spatialplayer.room.manifestrefresh", qos: .utility)
     private let roomAssetLock = NSLock()
     private var remoteAssetBaseUrls: [String] = []
     private var parsedRoomManifest: [String: RoomManifestEntry] = [:]
     private var activeRoomManifestRev: String = ""
+    private var activeRoomManifestHash: String = ""
     private var attemptedUnknownCustomRoomIds: Set<String> = []
     private var loadedManifestBaseSig: String = ""
+    private var lastBgManifestRefreshSec: Double = 0.0
+    private var lastBgManifestRefreshBaseSig: String = ""
+    private var bgManifestRefreshInFlight: Bool = false
     private let roomAssetSessionDelegate = RoomAssetTrustDelegate()
     private var roomAssetSession: URLSession? = nil
 
@@ -3557,8 +3562,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var gazeDwellProgress: Float = 0.0
 
     public var onPlayerStateChanged: (([String: Any]) -> Void)?
+    public var onNativeVrPoseTick: (([String: Any]) -> Void)?
     public var onGazeAction: (([String: Any]) -> Void)?
     private var lastStateEmitSec: Double = 0.0
+    private var lastVrPoseEmitSec: Double = 0.0
+    private var lastEmittedVrResetSeq: UInt64 = UInt64.max
     private var lastFpsWindowSec: Double = 0.0
     private var fpsFrameCount: Int = 0
     private var measuredFps: Double = 0.0
@@ -4194,8 +4202,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             // Invalidate in-memory manifest so the latest online rooms_manifest.json is immediately fetched & applied
             parsedRoomManifest.removeAll()
             activeRoomManifestRev = ""
+            activeRoomManifestHash = ""
             attemptedUnknownCustomRoomIds.removeAll()
             loadedManifestBaseSig = ""
+            lastBgManifestRefreshSec = 0.0
+            lastBgManifestRefreshBaseSig = ""
         }
         roomAssetLock.unlock()
         if changed {
@@ -4210,6 +4221,35 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     }
                 }
             }
+        }
+    }
+
+    public func clearRoomCaches() {
+        roomAssetLock.lock()
+        roomMeshCache.removeAll()
+        parsedRoomManifest.removeAll()
+        activeRoomManifestRev = ""
+        activeRoomManifestHash = ""
+        loadedManifestBaseSig = ""
+        lastBgManifestRefreshSec = 0.0
+        lastBgManifestRefreshBaseSig = ""
+        attemptedUnknownCustomRoomIds.removeAll()
+        roomAssetLock.unlock()
+
+        if let dir = SpzCodec.spatialRoomsCacheDir() {
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let clearMainState = { [weak self] in
+            guard let self = self else { return }
+            self.activeRoomLoadSettledEnvId = ""
+            self.activePanoKey = ""
+            self.loadingPanoKey = ""
+        }
+        if Thread.isMainThread {
+            clearMainState()
+        } else {
+            DispatchQueue.main.async(execute: clearMainState)
         }
     }
 
@@ -5188,6 +5228,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         videoOutput = nil
         lastPixelBuffer = nil
         currentVideoUrl = ""
+        lastVrPoseEmitSec = 0.0
+        lastEmittedVrResetSeq = UInt64.max
         sceneHiSmooth = 0.95
         sceneMidSmooth = 0.22
         sceneMeterInitialized = false
@@ -5297,6 +5339,38 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return items
     }
 
+    private func emitNativeVrPoseIfNeeded(
+        nowSec: Double,
+        poseSnap: NativePoseFusionEngine.Snapshot,
+        headPos: SIMD3<Float>,
+        isSbs: Bool
+    ) {
+        guard let cb = onNativeVrPoseTick, nativeV2Configured else { return }
+        vrOverlayLock.lock()
+        let overlayOn = vrOverlayEnabled
+        vrOverlayLock.unlock()
+        guard isSbs && (overlayOn || v2ViewMode == "sbs") else { return }
+        let resetChanged = (poseSnap.resetSeq != lastEmittedVrResetSeq)
+        if !resetChanged && (nowSec - lastVrPoseEmitSec) < 0.014 {
+            return
+        }
+        lastVrPoseEmitSec = nowSec
+        lastEmittedVrResetSeq = poseSnap.resetSeq
+        cb([
+            "headPos": [Double(headPos.x), Double(headPos.y), Double(headPos.z)],
+            "headQuat": [
+                Double(poseSnap.headQuat.imag.x),
+                Double(poseSnap.headQuat.imag.y),
+                Double(poseSnap.headQuat.imag.z),
+                Double(poseSnap.headQuat.real)
+            ],
+            "dof": poseSnap.dof,
+            "trackingState": poseSnap.trackingState,
+            "resetSeq": Int(poseSnap.resetSeq),
+            "tMs": nowSec * 1000.0
+        ])
+    }
+
     private func emitPlayerStateIfNeeded(force: Bool) {
         guard let cb = onPlayerStateChanged else { return }
         let now = CACurrentMediaTime()
@@ -5347,7 +5421,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "headPos": [Double(poseSnap.headPos.x), Double(poseSnap.headPos.y), Double(poseSnap.headPos.z)],
             "headQuat": [Double(poseSnap.headQuat.imag.x), Double(poseSnap.headQuat.imag.y), Double(poseSnap.headQuat.imag.z), Double(poseSnap.headQuat.real)],
             "dof": poseSnap.dof,
-            "trackingState": poseSnap.trackingState
+            "trackingState": poseSnap.trackingState,
+            "resetSeq": Int(poseSnap.resetSeq)
         ]
         if !v2ActiveMomentId.isEmpty {
             payload["momentId"] = v2ActiveMomentId
@@ -5927,6 +6002,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
         let effHeadPos = pose.headPos
         let zNearM = cushion.zNearM
+        emitNativeVrPoseIfNeeded(nowSec: nowSec, poseSnap: pose, headPos: effHeadPos, isSbs: isSbs)
 
         let effIpdMm = isSbs ? SpatialHdrMetalView.computePercivalComfortIpd(ipdMm: v2IpdMm, effDistM: cushion.effDistM) : 0.0
         let halfIpd: Float = isSbs ? (effIpdMm * 0.0005) : 0.0
@@ -7250,20 +7326,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomLoadQueue.async { [weak self] in
             guard let self = self else { return }
 
-            // 1. Online-first rooms_manifest.json refresh (remote server -> Library/Caches/SpatialRooms -> Bundle.main)
+            // 1. Stale-While-Revalidate manifest loading:
+            //    - Cold start / normal room switch (!forceReload && !pendingCustomLookup): load local-only manifest
+            //      in <2ms (ZERO network wait!) and trigger a throttled non-blocking background remote check.
+            //    - Explicit forceReload or unknown custom room lookup: fetch online-first synchronously.
             self.roomAssetLock.lock()
-            let needManifestLoad = forceReload || pendingCustomLookup || self.parsedRoomManifest.isEmpty || (self.loadedManifestBaseSig != baseSig && !remoteBases.isEmpty)
+            let manifestEmpty = self.parsedRoomManifest.isEmpty
+            let baseChanged = (self.loadedManifestBaseSig != baseSig && !remoteBases.isEmpty)
             var cachedManifest = self.parsedRoomManifest
             var manifestRev = self.activeRoomManifestRev
             self.roomAssetLock.unlock()
 
-            if needManifestLoad {
+            if forceReload || pendingCustomLookup {
                 let loaded = SpzCodec.loadRoomManifestSync(remoteBaseUrls: remoteBases, session: assetSession)
                 self.roomAssetLock.lock()
                 if !loaded.rooms.isEmpty {
                     self.parsedRoomManifest = loaded.rooms
                 }
                 self.activeRoomManifestRev = loaded.rev
+                self.activeRoomManifestHash = loaded.contentHash
                 self.loadedManifestBaseSig = baseSig
                 if pendingCustomLookup && !rawLower.isEmpty {
                     if self.parsedRoomManifest[rawLower] == nil {
@@ -7275,6 +7356,27 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 cachedManifest = self.parsedRoomManifest
                 manifestRev = self.activeRoomManifestRev
                 self.roomAssetLock.unlock()
+            } else {
+                if manifestEmpty {
+                    let localLoaded = SpzCodec.loadRoomManifestLocalOnly()
+                    self.roomAssetLock.lock()
+                    if self.parsedRoomManifest.isEmpty && !localLoaded.rooms.isEmpty {
+                        self.parsedRoomManifest = localLoaded.rooms
+                        self.activeRoomManifestRev = localLoaded.rev
+                        self.activeRoomManifestHash = localLoaded.contentHash
+                    }
+                    cachedManifest = self.parsedRoomManifest
+                    manifestRev = self.activeRoomManifestRev
+                    self.roomAssetLock.unlock()
+                }
+                if !remoteBases.isEmpty && (manifestEmpty || baseChanged) {
+                    self.scheduleBackgroundManifestRefresh(
+                        remoteBases: remoteBases,
+                        baseSig: baseSig,
+                        session: assetSession,
+                        activeEnvId: envId
+                    )
+                }
             }
 
             let resolvedSpec = SpzCodec.normalizeEnvSpec(envId, manifest: cachedManifest)
@@ -7291,16 +7393,59 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let propSpecs = entry?.props ?? []
             let roomCacheRev = (entry?.version.isEmpty == false) ? entry!.version : manifestRev
 
-            // 2. Load mipmapped 4K ERP JPG texture (used for 6DoF room shell AND Cook-Torrance PBR IBL reflections!)
-            if !erpFile.isEmpty {
-                let erpTex = SpzCodec.loadPanoTextureSync(
-                    device: dev,
-                    resourceName: erpFile,
-                    remoteBaseUrls: remoteBases,
-                    session: assetSession,
-                    cacheRev: roomCacheRev
-                )
-                if let loadedErp = erpTex {
+            // 2. Concurrent prefetch of 4K ERP JPG + 8-bit Depth PNG (2-way parallel when both present)
+            let erpDepthAssets = PrefetchedRoomAssets()
+            let hasErp = !erpFile.isEmpty
+            let dFileStr = depthFile ?? ""
+            let hasDepthFile = !dFileStr.isEmpty
+            if hasErp && hasDepthFile {
+                let edQueue = OperationQueue()
+                edQueue.name = "com.antigravity.spatialplayer.room.erpdepth"
+                edQueue.maxConcurrentOperationCount = 2
+                edQueue.qualityOfService = .userInitiated
+                edQueue.addOperation {
+                    let data = SpzCodec.loadAssetDataSync(
+                        relativePath: erpFile,
+                        defaultExt: "jpg",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: roomCacheRev
+                    )
+                    erpDepthAssets.set("erp", data: data)
+                }
+                edQueue.addOperation {
+                    let data = SpzCodec.loadAssetDataSync(
+                        relativePath: dFileStr,
+                        defaultExt: "png",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: roomCacheRev
+                    )
+                    erpDepthAssets.set("depth", data: data)
+                }
+                edQueue.waitUntilAllOperationsAreFinished()
+            }
+
+            // Upload mipmapped 4K ERP JPG texture (used for 6DoF room shell AND Cook-Torrance PBR IBL reflections!)
+            if hasErp {
+                let erpLookup = erpDepthAssets.lookup("erp")
+                let erpDataOpt = erpLookup.found
+                    ? erpLookup.data
+                    : SpzCodec.loadAssetDataSync(
+                        relativePath: erpFile,
+                        defaultExt: "jpg",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: roomCacheRev
+                    )
+                if let erpData = erpDataOpt,
+                   let loadedErp = SpzCodec.loadTextureFromDataSync(
+                       device: dev,
+                       data: erpData,
+                       maxWidth: 4096,
+                       maxHeight: 2048,
+                       generateMipmaps: true
+                   ) {
                     DispatchQueue.main.async {
                         guard self.roomLoadGeneration == myGen else { return }
                         self.activePanoTex = loadedErp
@@ -7313,15 +7458,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
 
-            // 3. Load 8-bit grayscale depth PNG and build true 6DoF anti-warp 160x80 3D room shell mesh
-            if let dFile = depthFile, !dFile.isEmpty,
-               let depthData = SpzCodec.loadAssetDataSync(
-                   relativePath: dFile,
-                   defaultExt: "png",
-                   remoteBaseUrls: remoteBases,
-                   session: assetSession,
-                   cacheRev: roomCacheRev
-               ),
+            // 3. Build true 6DoF anti-warp 160x80 3D room shell mesh from 8-bit grayscale depth PNG
+            let depthLookup = erpDepthAssets.lookup("depth")
+            let depthDataOpt: Data?
+            if hasDepthFile {
+                depthDataOpt = depthLookup.found
+                    ? depthLookup.data
+                    : SpzCodec.loadAssetDataSync(
+                        relativePath: dFileStr,
+                        defaultExt: "png",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: roomCacheRev
+                    )
+            } else {
+                depthDataOpt = nil
+            }
+            if let depthData = depthDataOpt,
                let decodedDepth = SpzCodec.decodeDepthGrayscale8Sync(data: depthData),
                let displacedShell = SpzCodec.buildRoomShellGeometry(
                    device: dev,
@@ -7365,7 +7518,74 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
 
-            // 4. Load real 3D volumetric furniture meshes (.sm3d v1/v2 + albedo/normal/ORM mipmapped PBR maps), cached per (envId, meshId)
+            // 4. Prefetch all uncached 3D volumetric furniture mesh & PBR map assets concurrently (6-way parallel)
+            var meshFetchJobs: [(key: String, relPath: String, defaultExt: String)] = []
+            var seenMeshFetchKeys: Set<String> = []
+            self.roomAssetLock.lock()
+            for mSpec in meshSpecs {
+                let cacheKey = "\(canonicalId)|\(mSpec.id)"
+                let normPath = mSpec.normal ?? ""
+                let ormPath = mSpec.orm ?? ""
+                if let hit = self.roomMeshCache[cacheKey],
+                   hit.meshPath == mSpec.mesh &&
+                   hit.texturePath == mSpec.texture &&
+                   hit.normalPath == normPath &&
+                   hit.ormPath == ormPath &&
+                   hit.cacheRev == roomCacheRev {
+                    continue
+                }
+                let candidates: [(String, String)] = [
+                    (mSpec.mesh, "sm3d"),
+                    (mSpec.texture, "jpg"),
+                    (normPath, "jpg"),
+                    (ormPath, "jpg")
+                ]
+                for (relPath, defExt) in candidates where !relPath.isEmpty {
+                    let fk = "\(relPath)|\(defExt)"
+                    if seenMeshFetchKeys.insert(fk).inserted {
+                        meshFetchJobs.append((key: fk, relPath: relPath, defaultExt: defExt))
+                    }
+                }
+            }
+            self.roomAssetLock.unlock()
+
+            let prefetchedData = PrefetchedRoomAssets()
+            if !meshFetchJobs.isEmpty {
+                let fetchQueue = OperationQueue()
+                fetchQueue.name = "com.antigravity.spatialplayer.room.meshprefetch"
+                fetchQueue.maxConcurrentOperationCount = 6
+                fetchQueue.qualityOfService = .userInitiated
+                for job in meshFetchJobs {
+                    fetchQueue.addOperation {
+                        let data = SpzCodec.loadAssetDataSync(
+                            relativePath: job.relPath,
+                            defaultExt: job.defaultExt,
+                            remoteBaseUrls: remoteBases,
+                            session: assetSession,
+                            cacheRev: roomCacheRev
+                        )
+                        prefetchedData.set(job.key, data: data)
+                    }
+                }
+                fetchQueue.waitUntilAllOperationsAreFinished()
+            }
+
+            func resolveMeshAsset(_ relPath: String, defaultExt: String) -> Data? {
+                let fk = "\(relPath)|\(defaultExt)"
+                let res = prefetchedData.lookup(fk)
+                if res.found {
+                    return res.data
+                }
+                return SpzCodec.loadAssetDataSync(
+                    relativePath: relPath,
+                    defaultExt: defaultExt,
+                    remoteBaseUrls: remoteBases,
+                    session: assetSession,
+                    cacheRev: roomCacheRev
+                )
+            }
+
+            // Assemble real 3D volumetric furniture meshes (.sm3d v1/v2 + albedo/normal/ORM mipmapped PBR maps) in deterministic meshSpecs order
             var loadedMeshes: [LoadedRoomMesh] = []
             loadedMeshes.reserveCapacity(meshSpecs.count)
             var hasMissingMeshTexture = false
@@ -7398,13 +7618,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     continue
                 }
 
-                guard let sm3dData = SpzCodec.loadAssetDataSync(
-                    relativePath: mSpec.mesh,
-                    defaultExt: "sm3d",
-                    remoteBaseUrls: remoteBases,
-                    session: assetSession,
-                    cacheRev: roomCacheRev
-                ),
+                guard let sm3dData = resolveMeshAsset(mSpec.mesh, defaultExt: "sm3d"),
                       let parsed = SpzCodec.parseSm3dMesh(sm3dData) else {
                     continue
                 }
@@ -7423,13 +7637,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
                 var albedoTexOpt: MTLTexture? = nil
                 if !mSpec.texture.isEmpty,
-                   let texData = SpzCodec.loadAssetDataSync(
-                       relativePath: mSpec.texture,
-                       defaultExt: "jpg",
-                       remoteBaseUrls: remoteBases,
-                       session: assetSession,
-                       cacheRev: roomCacheRev
-                   ) {
+                   let texData = resolveMeshAsset(mSpec.texture, defaultExt: "jpg") {
                     albedoTexOpt = SpzCodec.loadTextureFromDataSync(
                         device: dev,
                         data: texData,
@@ -7440,13 +7648,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
                 var normalTexOpt: MTLTexture? = nil
                 if !normPath.isEmpty,
-                   let nData = SpzCodec.loadAssetDataSync(
-                       relativePath: normPath,
-                       defaultExt: "jpg",
-                       remoteBaseUrls: remoteBases,
-                       session: assetSession,
-                       cacheRev: roomCacheRev
-                   ) {
+                   let nData = resolveMeshAsset(normPath, defaultExt: "jpg") {
                     normalTexOpt = SpzCodec.loadTextureFromDataSync(
                         device: dev,
                         data: nData,
@@ -7457,13 +7659,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
                 var ormTexOpt: MTLTexture? = nil
                 if !ormPath.isEmpty,
-                   let oData = SpzCodec.loadAssetDataSync(
-                       relativePath: ormPath,
-                       defaultExt: "jpg",
-                       remoteBaseUrls: remoteBases,
-                       session: assetSession,
-                       cacheRev: roomCacheRev
-                   ) {
+                   let oData = resolveMeshAsset(ormPath, defaultExt: "jpg") {
                     ormTexOpt = SpzCodec.loadTextureFromDataSync(
                         device: dev,
                         data: oData,
@@ -7555,6 +7751,57 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 self.activeRoomFloorY = floorY
                 self.activeRoomExposure = exposure
                 self.activeRoomUCenterOffset = uCenterOffset
+            }
+        }
+    }
+
+    private func scheduleBackgroundManifestRefresh(
+        remoteBases: [String],
+        baseSig: String,
+        session: URLSession,
+        activeEnvId: String
+    ) {
+        guard !remoteBases.isEmpty else { return }
+        let nowSec = CACurrentMediaTime()
+        roomAssetLock.lock()
+        let recentlyRefreshed = (lastBgManifestRefreshBaseSig == baseSig) && ((nowSec - lastBgManifestRefreshSec) < 60.0)
+        if bgManifestRefreshInFlight || recentlyRefreshed {
+            roomAssetLock.unlock()
+            return
+        }
+        bgManifestRefreshInFlight = true
+        lastBgManifestRefreshSec = nowSec
+        lastBgManifestRefreshBaseSig = baseSig
+        roomAssetLock.unlock()
+
+        roomBgRefreshQueue.async { [weak self] in
+            guard let self = self else { return }
+            let remoteLoaded = SpzCodec.loadRoomManifestSync(remoteBaseUrls: remoteBases, session: session)
+
+            self.roomAssetLock.lock()
+            self.bgManifestRefreshInFlight = false
+            self.loadedManifestBaseSig = baseSig
+            let prevRev = self.activeRoomManifestRev
+            let prevHash = self.activeRoomManifestHash
+            let manifestChanged = !remoteLoaded.rooms.isEmpty
+                && (remoteLoaded.rev != prevRev || remoteLoaded.contentHash != prevHash)
+            if manifestChanged {
+                self.parsedRoomManifest = remoteLoaded.rooms
+                self.activeRoomManifestRev = remoteLoaded.rev
+                self.activeRoomManifestHash = remoteLoaded.contentHash
+                self.attemptedUnknownCustomRoomIds.removeAll()
+            }
+            self.roomAssetLock.unlock()
+
+            if manifestChanged {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.activeRoomLoadSettledEnvId = ""
+                    let targetEnv = self.v2EnvId.isEmpty ? activeEnvId : self.v2EnvId
+                    if !targetEnv.isEmpty {
+                        self.ensurePanoTextureForEnv(targetEnv, forceReload: false)
+                    }
+                }
             }
         }
     }
@@ -8024,11 +8271,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         // Live 60fps ray-plane intersection directly from poseSnap (headPos, headForward)
-        // Priority: drawer -> dock -> recenter
+        // Priority: drawer -> recenter -> dock (matches vrBoxUi.js 100%)
         var reticleMat: simd_float4x4? = nil
         if reticleCopy.visible && reticleCopy.alpha > 0.004 {
             let headFwd = simd_normalize(headQuat.act(SIMD3<Float>(0, 0, -1)))
-            let hitOrder = ["drawer", "dock", "recenter"]
+            let hitOrder = ["drawer", "recenter", "dock"]
             var hitIds: [String] = []
             for hid in hitOrder where surfacesCopy[hid] != nil {
                 hitIds.append(hid)
@@ -8041,51 +8288,32 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 ? min(max(reticleCopy.sizeM * 0.5, 0.007), 0.036)
                 : min(max(reticleCopy.sizeM, 0.007), 0.032)
 
-            var foundHit = false
-            var fallbackDist: Float = 0.56
-            var hasVisibleSurface = false
-
             for hid in hitIds {
                 guard let s = surfacesCopy[hid], s.visible, s.alpha > 0.01, s.halfW > 0.001, s.halfH > 0.001 else { continue }
-                if !hasVisibleSurface {
-                    hasVisibleSurface = true
-                    fallbackDist = min(max(simd_distance(headPos, s.pos), 0.36), 1.60)
-                }
                 let sRight = s.quat.act(SIMD3<Float>(1, 0, 0))
                 let sUp = s.quat.act(SIMD3<Float>(0, 1, 0))
                 let sNorm = s.quat.act(SIMD3<Float>(0, 0, 1))
                 let denom = simd_dot(headFwd, sNorm)
-                if abs(denom) > 1e-4 {
+                // Front-facing ray check matching vrBoxUi.js (dot(headFwd, fwd) > 0.15 where fwd = -sNorm)
+                if denom < -0.15 {
                     let t = simd_dot(s.pos - headPos, sNorm) / denom
-                    if t > 0.05 && t < 12.0 {
+                    if t > 0.05 && t < 6.0 {
                         let hitW = headPos + headFwd * t
                         let rel = hitW - s.pos
                         let lx = simd_dot(rel, sRight)
                         let ly = simd_dot(rel, sUp)
-                        if abs(lx) <= s.halfW && abs(ly) <= s.halfH {
-                            let faceSign: Float = (denom < 0.0) ? 1.0 : -1.0
-                            let retPos = hitW + sNorm * (0.004 * faceSign)
+                        if abs(lx) <= s.halfW * 1.03 && abs(ly) <= s.halfH * 1.04 {
+                            let retPos = hitW + sNorm * 0.004
                             reticleMat = SpatialHdrMetalView.vrQuadModelMatrix(
                                 pos: retPos,
                                 quat: s.quat,
                                 halfW: retHalfM,
                                 halfH: retHalfM
                             )
-                            foundHit = true
                             break
                         }
                     }
                 }
-            }
-
-            if !foundHit {
-                let retPos = headPos + headFwd * fallbackDist
-                reticleMat = SpatialHdrMetalView.vrQuadModelMatrix(
-                    pos: retPos,
-                    quat: headQuat,
-                    halfW: retHalfM,
-                    halfH: retHalfM
-                )
             }
         }
 
@@ -9375,6 +9603,26 @@ private final class AssetFetchLatch: @unchecked Sendable {
     }
 }
 
+private final class PrefetchedRoomAssets: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data?] = [:]
+
+    func set(_ key: String, data: Data?) {
+        lock.lock()
+        storage[key] = data
+        lock.unlock()
+    }
+
+    func lookup(_ key: String) -> (found: Bool, data: Data?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let entry = storage[key] {
+            return (true, entry)
+        }
+        return (false, nil)
+    }
+}
+
 private final class RoomAssetTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
@@ -10181,6 +10429,37 @@ private enum SpzCodec {
         }
     }
 
+    private struct BundledRoomManifestInfo: Sendable {
+        let rev: String
+        let contentHash: String
+        let roomVersions: [String: String]
+        let rooms: [String: RoomManifestEntry]
+    }
+
+    private static let cachedBundledManifestInfo: BundledRoomManifestInfo = {
+        if let localUrl = bundleAssetUrl(relativePath: "rooms_manifest.json", defaultExt: "json"),
+           let data = try? Data(contentsOf: localUrl),
+           let parsed = parseRoomManifestPayload(data) {
+            var versions: [String: String] = [:]
+            for (rid, entry) in parsed.rooms {
+                if !entry.version.isEmpty {
+                    versions[rid] = sanitizeCacheRev(entry.version)
+                }
+            }
+            return BundledRoomManifestInfo(
+                rev: sanitizeCacheRev(parsed.rev),
+                contentHash: parsed.contentHash,
+                roomVersions: versions,
+                rooms: parsed.rooms
+            )
+        }
+        return BundledRoomManifestInfo(rev: "", contentHash: "", roomVersions: [:], rooms: [:])
+    }()
+
+    static func bundledRoomManifestInfo() -> (rev: String, roomVersions: [String: String]) {
+        return (cachedBundledManifestInfo.rev, cachedBundledManifestInfo.roomVersions)
+    }
+
     static func loadAssetDataSync(
         relativePath: String,
         defaultExt: String? = nil,
@@ -10203,7 +10482,19 @@ private enum SpzCodec {
             staleDiskFallback = cached.fallbackData
         }
 
-        // 2. Online-first: check active remote/LAN server (remoteAssetBaseUrls) BEFORE Bundle.main
+        // 2. Bundled same-revision fast path: zero network downloads for bundled rooms & PBR meshes at matching rev
+        let cleanExpectedRev = sanitizeCacheRev(cacheRev)
+        if !isAbsoluteHttp, let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt) {
+            let bundledInfo = bundledRoomManifestInfo()
+            let matchesBundledRev = cleanExpectedRev.isEmpty
+                || (!bundledInfo.rev.isEmpty && cleanExpectedRev == bundledInfo.rev)
+                || bundledInfo.roomVersions.values.contains(cleanExpectedRev)
+            if matchesBundledRev, let data = try? Data(contentsOf: localUrl), !data.isEmpty {
+                return data
+            }
+        }
+
+        // 3. Online remote server fetch (writes atomically to Library/Caches/SpatialRooms/ with .rev)
         if let sess = session, (isAbsoluteHttp || !remoteBaseUrls.isEmpty) {
             var candidateUrls: [URL] = []
             if isAbsoluteHttp {
@@ -10773,20 +11064,38 @@ private enum SpzCodec {
         return parseRoomManifestPayload(data)?.rooms ?? [:]
     }
 
+    static func loadRoomManifestLocalOnly() -> ParsedRoomManifest {
+        var merged: [String: RoomManifestEntry] = defaultRoomManifestEntries()
+        var activeRev = cachedBundledManifestInfo.rev
+        var activeHash = cachedBundledManifestInfo.contentHash
+        for (k, v) in cachedBundledManifestInfo.rooms {
+            merged[k] = v
+        }
+
+        if let cacheDir = spatialRoomsCacheDir() {
+            let cachedManifestUrl = cacheDir.appendingPathComponent("rooms_manifest.json", isDirectory: false)
+            if let cmData = try? Data(contentsOf: cachedManifestUrl),
+               !cmData.isEmpty,
+               let diskParsed = parseRoomManifestPayload(cmData),
+               !diskParsed.rooms.isEmpty {
+                for (k, v) in diskParsed.rooms {
+                    merged[k] = v
+                }
+                activeRev = diskParsed.rev
+                activeHash = diskParsed.contentHash
+            }
+        }
+        return ParsedRoomManifest(rev: activeRev, contentHash: activeHash, rooms: merged)
+    }
+
     static func loadRoomManifestSync(remoteBaseUrls: [String], session: URLSession?) -> ParsedRoomManifest {
         var merged: [String: RoomManifestEntry] = defaultRoomManifestEntries()
-        var activeRev = ""
-        var activeHash = ""
+        var activeRev = cachedBundledManifestInfo.rev
+        var activeHash = cachedBundledManifestInfo.contentHash
 
         // Baseline: bundled rooms_manifest.json (fallback only when online & disk cache unavailable)
-        if let localUrl = bundleAssetUrl(relativePath: "rooms_manifest.json", defaultExt: "json"),
-           let data = try? Data(contentsOf: localUrl),
-           let bundled = parseRoomManifestPayload(data) {
-            for (k, v) in bundled.rooms {
-                merged[k] = v
-            }
-            activeRev = bundled.rev
-            activeHash = bundled.contentHash
+        for (k, v) in cachedBundledManifestInfo.rooms {
+            merged[k] = v
         }
 
         // Inspect persistent disk-cached manifest in Library/Caches/SpatialRooms/
