@@ -18,7 +18,7 @@
  */
 
 import { extractHorizontalYawRad, quatConjugate, quatMultiply, quatNormalize, quatRotateVec3 } from '../v2/poseMath.js';
-import { SPATIAL_ENV_CATALOG } from './visionSpatialEnv.js';
+import { SPATIAL_ENV_CATALOG, getSpatialEnvCatalog } from './visionSpatialEnv.js';
 
 const CALIB_STORAGE_KEY = 'micro6dof_vrbox_calib_v10';
 export const PLACEMENT_STORAGE_KEY = 'micro6dof_spatial_placement_v1';
@@ -26,19 +26,44 @@ const DOCK_W = 1024;
 const DOCK_H = 256;
 const DRAWER_W = 1024;
 const DRAWER_H = 640;
-// 2x supersampled backing canvases (2048x512 & 2048x1280) keep all logical 1024x256/1024x640 hit coordinates
-// identical while delivering 4x texel density for razor-sharp Chinese/English glyphs on 110-deg 4K VR lenses!
-export const UI_CANVAS_SCALE = 2;
+const RECENTER_W = 256;
+const RECENTER_H = 256;
+// 1.25x supersampled backing canvases (1280x320 dock / 1280x800 drawer — 61% less memory & instant zero-stutter redraw!)
+// Logical 1024x256 & 1024x640 hit coordinates remain identical.
+export const UI_CANVAS_SCALE = 1.25;
+
+// Spatial video playback speed presets (Point 7)
+export const PLAYBACK_SPEED_PRESETS = Object.freeze([0.5, 0.75, 1.0, 1.25, 1.5, 2.0]);
+
+export function formatPlaybackRateLabel(rate) {
+  const r = Number.isFinite(Number(rate)) ? Number(rate) : 1.0;
+  const matched = PLAYBACK_SPEED_PRESETS.find((p) => Math.abs(p - r) < 0.015);
+  const val = matched ?? r;
+  return `${Number.isInteger(val * 10) ? val.toFixed(1) : val.toFixed(2)}×`;
+}
+
+export function nextPlaybackRate(curRate) {
+  const r = Number.isFinite(Number(curRate)) ? Number(curRate) : 1.0;
+  let idx = PLAYBACK_SPEED_PRESETS.findIndex((p) => Math.abs(p - r) < 0.015);
+  if (idx < 0) idx = PLAYBACK_SPEED_PRESETS.indexOf(1.0);
+  return PLAYBACK_SPEED_PRESETS[(idx + 1) % PLAYBACK_SPEED_PRESETS.length];
+}
 
 // Optimal closer VR viewing distance (0.56-0.58m): strictly IN FRONT of the 0.90m default
 // spatial window (zero stereo occlusion-vs-vergence eye strain!) while expanding legible angular
 // scale (~63 deg Dock / ~75 deg Drawer) for razor-sharp Chinese glyphs on wide 110-deg Qiyu & 90-deg VR Box lenses.
 export const DOCK_DIST_M = 0.56;
 export const DRAWER_DIST_M = 0.58;
+export const RECENTER_DIST_M = 0.72;
 export const DOCK_HALF_W = 0.348;
 export const DOCK_HALF_H = 0.098;
 export const DRAWER_HALF_W = 0.445;
 export const DRAWER_HALF_H = 0.278;
+export const RECENTER_HALF_W = 0.085;
+export const RECENTER_HALF_H = 0.085;
+export const RECENTER_DWELL_SEC = 1.3;
+export const ANCHOR_POS_DEADBAND_M = 0.22;
+export const ANCHOR_POS_EMA_TAU_SEC = 0.28;
 export const DOCK_FORWARD_OFFSET_Y = -0.024; // Opened in place (e.g. direct summon or expanded from foot-dot)
 // Summoned at current gaze (triple nod, screen tap): dock top edge sits ~5 deg below gaze (centre ~15 deg down),
 // so a gaze that just summoned it and rests there does not accidentally land on seek / previous / next clip.
@@ -537,6 +562,8 @@ export const DEFAULT_VR_CALIB = Object.freeze({
 });
 
 const ENV_SWATCHES = Object.freeze({
+  cozy_pink_bedroom: ['#f9a8d4', '#fce7f3', '#9d6b7c'],
+  seaside_villa_suite: ['#38bdf8', '#fef3c7', '#0284c7'],
   alpine_terrace: ['#38bdf8', '#e0f2fe', '#334155'],
   sky_lounge: ['#0ea5e9', '#93c5fd', '#475569'],
   vision_cinema: ['#4f46e5', '#1e1b4b', '#0f172a'],
@@ -544,6 +571,28 @@ const ENV_SWATCHES = Object.freeze({
   calib_room: ['#14b8a6', '#334155', '#0f172a'],
   vision_void: ['#1e293b', '#09090b', '#020617'],
 });
+
+const DYNAMIC_ENV_SWATCH_PALETTES = Object.freeze([
+  ['#f59e0b', '#fef3c7', '#78350f'],
+  ['#10b981', '#d1fae5', '#065f46'],
+  ['#ec4899', '#fce7f3', '#831843'],
+  ['#6366f1', '#e0e7ff', '#312e81'],
+  ['#06b6d4', '#cffafe', '#164e63'],
+  ['#f97316', '#ffedd5', '#7c2d12'],
+]);
+
+function getEnvSwatchColors(env) {
+  if (Array.isArray(env?.swatches) && env.swatches.length >= 3) {
+    return env.swatches;
+  }
+  const id = String(env?.id || '');
+  if (ENV_SWATCHES[id]) return ENV_SWATCHES[id];
+  let hash = 0;
+  for (let i = 0; i < id.length; i++) {
+    hash = ((hash * 31) + id.charCodeAt(i)) >>> 0;
+  }
+  return DYNAMIC_ENV_SWATCH_PALETTES[hash % DYNAMIC_ENV_SWATCH_PALETTES.length];
+}
 
 function clampNum(v, lo, hi, fallback) {
   const n = Number(v);
@@ -645,6 +694,7 @@ export class Micro6dofVrBoxUi {
     this.calibSubTab = 'optics'; // 'optics' | 'placement'
     this.clipsPage = 0;
     this.bulletPage = 0;
+    this.envsPage = 0;
     this.keyboardText = '';
     this.keyboardUpper = false;
     this._toastText = '';
@@ -665,12 +715,32 @@ export class Micro6dofVrBoxUi {
     this._panelRightScratch = [1, 0, 0];
     this._panelUpScratch = [0, 1, 0];
     this._panelFwdScratch = [0, 0, -1];
+    this._recQuatScratch = [0, 0, 0, 1];
+    this._recRightScratch = [1, 0, 0];
+    this._recUpScratch = [0, 1, 0];
+    this._recFwdScratch = [0, 0, -1];
+    this._anchorPosCapturePending = false;
 
     // Button hit-test, hysteresis, single-fire lock & smooth repeater state
     this._dockHitRects = [];
     this._dockHitMode = null; // null | 'full' | 'folded'
     this._drawerHitRects = [];
-    this._hoveredTarget = null; // { surface: 'dock'|'drawer', key: string, rect: object, u: number }
+    this._recenterHitRects = [{
+      key: 'recenter:icon',
+      x: 16,
+      y: 16,
+      w: 224,
+      h: 224,
+      isCircle: true,
+      cx: RECENTER_W * 0.5,
+      cy: RECENTER_H * 0.5,
+      hitR: 112,
+      label: '居中',
+      action: 'recenter',
+      confirmLong: true,
+      dwellSec: RECENTER_DWELL_SEC,
+    }];
+    this._hoveredTarget = null; // { surface: 'dock'|'drawer'|'recenter', key: string, rect: object, u: number }
     this._dwellSec = 0;
     this._repeatTimerSec = 0;
     this._firedLockedKey = null; // single-fire toggle lock until gaze leaves button
@@ -679,6 +749,7 @@ export class Micro6dofVrBoxUi {
     this._unfocusedMs = 0;
     this._lastDrawDockSig = '';
     this._lastDrawDrawerSig = '';
+    this._lastDrawRecenterSig = '';
     this._hudHideTimer = null;
 
     // Lazy thumbnail cache for Panel A (选片库)
@@ -713,6 +784,16 @@ export class Micro6dofVrBoxUi {
       drawerHalfH: DRAWER_HALF_H,
       drawerTextureDirty: false,
 
+      recenterVisible: false,
+      recenterAlpha: 0.0,
+      recenterPos: [0, 0.20, -RECENTER_DIST_M],
+      recenterYawRad: 0,
+      recenterPitchRad: 15 * DEG2RAD,
+      recenterQuat: [0, 0, 0, 1],
+      recenterHalfW: RECENTER_HALF_W,
+      recenterHalfH: RECENTER_HALF_H,
+      recenterTextureDirty: false,
+
       reticleVisible: false,
       reticleX: 0.0,
       reticleY: 0.0,
@@ -726,11 +807,11 @@ export class Micro6dofVrBoxUi {
       textureDirty: false,
     };
 
-    // 2 supersampled Canvas2D surfaces (2048x512 + 2048x1280 for razor-sharp 110-deg VR typography)
+    // 3 lightweight Canvas2D surfaces (1280x320 dock, 1280x800 drawer, 256x256 floating recenter icon)
     this.capsuleCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
     if (this.capsuleCanvas) {
-      this.capsuleCanvas.width = DOCK_W * UI_CANVAS_SCALE;
-      this.capsuleCanvas.height = DOCK_H * UI_CANVAS_SCALE;
+      this.capsuleCanvas.width = Math.round(DOCK_W * UI_CANVAS_SCALE);
+      this.capsuleCanvas.height = Math.round(DOCK_H * UI_CANVAS_SCALE);
       this.capsuleCtx = this.capsuleCanvas.getContext('2d');
     } else {
       this.capsuleCtx = null;
@@ -738,11 +819,20 @@ export class Micro6dofVrBoxUi {
 
     this.drawerCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
     if (this.drawerCanvas) {
-      this.drawerCanvas.width = DRAWER_W * UI_CANVAS_SCALE;
-      this.drawerCanvas.height = DRAWER_H * UI_CANVAS_SCALE;
+      this.drawerCanvas.width = Math.round(DRAWER_W * UI_CANVAS_SCALE);
+      this.drawerCanvas.height = Math.round(DRAWER_H * UI_CANVAS_SCALE);
       this.drawerCtx = this.drawerCanvas.getContext('2d');
     } else {
       this.drawerCtx = null;
+    }
+
+    this.recenterCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    if (this.recenterCanvas) {
+      this.recenterCanvas.width = RECENTER_W;
+      this.recenterCanvas.height = RECENTER_H;
+      this.recenterCtx = this.recenterCanvas.getContext('2d');
+    } else {
+      this.recenterCtx = null;
     }
 
     if (typeof document !== 'undefined') {
@@ -921,6 +1011,7 @@ export class Micro6dofVrBoxUi {
     this._dockHitMode = null;
     this._lastDrawDockSig = '';
     this._lastDrawDrawerSig = '';
+    this._lastDrawRecenterSig = '';
   }
 
   summonDock(headPos = null, headQuat = null, anchorPitchRad = null) {
@@ -934,6 +1025,9 @@ export class Micro6dofVrBoxUi {
       this._anchorPos[0] = headPos[0];
       this._anchorPos[1] = headPos[1];
       this._anchorPos[2] = headPos[2];
+      this._anchorPosCapturePending = false;
+    } else {
+      this._anchorPosCapturePending = true;
     }
     if (headQuat && headQuat.length >= 4) {
       this._anchorYawRad = extractHorizontalYawRad(headQuat);
@@ -947,6 +1041,7 @@ export class Micro6dofVrBoxUi {
     }
     this._anchorInitialized = true;
     this._lastDrawDockSig = '';
+    this._lastDrawRecenterSig = '';
   }
 
   onRecenter() {
@@ -1445,9 +1540,12 @@ export class Micro6dofVrBoxUi {
     rects.push({ key: 'dock:vol+', x: 786, y: r1Y, w: 68, h: r1H, label: '音+', action: 'volumeDelta', payload: 0.15, repeat: true, disabled: !hasAudio, font: '700 22px sans-serif' });
     rects.push({ key: 'dock:panelEnvs', x: 862, y: r1Y, w: 140, h: r1H, label: '空间场景', action: 'togglePanel', payload: 'envs', active: this.activePanel === 'envs', font: '700 22px sans-serif' });
 
-    // Row 2 (y=102..172): Primary 1st-level ergonomic gaze row (direct 1-step video switch & 3DGS toggle; #1 sits at u~0.32 for nextEnv!)
+    // Row 2 (y=102..172): Primary 1st-level ergonomic gaze row (direct 1-step video switch, 3DGS & playback speed!)
+    // Note: Recenter moved to dedicated 3rd floating 3D icon centered directly above the spatial video (Point 8).
     const hasMultiClips = Array.isArray(metaState.clips) ? metaState.clips.length > 1 : true;
     const hasBulletMoments = Array.isArray(metaState.bulletMoments) ? metaState.bulletMoments.length > 0 : Boolean(metaState.hasBulletTime ?? true);
+    const curSpeedRate = Number.isFinite(Number(metaState.playbackRate)) ? Number(metaState.playbackRate) : 1.0;
+    const speedLabel = formatPlaybackRateLabel(curSpeedRate);
     const r2Defs = [
       { key: 'dock:play', label: bulletActive ? '返视频' : (playing ? '暂停' : '播放'), action: 'play', active: playing && !bulletActive },
       { key: 'dock:nextEnv', label: '切场景', action: 'nextEnv' },
@@ -1462,7 +1560,13 @@ export class Micro6dofVrBoxUi {
         accentColor: 'rgba(168, 85, 247, 0.44)',
         bgColor: 'rgba(139, 92, 246, 0.22)',
       },
-      { key: 'dock:recenter', label: '居中', action: 'recenter' },
+      {
+        key: 'dock:speedCycle',
+        label: `倍速 ${speedLabel}`,
+        action: 'cyclePlaybackRate',
+        active: Math.abs(curSpeedRate - 1.0) > 0.015,
+        font: '700 24px sans-serif',
+      },
     ];
     const r2Pad = 22;
     const r2Gap = 12;
@@ -1592,9 +1696,9 @@ export class Micro6dofVrBoxUi {
     ctx.textAlign = 'right';
     ctx.fillStyle = '#bae6fd';
     ctx.font = '700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    const fpsStr = metaState.fps > 0 ? `${Math.round(metaState.fps)}fps` : '--fps';
+    const spdStr = formatPlaybackRateLabel(metaState.playbackRate);
     const trackTag = String(metaState.poseLabel || metaState.poseSource || '3DoF').toUpperCase();
-    ctx.fillText(`${trackTag} · ${fpsStr} · 凝视${this.calib.gazeDwellSec.toFixed(1)}s`, DOCK_W - 26, 23, 340);
+    ctx.fillText(`${trackTag} · ${spdStr} · 凝视${this.calib.gazeDwellSec.toFixed(1)}s`, DOCK_W - 26, 23, 340);
 
     const hovKey = this._hoveredTarget?.surface === 'dock' ? this._hoveredTarget.key : null;
     const dwellFrac = hovKey ? this.gazeState.dwellProgress : 0;
@@ -1688,7 +1792,7 @@ export class Micro6dofVrBoxUi {
       rects.push({ key: 'drw:clipsPrev', x: 28, y: 566, w: 180, h: 54, label: '◀ 上一页', action: 'clipsPage', payload: -1, disabled: this.clipsPage <= 0 });
       rects.push({ key: 'drw:clipsNext', x: DRAWER_W - 208, y: 566, w: 180, h: 54, label: '下一页 ▶', action: 'clipsPage', payload: 1, disabled: this.clipsPage >= totalPages - 1 });
     } else if (panel === 'playback') {
-      // Unified Viewing Experience Drawer: HDR Mode + Posture Mode + Per-Posture Placement + Mode/Recenter (Video + 3DGS)
+      // Unified Viewing Experience Drawer: HDR + Speed Presets + Posture + Placement + Background Removal (Video + 3DGS)
       const hdrCapable = Boolean(metaState.hdrCapable);
       const hdrEnabled = Boolean(metaState.hdrEnabled) && hdrCapable;
       const hdrPreset = metaState.hdrPreset || 'balanced';
@@ -1696,12 +1800,14 @@ export class Micro6dofVrBoxUi {
       const pl = sanitizePlacementPose(metaState.placementPose || DEFAULT_PLACEMENT_POSE);
       const qPref = metaState.qualityPreference || 'auto';
       const qLabel = qPref === 'hd' ? 'HD 高清' : (qPref === 'mobile' ? 'Mobile 流畅' : '自动匹配');
+      const curRate = Number.isFinite(Number(metaState.playbackRate)) ? Number(metaState.playbackRate) : 1.0;
+      const bgRemoved = Boolean(metaState.videoBgRemoved);
 
       // Row 1: HDR Mode (simplified 3 choices) + Quality cycle
-      const y1 = 114;
+      const y1 = 104;
       rects.push({
         key: 'drw:hdrOff',
-        x: 28, y: y1, w: 226, h: 70,
+        x: 28, y: y1, w: 226, h: 64,
         label: '标准 SDR',
         subLabel: !hdrCapable ? '设备标准色域' : '关闭 HDR 增强',
         action: 'setHdrSimpleMode',
@@ -1711,7 +1817,7 @@ export class Micro6dofVrBoxUi {
       });
       rects.push({
         key: 'drw:hdrToggle',
-        x: 270, y: y1, w: 226, h: 70,
+        x: 270, y: y1, w: 226, h: 64,
         label: '✨ 自然 HDR',
         subLabel: hdrCapable ? '推荐 · 自然通透' : '设备不支持 HDR',
         action: 'setHdrSimpleMode',
@@ -1723,7 +1829,7 @@ export class Micro6dofVrBoxUi {
       });
       rects.push({
         key: 'drw:hdrBright',
-        x: 512, y: y1, w: 226, h: 70,
+        x: 512, y: y1, w: 226, h: 64,
         label: '☀ 明亮 HDR',
         subLabel: hdrCapable ? '高亮度盒内观影' : '设备不支持 HDR',
         action: 'setHdrSimpleMode',
@@ -1736,7 +1842,7 @@ export class Micro6dofVrBoxUi {
       const nextQ = qPref === 'auto' ? 'hd' : (qPref === 'hd' ? 'mobile' : 'auto');
       rects.push({
         key: 'drw:qCycle',
-        x: 754, y: y1, w: 242, h: 70,
+        x: 754, y: y1, w: 242, h: 64,
         label: `画质: ${qLabel}`,
         subLabel: `生效: ${metaState.usingMobileStream ? 'Mobile' : 'HD'}（点切换）`,
         action: 'setQuality',
@@ -1744,35 +1850,31 @@ export class Micro6dofVrBoxUi {
         font: '700 18px sans-serif',
       });
 
-      // Row 2: Posture Mode (resets to upright on restart; each posture remembers its own placement!)
-      const y2 = 240;
-      const pDefs = [
-        { key: 'drw:pbPostureUp', label: '🧍 正坐', mode: 'upright' },
-        { key: 'drw:pbPostureSup', label: '☁ 躺平', mode: 'supine' },
-        { key: 'drw:pbPostureL', label: '↙ 左侧卧', mode: 'side_left' },
-        { key: 'drw:pbPostureR', label: '↘ 右侧卧', mode: 'side_right' },
-        { key: 'drw:pbPostureM', label: '✦ 贴合当前', mode: 'match' },
-      ];
-      const pW = 182;
-      const pGap = 14;
-      for (let i = 0; i < pDefs.length; i++) {
-        const pd = pDefs[i];
+      // Row 2: Direct Playback Speed Preset Pills (0.5× / 0.75× / 1.0× / 1.25× / 1.5× / 2.0×)
+      const ySpeed = 192;
+      const spW = 150;
+      const spGap = 13;
+      for (let i = 0; i < PLAYBACK_SPEED_PRESETS.length; i++) {
+        const rate = PLAYBACK_SPEED_PRESETS[i];
         rects.push({
-          key: pd.key,
-          x: 28 + i * (pW + pGap),
-          y: y2,
-          w: pW,
-          h: 68,
-          label: pd.label,
-          action: 'setPostureMode',
-          payload: pd.mode,
-          active: curPosture === pd.mode,
-          font: '700 19px sans-serif',
+          key: `drw:speed:${rate}`,
+          x: 28 + i * (spW + spGap),
+          y: ySpeed,
+          w: spW,
+          h: 54,
+          label: formatPlaybackRateLabel(rate),
+          action: 'setPlaybackRate',
+          payload: rate,
+          active: Math.abs(curRate - rate) < 0.015,
+          accentColor: 'rgba(56, 189, 248, 0.46)',
+          font: '700 22px sans-serif',
         });
       }
 
       // Row 3: Placement Presets (synced Video + 3DGS, remembered per posture!)
-      const y3 = 366;
+      const pW = 182;
+      const pGap = 14;
+      const y3 = 278;
       for (let i = 0; i < PLACEMENT_PRESETS.length; i++) {
         const pr = PLACEMENT_PRESETS[i];
         rects.push({
@@ -1780,7 +1882,7 @@ export class Micro6dofVrBoxUi {
           x: 28 + i * (pW + pGap),
           y: y3,
           w: pW,
-          h: 68,
+          h: 56,
           label: pr.shortLabel,
           action: 'applyPlacementPreset',
           payload: pr.id,
@@ -1793,36 +1895,62 @@ export class Micro6dofVrBoxUi {
         x: 28 + 4 * (pW + pGap),
         y: y3,
         w: pW,
-        h: 68,
+        h: 56,
         label: '📐 精细摆角',
         action: 'openPlacementPanel',
         font: '700 18px sans-serif',
       });
 
-      // Row 4: Presentation mode + Tracking toggle + Current-posture/angle Recenter
-      const y4 = 498;
+      // Row 4: Posture Mode (resets to upright on restart; each posture remembers its own placement!)
+      const y2 = 374;
+      const pDefs = [
+        { key: 'drw:pbPostureUp', label: '🧍 正坐', mode: 'upright' },
+        { key: 'drw:pbPostureSup', label: '☁ 躺平', mode: 'supine' },
+        { key: 'drw:pbPostureL', label: '↙ 左侧卧', mode: 'side_left' },
+        { key: 'drw:pbPostureR', label: '↘ 右侧卧', mode: 'side_right' },
+        { key: 'drw:pbPostureM', label: '✦ 贴合当前', mode: 'match' },
+      ];
+      for (let i = 0; i < pDefs.length; i++) {
+        const pd = pDefs[i];
+        rects.push({
+          key: pd.key,
+          x: 28 + i * (pW + pGap),
+          y: y2,
+          w: pW,
+          h: 58,
+          label: pd.label,
+          action: 'setPostureMode',
+          payload: pd.mode,
+          active: curPosture === pd.mode,
+          font: '700 19px sans-serif',
+        });
+      }
+
+      // Row 5: Presentation mode + One-Click Background Removal + Tracking toggle
+      const y4 = 472;
       const tMode = metaState.trackingMode || 'auto';
       const is3Dof = !metaState.replayActive && tMode === 'imu_3dof';
-      rects.push({ key: 'drw:modeImm', x: 28, y: y4, w: 182, h: 72, label: '无框空间', action: 'setPresentMode', payload: 'immersive', active: Boolean(metaState.immersiveTheater), font: '700 19px sans-serif' });
-      rects.push({ key: 'drw:modeFloat', x: 224, y: y4, w: 182, h: 72, label: '悬浮视窗', action: 'setPresentMode', payload: 'floating', active: !metaState.immersiveTheater && !this.calib.boxFrame, font: '700 19px sans-serif' });
-      rects.push({ key: 'drw:modeGlass', x: 420, y: y4, w: 182, h: 72, label: '玻璃边框', action: 'setPresentMode', payload: 'glass', active: !metaState.immersiveTheater && Boolean(this.calib.boxFrame), font: '700 19px sans-serif' });
+      rects.push({ key: 'drw:modeImm', x: 28, y: y4, w: 182, h: 68, label: '无框空间', action: 'setPresentMode', payload: 'immersive', active: Boolean(metaState.immersiveTheater), font: '700 19px sans-serif' });
+      rects.push({ key: 'drw:modeFloat', x: 224, y: y4, w: 182, h: 68, label: '悬浮视窗', action: 'setPresentMode', payload: 'floating', active: !metaState.immersiveTheater && !this.calib.boxFrame, font: '700 19px sans-serif' });
+      rects.push({ key: 'drw:modeGlass', x: 420, y: y4, w: 182, h: 68, label: '玻璃边框', action: 'setPresentMode', payload: 'glass', active: !metaState.immersiveTheater && Boolean(this.calib.boxFrame), font: '700 19px sans-serif' });
+      rects.push({
+        key: 'drw:pbBgRemove',
+        x: 616, y: y4, w: 182, h: 68,
+        label: bgRemoved ? '去背景 ✓' : '移除背景',
+        subLabel: bgRemoved ? '主体现身房间中' : '主体直入6DoF房',
+        action: 'toggleVideoBgRemoved',
+        active: bgRemoved,
+        accentColor: 'rgba(16, 185, 129, 0.44)',
+        font: '700 18px sans-serif',
+      });
       rects.push({
         key: 'drw:trkCycle',
-        x: 616, y: y4, w: 182, h: 72,
+        x: 812, y: y4, w: 184, h: 68,
         label: is3Dof ? '稳定 3DoF' : 'AR 6DoF',
         subLabel: '点切 6DoF/3DoF',
         action: 'setTrackingMode',
         payload: is3Dof ? 'world' : 'imu_3dof',
         active: !metaState.replayActive,
-        font: '700 18px sans-serif',
-      });
-      rects.push({
-        key: 'drw:recenterCur',
-        x: 812, y: y4, w: 184, h: 72,
-        label: '◎ 当前居中',
-        subLabel: '按当前体位与摆角',
-        action: 'recenter',
-        accentColor: 'rgba(56, 189, 248, 0.42)',
         font: '700 18px sans-serif',
       });
     } else if (panel === 'bullet') {
@@ -1875,19 +2003,27 @@ export class Micro6dofVrBoxUi {
       rects.push({ key: 'drw:btScaleUp', x: 606, y: y3, w: 170, h: 72, label: '放大 (+)', action: 'bulletScaleDelta', payload: 0.10, repeat: true, disabled: !bActive });
       rects.push({ key: 'drw:btReset', x: 792, y: y3, w: 204, h: 72, label: '重置3DGS视角', action: 'bulletReset', disabled: !bActive });
     } else if (panel === 'envs') {
-      const cols = 3;
-      const cardW = 308;
-      const cardH = 224;
-      const gapX = 22;
-      const gapY = 24;
-      for (let i = 0; i < SPATIAL_ENV_CATALOG.length; i++) {
-        const env = SPATIAL_ENV_CATALOG[i];
+      const envCatalog = this._getEnvCatalog(metaState);
+      const perPage = 8;
+      const totalPages = Math.max(1, Math.ceil(envCatalog.length / perPage));
+      this.envsPage = Math.max(0, Math.min(totalPages - 1, this.envsPage));
+      rects.push({ key: 'drw:envsRefresh', x: DRAWER_W - 270, y: 18, w: 126, h: 48, label: '↻ 刷新', action: 'refreshRooms', font: '700 19px sans-serif' });
+
+      const start = this.envsPage * perPage;
+      const pageItems = envCatalog.slice(start, start + perPage);
+      const cols = 4;
+      const cardW = 228;
+      const cardH = 194;
+      const gapX = 18;
+      const gapY = 18;
+      for (let i = 0; i < pageItems.length; i++) {
+        const env = pageItems[i];
         const col = i % cols;
         const row = Math.floor(i / cols);
         rects.push({
           key: `drw:env:${env.id}`,
           x: 28 + col * (cardW + gapX),
-          y: 102 + row * (cardH + gapY),
+          y: 94 + row * (cardH + gapY),
           w: cardW,
           h: cardH,
           isEnvCard: true,
@@ -1895,6 +2031,46 @@ export class Micro6dofVrBoxUi {
           active: env.id === metaState.envId,
           action: 'selectEnv',
           payload: env.id,
+        });
+      }
+      const bgRemoved = Boolean(metaState.videoBgRemoved);
+      rects.push({
+        key: 'drw:envBgRemove',
+        x: 28,
+        y: 526,
+        w: 472,
+        h: 74,
+        label: bgRemoved ? '✓ 已移除视频背景（主体现身）' : '✦ 移除视频背景（主体置入当前房间）',
+        subLabel: bgRemoved ? '再次凝视恢复完整视窗背景' : '仅保留 L1 立体主体 + 地面柔和接触阴影',
+        action: 'toggleVideoBgRemoved',
+        active: bgRemoved,
+        accentColor: 'rgba(16, 185, 129, 0.44)',
+        font: '700 20px sans-serif',
+      });
+      if (totalPages > 1) {
+        rects.push({
+          key: 'drw:envsPrev',
+          x: 524,
+          y: 526,
+          w: 164,
+          h: 74,
+          label: '◀ 上一页',
+          action: 'envsPage',
+          payload: -1,
+          disabled: this.envsPage <= 0,
+          font: '700 20px sans-serif',
+        });
+        rects.push({
+          key: 'drw:envsNext',
+          x: 832,
+          y: 526,
+          w: 164,
+          h: 74,
+          label: '下一页 ▶',
+          action: 'envsPage',
+          payload: 1,
+          disabled: this.envsPage >= totalPages - 1,
+          font: '700 20px sans-serif',
         });
       }
     } else if (panel === 'calib') {
@@ -1925,14 +2101,14 @@ export class Micro6dofVrBoxUi {
           });
         }
 
-        // 2-column × 3-row continuous angle & offset steppers
+        // 2-column × 3-row continuous angle & offset steppers (with explicit 推远 / 拉近 Z controls + dwell-repeat!)
         const plItems = [
           { key: 'pitchDeg', label: '俯仰角 Pitch', val: `${pl.pitchDeg}°`, step: 5 },
           { key: 'yawDeg', label: '水平偏转 Yaw', val: `${pl.yawDeg}°`, step: 10 },
           { key: 'rollDeg', label: '横滚角 Roll', val: `${pl.rollDeg}°`, step: 5 },
           { key: 'offsetY', label: '上下高度 Y', val: `${pl.offsetY.toFixed(2)} m`, step: 0.10 },
           { key: 'offsetX', label: '左右位置 X', val: `${pl.offsetX.toFixed(2)} m`, step: 0.10 },
-          { key: 'offsetZ', label: '前后微调 Z', val: `${pl.offsetZ.toFixed(2)} m`, step: 0.10 },
+          { key: 'offsetZ', label: '前后远近 Z', val: `${pl.offsetZ.toFixed(2)} m`, step: 0.10, decLabel: '推远', incLabel: '拉近' },
         ];
         for (let i = 0; i < plItems.length; i++) {
           const it = plItems[i];
@@ -1946,11 +2122,11 @@ export class Micro6dofVrBoxUi {
             y: baseY,
             w: 86,
             h: 72,
-            label: '－',
+            label: it.decLabel || '－',
             action: 'placementDelta',
             payload: { key: it.key, delta: -it.step },
             repeat: true,
-            font: '700 26px sans-serif',
+            font: it.decLabel ? '700 22px sans-serif' : '700 26px sans-serif',
             calibRowLabel: it.label,
             calibRowVal: it.val,
             calibRowX: baseX,
@@ -1962,11 +2138,11 @@ export class Micro6dofVrBoxUi {
             y: baseY,
             w: 86,
             h: 72,
-            label: '＋',
+            label: it.incLabel || '＋',
             action: 'placementDelta',
             payload: { key: it.key, delta: it.step },
             repeat: true,
-            font: '700 26px sans-serif',
+            font: it.incLabel ? '700 22px sans-serif' : '700 26px sans-serif',
           });
         }
 
@@ -2265,13 +2441,14 @@ export class Micro6dofVrBoxUi {
         ctx.fillText('暂无可用空间视频，请点击「服务器/自检」连接电脑或 Cloudflare 隧道', DRAWER_W * 0.5, 310, DRAWER_W - 80);
       }
     } else if (this.activePanel === 'playback') {
-      ctx.fillText('观影体验（HDR · 体位 · 摆放一体化）', 30, 42);
-      ctx.font = '700 22px sans-serif';
+      ctx.fillText('观影体验（HDR · 倍速 · 摆放 · 体位）', 30, 40);
+      ctx.font = '700 20px sans-serif';
       ctx.fillStyle = '#bae6fd';
-      ctx.fillText('1. HDR 画质模式与播放版本（视频 + 3DGS 同步）', 30, 92, DRAWER_W - 60);
-      ctx.fillText('2. 体位模式（重进恢复正坐 · 每种体位独立记忆摆角）', 30, 218, DRAWER_W - 60);
-      ctx.fillText('3. 摆放视角（视频 + 3DGS 同步 · 记忆到当前体位）', 30, 344, DRAWER_W - 60);
-      ctx.fillText('4. 空间形态 · 追踪模式 · 当前视角居中', 30, 476, DRAWER_W - 60);
+      ctx.fillText('1. HDR 画质模式与播放版本', 30, 84, DRAWER_W - 60);
+      ctx.fillText('2. 播放倍速（直选 0.5× ~ 2.0×）', 30, 176, DRAWER_W - 60);
+      ctx.fillText('3. 摆放视角（视频 + 3DGS 同步）', 30, 260, DRAWER_W - 60);
+      ctx.fillText('4. 体位模式（每种体位独立记忆摆角）', 30, 354, DRAWER_W - 60);
+      ctx.fillText('5. 空间形态 · 移除背景 · 追踪模式', 30, 452, DRAWER_W - 60);
     } else if (this.activePanel === 'bullet') {
       const moments = Array.isArray(metaState.bulletMoments) ? metaState.bulletMoments : [];
       ctx.fillText(`3DGS 子弹时间 · ${moments.length} 个高画质瞬间`, 30, 42);
@@ -2280,7 +2457,17 @@ export class Micro6dofVrBoxUi {
       ctx.fillText('选择瞬间（直选即刻冻结立体定格）', 30, 196);
       ctx.fillText(`主体立体交互（实心锥角内停驻不回弹 · 偏转: ${metaState.bulletYawDeg ?? 0}° · 比例: ${metaState.bulletScale ?? 1.0}×）`, 30, 424, DRAWER_W - 60);
     } else if (this.activePanel === 'envs') {
-      ctx.fillText('6 大 3D 空间场景（凝视直选）', 30, 46);
+      const envCatalog = this._getEnvCatalog(metaState);
+      const totalPages = Math.max(1, Math.ceil(envCatalog.length / 8));
+      const pageTag = totalPages > 1 ? ` · 第 ${this.envsPage + 1}/${totalPages} 页` : '';
+      ctx.fillText(`${envCatalog.length} 大 3D 6DoF 空间场景（凝视直选${pageTag}）`, 30, 46, DRAWER_W - 310);
+      if (totalPages > 1) {
+        ctx.textAlign = 'center';
+        ctx.font = '700 22px sans-serif';
+        ctx.fillStyle = '#bae6fd';
+        ctx.fillText(`${this.envsPage + 1} / ${totalPages}`, 760, 563);
+        ctx.textAlign = 'left';
+      }
     } else if (this.activePanel === 'calib') {
       if (this.calibSubTab === 'placement') {
         ctx.font = '700 21px sans-serif';
@@ -2438,9 +2625,17 @@ export class Micro6dofVrBoxUi {
     ctx.stroke();
   }
 
+  _getEnvCatalog(metaState) {
+    if (Array.isArray(metaState?.envCatalog) && metaState.envCatalog.length > 0) {
+      return metaState.envCatalog;
+    }
+    const dynamic = typeof getSpatialEnvCatalog === 'function' ? getSpatialEnvCatalog() : SPATIAL_ENV_CATALOG;
+    return Array.isArray(dynamic) && dynamic.length > 0 ? dynamic : SPATIAL_ENV_CATALOG;
+  }
+
   _drawEnvCard(ctx, r, hovered, dwellFrac) {
     const env = r.env;
-    const colors = ENV_SWATCHES[env.id] || ['#334155', '#1e293b', '#0f172a'];
+    const colors = getEnvSwatchColors(env);
     ctx.save();
     roundRectPath(ctx, r.x, r.y, r.w, r.h, 22);
     ctx.clip();
@@ -2461,13 +2656,22 @@ export class Micro6dofVrBoxUi {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#ffffff';
-    ctx.font = '700 26px sans-serif';
-    ctx.fillText(env.label, r.x + r.w * 0.5, r.y + r.h - 40);
+    ctx.font = '700 25px sans-serif';
+    ctx.fillText(truncText(env.shortLabel || env.label || env.id, 10), r.x + r.w * 0.5, r.y + r.h - 40, r.w - 20);
+    if (env.isDynamic) {
+      roundRectPath(ctx, r.x + 12, r.y + 12, 66, 28, 14);
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.90)';
+      ctx.fill();
+      ctx.font = '700 15px sans-serif';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText('在线', r.x + 45, r.y + 26);
+    }
     if (r.active) {
       roundRectPath(ctx, r.x + r.w - 92, r.y + 12, 80, 32, 16);
       ctx.fillStyle = 'rgba(14, 165, 233, 0.95)';
       ctx.fill();
       ctx.font = '700 17px sans-serif';
+      ctx.fillStyle = '#ffffff';
       ctx.fillText('当前', r.x + r.w - 52, r.y + 28);
     }
 
@@ -2606,6 +2810,7 @@ export class Micro6dofVrBoxUi {
         this._dockFolded = false;
         this._dockBelowGaze = false;
         this._spawnLockPending = true;
+        this._anchorPosCapturePending = true;
         this._anchorYawRad = this._foldedYawRad;
         this._anchorPitchRad = Math.max(-82 * DEG2RAD, Math.min(82 * DEG2RAD, this._foldedPitchRad));
         this._anchorInitialized = true;
@@ -2617,6 +2822,7 @@ export class Micro6dofVrBoxUi {
         this._dockHitRects = [];
         this._dockHitMode = null;
         this._lastDrawDockSig = '';
+        this._lastDrawRecenterSig = '';
         return;
       case 'clipsPage':
         this.clipsPage = Math.max(0, this.clipsPage + (Number(rect.payload) || 0));
@@ -2624,6 +2830,10 @@ export class Micro6dofVrBoxUi {
         return;
       case 'bulletPage':
         this.bulletPage = Math.max(0, this.bulletPage + (Number(rect.payload) || 0));
+        this._lastDrawDrawerSig = '';
+        return;
+      case 'envsPage':
+        this.envsPage = Math.max(0, this.envsPage + (Number(rect.payload) || 0));
         this._lastDrawDrawerSig = '';
         return;
       case 'serverSubTab':
@@ -2796,7 +3006,92 @@ export class Micro6dofVrBoxUi {
     ctx.fillText(text, DOCK_W / 2, DOCK_H / 2 + 2, DOCK_W - 100);
   }
 
-  _applyDockSurfacePose(st, isExpanded) {
+  _computeRecenterBasis(yawRad, pitchRad) {
+    const cy = Math.cos(yawRad);
+    const sy = Math.sin(yawRad);
+    const cp = Math.cos(pitchRad);
+    const sp = Math.sin(pitchRad);
+    const right = this._recRightScratch;
+    const up = this._recUpScratch;
+    const fwd = this._recFwdScratch;
+    right[0] = cy;
+    right[1] = 0;
+    right[2] = -sy;
+    up[0] = sy * sp;
+    up[1] = cp;
+    up[2] = cy * sp;
+    fwd[0] = -sy * cp;
+    fwd[1] = sp;
+    fwd[2] = -cy * cp;
+    eulerYawPitchToQuat(this._recQuatScratch, yawRad, pitchRad);
+    return { right, up, fwd, quat: this._recQuatScratch };
+  }
+
+  _computeRecenterPitchRad(metaState = {}) {
+    const minPitch = this._anchorPitchRad + 11 * DEG2RAD;
+    const maxPitch = this._anchorPitchRad + 22 * DEG2RAD;
+    let targetPitch = this._anchorPitchRad + 17 * DEG2RAD;
+    const wc = metaState.winCenterW;
+    const halfH = Number(metaState.winHalfH);
+    if (wc && wc.length >= 3 && Number.isFinite(wc[0]) && Number.isFinite(wc[1]) && Number.isFinite(wc[2]) && Number.isFinite(halfH) && halfH > 0.05) {
+      const dx = wc[0] - this._anchorPos[0];
+      const dz = wc[2] - this._anchorPos[2];
+      const horizDist = Math.hypot(dx, dz);
+      if (horizDist > 0.25) {
+        const videoYawRad = Math.atan2(-dx, -dz);
+        const yawDiff = Math.abs(wrapAngleRad(this._anchorYawRad - videoYawRad));
+        if (yawDiff < 38 * DEG2RAD) {
+          const topY = wc[1] + halfH;
+          const topEdgePitch = Math.atan2(topY - this._anchorPos[1], horizDist);
+          targetPitch = topEdgePitch + 6.5 * DEG2RAD;
+        }
+      }
+    }
+    const clamped = Math.max(minPitch, Math.min(maxPitch, targetPitch));
+    return Math.max(-70 * DEG2RAD, Math.min(82 * DEG2RAD, clamped));
+  }
+
+  _redrawRecenterIcon(hovered) {
+    const ctx = this.recenterCtx;
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, RECENTER_W, RECENTER_H);
+
+    const cx = RECENTER_W * 0.5;
+    const cy = RECENTER_H * 0.5;
+    const outerR = hovered ? 112 : 104;
+
+    // Minimal frosted glass circle
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+    ctx.fillStyle = hovered ? 'rgba(14, 52, 84, 0.90)' : 'rgba(10, 18, 32, 0.80)';
+    ctx.fill();
+    ctx.lineWidth = hovered ? 6.0 : 4.0;
+    ctx.strokeStyle = hovered ? 'rgba(125, 211, 252, 0.98)' : 'rgba(186, 230, 253, 0.62)';
+    ctx.stroke();
+
+    // Crisp concentric `◎` target glyph
+    const glyphY = cy - 18;
+    ctx.beginPath();
+    ctx.arc(cx, glyphY, 34, 0, Math.PI * 2);
+    ctx.lineWidth = 6.5;
+    ctx.strokeStyle = hovered ? '#7dd3fc' : '#ffffff';
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, glyphY, 11, 0, Math.PI * 2);
+    ctx.fillStyle = hovered ? '#bae6fd' : '#ffffff';
+    ctx.fill();
+
+    // Tiny crisp `居中` caption
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = hovered ? '#e0f2fe' : 'rgba(241, 245, 249, 0.95)';
+    ctx.font = '700 34px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    ctx.fillText('居中', cx, cy + 54);
+  }
+
+  _applyDockSurfacePose(st, isExpanded, metaState = {}) {
     if (!isExpanded && this._noticeMode && this._noticeInit) {
       const nb = this._computePanelBasis(this._noticeYawRad, this._noticePitchRad);
       st.dockPos[0] = this._anchorPos[0] + nb.fwd[0] * DOCK_DIST_M;
@@ -2811,7 +3106,7 @@ export class Micro6dofVrBoxUi {
       st.dockScale = NOTICE_SCALE;
       st.dockHalfW = DOCK_HALF_W * NOTICE_SCALE;
       st.dockHalfH = DOCK_HALF_H * NOTICE_SCALE;
-      return { right: nb.right, up: nb.up, fwd: nb.fwd, quat: nb.quat, yawRad: this._noticeYawRad };
+      return { right: nb.right, up: nb.up, fwd: nb.fwd, quat: nb.quat, yawRad: this._noticeYawRad, recBasis: null };
     }
     if (isExpanded) {
       const { right, up, fwd, quat } = this._computePanelBasis(this._anchorYawRad, this._anchorPitchRad);
@@ -2840,7 +3135,24 @@ export class Micro6dofVrBoxUi {
       st.drawerQuat[1] = quat[1];
       st.drawerQuat[2] = quat[2];
       st.drawerQuat[3] = quat[3];
-      return { right, up, fwd, quat, yawRad: this._anchorYawRad };
+
+      // 3rd floating VR surface: strictly horizontal-centered at `_anchorYawRad` (0° left/right deviation!)
+      // positioned comfortably just above top-center of the spatial video (clamped to [_anchorPitchRad+11°, +22°]).
+      const recPitchRad = this._computeRecenterPitchRad(metaState);
+      const recBasis = this._computeRecenterBasis(this._anchorYawRad, recPitchRad);
+      st.recenterPos[0] = this._anchorPos[0] + recBasis.fwd[0] * RECENTER_DIST_M;
+      st.recenterPos[1] = this._anchorPos[1] + recBasis.fwd[1] * RECENTER_DIST_M;
+      st.recenterPos[2] = this._anchorPos[2] + recBasis.fwd[2] * RECENTER_DIST_M;
+      st.recenterYawRad = this._anchorYawRad;
+      st.recenterPitchRad = recPitchRad;
+      st.recenterQuat[0] = recBasis.quat[0];
+      st.recenterQuat[1] = recBasis.quat[1];
+      st.recenterQuat[2] = recBasis.quat[2];
+      st.recenterQuat[3] = recBasis.quat[3];
+      st.recenterHalfW = RECENTER_HALF_W;
+      st.recenterHalfH = RECENTER_HALF_H;
+
+      return { right, up, fwd, quat, yawRad: this._anchorYawRad, recBasis };
     }
 
     const { right, up, fwd, quat } = this._computePanelBasis(this._foldedYawRad, this._foldedPitchRad);
@@ -2857,18 +3169,19 @@ export class Micro6dofVrBoxUi {
     // Match canvas 4:1 aspect ratio exactly (dockHalfW / dockHalfH === DOCK_W / DOCK_H) so circular foot-dot is 1:1 round!
     st.dockHalfH = DOCK_HALF_H * FOLDED_BADGE_SCALE;
     st.dockHalfW = st.dockHalfH * (DOCK_W / DOCK_H);
-    return { right, up, fwd, quat, yawRad: this._foldedYawRad };
+    return { right, up, fwd, quat, yawRad: this._foldedYawRad, recBasis: null };
   }
 
   /**
-   * Updates the head-anchored 3D Dock + 6-Panel Spatial Drawer & Gaze Reticle in SBS VR mode.
+   * Updates the world-stabilized 3D Dock + 6-Panel Spatial Drawer + Floating Recenter Icon & Gaze Reticle.
    * Summoned at the current viewing angle by 3 rapid consecutive nods; collapses to a compact
-   * folded mini-badge in the leg-view area (-46° / supine foot-of-bed) after 3.0s without focus.
+   * folded mini-badge in the leg-view area (-70° / supine foot-of-bed) after 3.0s without focus.
    */
   updateGaze(nowMs, dtSec, headPos, headForward, _legacyCapPos, _legacyCapHalfW, _legacyCapHalfH, metaState = {}) {
     const st = this.gazeState;
     st.textureDirty = false;
     st.drawerTextureDirty = false;
+    st.recenterTextureDirty = false;
 
     if (!this.active || metaState.captureMode || this.touchPanelOpen) {
       st.visible = false;
@@ -2877,8 +3190,10 @@ export class Micro6dofVrBoxUi {
       st.dockForcedVisible = false;
       st.dockScale = 1.0;
       st.drawerVisible = false;
+      st.recenterVisible = false;
       st.capsuleAlpha = 0;
       st.drawerAlpha = 0;
+      st.recenterAlpha = 0;
       st.reticleVisible = false;
       st.nodCount = 0;
       return st;
@@ -2896,15 +3211,34 @@ export class Micro6dofVrBoxUi {
     const headYawRad = extractHorizontalYawRad(headQuat);
     const headPitchDeg = Math.asin(Math.max(-1, Math.min(1, Number(headForward?.[1]) || 0))) * RAD2DEG;
 
-    if (!this._anchorInitialized) {
+    const wasExpandedBeforeNod = Boolean(this._dockVisible || this.activePanel);
+    if (!this._anchorInitialized || this._anchorPosCapturePending) {
       this._anchorPos[0] = hx;
       this._anchorPos[1] = hy;
       this._anchorPos[2] = hz;
-      this._anchorYawRad = headYawRad;
-      this._anchorPitchRad = Math.max(-82 * DEG2RAD, Math.min(82 * DEG2RAD, headPitchDeg * DEG2RAD));
-      this._anchorInitialized = true;
+      if (!this._anchorInitialized) {
+        this._anchorYawRad = headYawRad;
+        this._anchorPitchRad = Math.max(-82 * DEG2RAD, Math.min(82 * DEG2RAD, headPitchDeg * DEG2RAD));
+        this._anchorInitialized = true;
+      }
+      this._anchorPosCapturePending = false;
+    } else if (wasExpandedBeforeNod) {
+      // Point 8 Zero-Jitter World-Lock: while expanded, apply 0.22m deadband + gentle EMA (tau=0.28s)
+      // so normal head micro-jitter & looking around causes ZERO panel translation shaking!
+      const dxA = hx - this._anchorPos[0];
+      const dyA = hy - this._anchorPos[1];
+      const dzA = hz - this._anchorPos[2];
+      const distA = Math.hypot(dxA, dyA, dzA);
+      if (distA > ANCHOR_POS_DEADBAND_M && dt > 0) {
+        const excess = distA - ANCHOR_POS_DEADBAND_M;
+        const alpha = 1.0 - Math.exp(-dt / ANCHOR_POS_EMA_TAU_SEC);
+        const move = (excess * alpha) / distA;
+        this._anchorPos[0] += dxA * move;
+        this._anchorPos[1] += dyA * move;
+        this._anchorPos[2] += dzA * move;
+      }
     } else {
-      // Continuously anchor to viewer head position so panel ALWAYS stays at optimal viewing distance!
+      // Folded state: keep foot-dot gently tracking viewer position
       this._anchorPos[0] = hx;
       this._anchorPos[1] = hy;
       this._anchorPos[2] = hz;
@@ -2918,9 +3252,13 @@ export class Micro6dofVrBoxUi {
       this._dockFolded = false;
       this._dockBelowGaze = true;
       this._spawnLockPending = true;
+      this._anchorPos[0] = hx;
+      this._anchorPos[1] = hy;
+      this._anchorPos[2] = hz;
       this._anchorYawRad = nodRes.anchorYawRad;
       this._anchorPitchRad = nodRes.anchorPitchRad;
       this._anchorInitialized = true;
+      this._anchorPosCapturePending = false;
       this._lastWakeMs = nowMs;
       this._unfocusedMs = -FRESH_SUMMON_EXTRA_IDLE_MS;
       this._dwellSec = 0;
@@ -2930,8 +3268,9 @@ export class Micro6dofVrBoxUi {
       this._dockHitRects = [];
       this._dockHitMode = null;
       this._lastDrawDockSig = '';
+      this._lastDrawRecenterSig = '';
       this._playFeedbackSound('confirm');
-      this.showToast('已在当前视角呼出面板 · 凝视「居中」对齐视角', 2600);
+      this.showToast('已在当前视角呼出面板 · 上方「◎ 居中」长盯对齐', 2600);
     }
 
     const isExpanded = Boolean(this._dockVisible || this.activePanel);
@@ -2953,8 +3292,8 @@ export class Micro6dofVrBoxUi {
       if (noticeMode) this._syncNoticePose(headYawRad, headPitchDeg, dt);
     }
 
-    const activeBasis = this._applyDockSurfacePose(st, isExpanded);
-    const { right, up, fwd, quat } = activeBasis;
+    const activeBasis = this._applyDockSurfacePose(st, isExpanded, metaState);
+    const { right, up, fwd, quat, recBasis } = activeBasis;
 
     // Ensure hit rects match active surface mode (full dock vs folded leg-view badge) before raycasting
     if (isExpanded) {
@@ -2973,6 +3312,8 @@ export class Micro6dofVrBoxUi {
 
     let hitInfo = null;
     let hitSurface = null;
+    let hitQuat = quat;
+    let hitYawRad = activeBasis.yawRad;
     const prevKey = this._hoveredTarget?.key || null;
 
     if (isExpanded && this.activePanel) {
@@ -2994,6 +3335,31 @@ export class Micro6dofVrBoxUi {
       if (drwHit) {
         hitInfo = drwHit;
         hitSurface = 'drawer';
+      }
+    }
+
+    // Raycast 3rd surface: floating centered-above-video Recenter icon (`recenter:icon`)
+    if (!hitInfo && isExpanded && recBasis) {
+      const recHit = this._raycastAnchoredPlane(
+        headPos,
+        headForward,
+        st.recenterPos,
+        recBasis.right,
+        recBasis.up,
+        recBasis.fwd,
+        RECENTER_HALF_W,
+        RECENTER_HALF_H,
+        RECENTER_W,
+        RECENTER_H,
+        this._recenterHitRects,
+        this._hoveredTarget?.surface === 'recenter' ? prevKey : null,
+        true
+      );
+      if (recHit) {
+        hitInfo = recHit;
+        hitSurface = 'recenter';
+        hitQuat = recBasis.quat;
+        hitYawRad = this._anchorYawRad;
       }
     }
 
@@ -3026,11 +3392,11 @@ export class Micro6dofVrBoxUi {
       st.reticleX = hitInfo.reticleX;
       st.reticleY = hitInfo.reticleY;
       st.reticleZ = hitInfo.reticleZ;
-      st.reticleYawRad = activeBasis.yawRad;
-      st.reticleQuat[0] = quat[0];
-      st.reticleQuat[1] = quat[1];
-      st.reticleQuat[2] = quat[2];
-      st.reticleQuat[3] = quat[3];
+      st.reticleYawRad = hitYawRad;
+      st.reticleQuat[0] = hitQuat[0];
+      st.reticleQuat[1] = hitQuat[1];
+      st.reticleQuat[2] = hitQuat[2];
+      st.reticleQuat[3] = hitQuat[3];
       st.reticleAlpha = 0.96;
     } else {
       if (this._dockVisible || this.activePanel) {
@@ -3071,7 +3437,7 @@ export class Micro6dofVrBoxUi {
       this._hoveredTarget.rect = newRect;
       const isTransportStepper = newRect.action === 'seekDelta' || newRect.action === 'volumeDelta';
       const requiredDwell = Number.isFinite(newRect.dwellSec)
-        ? Math.min(newRect.dwellSec, baseDwellSec)
+        ? (newRect.confirmLong ? newRect.dwellSec : Math.min(newRect.dwellSec, baseDwellSec))
         : (newRect.confirmLong
           ? baseDwellSec * 1.75
           : (newRect.repeat && !isTransportStepper ? Math.max(0.55, baseDwellSec * 0.72) : baseDwellSec));
@@ -3124,10 +3490,11 @@ export class Micro6dofVrBoxUi {
         this._buildFoldedBadgeLayout();
         st.reticleVisible = false;
         st.reticleAlpha = 0.0;
+        st.recenterAlpha = 0.0;
       } else {
         this._buildDockLayout(metaState, nowMs);
       }
-      this._applyDockSurfacePose(st, nowExpanded);
+      this._applyDockSurfacePose(st, nowExpanded, metaState);
     }
 
     const hoveringFoldedNow = this._dockFolded
@@ -3150,16 +3517,28 @@ export class Micro6dofVrBoxUi {
       st.drawerAlpha = Math.max(targetDrawerAlpha, st.drawerAlpha - dt * 7.0);
     }
 
+    // 3rd floating Recenter surface: visible whenever expanded, hidden immediately when folded or after firing
+    const targetRecenterAlpha = nowExpanded ? 0.96 : 0.0;
+    if (!nowExpanded) {
+      st.recenterAlpha = 0.0;
+    } else if (st.recenterAlpha < targetRecenterAlpha) {
+      const minStep = st.recenterAlpha <= 0.005 ? 0.24 : 0.0;
+      st.recenterAlpha = Math.min(targetRecenterAlpha, Math.max(minStep, st.recenterAlpha + dt * 8.0));
+    } else if (st.recenterAlpha > targetRecenterAlpha) {
+      st.recenterAlpha = Math.max(targetRecenterAlpha, st.recenterAlpha - dt * 8.0);
+    }
+
     st.dockVisible = st.capsuleAlpha > 0.005;
     st.dockFolded = this._dockFolded;
     st.drawerVisible = st.drawerAlpha > 0.005;
-    st.visible = st.dockVisible || st.drawerVisible;
+    st.recenterVisible = nowExpanded && st.recenterAlpha > 0.005;
+    st.visible = st.dockVisible || st.drawerVisible || st.recenterVisible;
     st.dockForcedVisible = nowExpanded;
 
     const activeRect = this._hoveredTarget?.rect || null;
     const effReq = activeRect
       ? (Number.isFinite(activeRect.dwellSec)
-        ? Math.min(activeRect.dwellSec, baseDwellSec)
+        ? (activeRect.confirmLong ? activeRect.dwellSec : Math.min(activeRect.dwellSec, baseDwellSec))
         : (activeRect.confirmLong
           ? baseDwellSec * 1.75
           : (activeRect.repeat ? Math.max(0.55, baseDwellSec * 0.72) : baseDwellSec)))
@@ -3173,16 +3552,14 @@ export class Micro6dofVrBoxUi {
         : 0.0;
     }
 
-    // On-demand redraw of Dock / Folded Badge Canvas2D
+    // On-demand redraw of Dock / Folded Badge Canvas2D (ZERO FPS & ZERO dwellBucket churn — GPU reticle animates dwell at 60fps!)
     if (st.dockVisible) {
-      const dwellBucket = Math.round(st.dwellProgress * 20);
       const timeSecInt = Math.floor(Number(metaState.currentTimeSec) || 0);
       const toastActive = this._toastText && nowMs < this._toastUntilMs ? this._toastText : '';
       const seekU = this._hoveredTarget?.key === 'dock:seekBar' ? Math.round((this._hoveredTarget.localU || 0) * 40) : -1;
       const dockSig = [
         this._noticeMode && this._dockFolded ? 'notice' : (this._dockFolded ? 'folded' : 'full'),
         this._hoveredTarget?.surface === 'dock' ? this._hoveredTarget.key : '',
-        dwellBucket,
         seekU,
         this.activePanel || '',
         Boolean(metaState.playing),
@@ -3196,9 +3573,10 @@ export class Micro6dofVrBoxUi {
         Boolean(metaState.usingMobileStream),
         Boolean(metaState.bulletActive),
         Boolean(metaState.immersiveTheater),
+        Boolean(metaState.videoBgRemoved),
+        Number(metaState.playbackRate ?? 1.0).toFixed(2),
         metaState.envLabel || '',
         metaState.poseLabel || metaState.poseSource || '',
-        Math.round((metaState.fps || 0) / 2),
         this.calib.gazeDwellSec,
         toastActive,
       ].join('|');
@@ -3215,24 +3593,26 @@ export class Micro6dofVrBoxUi {
       }
     }
 
-    // On-demand redraw of Floating Drawer Canvas2D
+    // On-demand redraw of Floating Drawer Canvas2D (ZERO dwellBucket churn — GPU reticle animates dwell at 60fps!)
     if (st.drawerVisible && this.activePanel) {
-      const dwellBucket = Math.round(st.dwellProgress * 20);
       const drwSig = [
         this.activePanel,
         this.serverSubTab,
         this.calibSubTab,
         this.clipsPage,
         this.bulletPage,
+        this.envsPage,
         this._thumbRevision,
         this._hoveredTarget?.surface === 'drawer' ? this._hoveredTarget.key : '',
-        dwellBucket,
         metaState.clipId || '',
         (metaState.clips || []).length,
         metaState.envId || '',
+        this.activePanel === 'envs' ? this._getEnvCatalog(metaState).map((e) => `${e.id}:${e.label}`).join(',') : '',
         metaState.qualityPreference || 'auto',
         Boolean(metaState.usingMobileStream),
         Boolean(metaState.immersiveTheater),
+        Boolean(metaState.videoBgRemoved),
+        Number(metaState.playbackRate ?? 1.0).toFixed(2),
         Boolean(metaState.replayActive),
         metaState.trackingMode || '',
         Boolean(metaState.hdrCapable),
@@ -3260,6 +3640,17 @@ export class Micro6dofVrBoxUi {
         this._lastDrawDrawerSig = drwSig;
         this._redrawDrawer(metaState);
         st.drawerTextureDirty = true;
+      }
+    }
+
+    // On-demand redraw of 3rd surface (Floating Recenter Icon, 256x256, zero dwellBucket churn!)
+    if (st.recenterVisible) {
+      const recHovered = this._hoveredTarget?.surface === 'recenter' && this._hoveredTarget?.key === 'recenter:icon';
+      const recSig = recHovered ? 'hov' : 'idle';
+      if (recSig !== this._lastDrawRecenterSig) {
+        this._lastDrawRecenterSig = recSig;
+        this._redrawRecenterIcon(recHovered);
+        st.recenterTextureDirty = true;
       }
     }
 

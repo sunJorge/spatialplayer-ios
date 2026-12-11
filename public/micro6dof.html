@@ -56,8 +56,10 @@
       <option value="mobile">画质: Mobile 流畅</option>
     </select>
     <select id="env-select" aria-label="Select 6DoF spatial environment">
-      <option value="alpine_terrace">雪山露台 (1:1实景)</option>
-      <option value="sky_lounge">湖景客厅 (1:1实景)</option>
+      <option value="cozy_pink_bedroom">温馨粉调卧室 (6DoF实景)</option>
+      <option value="seaside_villa_suite">海景别墅套房 (6DoF实景)</option>
+      <option value="alpine_terrace" selected>雪山露台 (6DoF实景)</option>
+      <option value="sky_lounge">湖景客厅 (6DoF实景)</option>
       <option value="vision_cinema">Vision 影院</option>
       <option value="vision_mountain">暮光雪山</option>
       <option value="calib_room">6DoF 校准室</option>
@@ -98,9 +100,19 @@
         <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="0" data-nudge-y="0" data-nudge-z="-1" title="向后拉远（短按微调 / 长按无级连续移动）">后</button>
       </div>
     </div>
+    <div id="speed-popover" class="speed-popover frosted-pill" hidden role="menu" aria-label="播放倍速">
+      <button class="pill-btn speed-opt-btn" type="button" data-playback-rate="0.5">0.5×</button>
+      <button class="pill-btn speed-opt-btn" type="button" data-playback-rate="0.75">0.75×</button>
+      <button class="pill-btn speed-opt-btn is-active" type="button" data-playback-rate="1">1.0×</button>
+      <button class="pill-btn speed-opt-btn" type="button" data-playback-rate="1.25">1.25×</button>
+      <button class="pill-btn speed-opt-btn" type="button" data-playback-rate="1.5">1.5×</button>
+      <button class="pill-btn speed-opt-btn" type="button" data-playback-rate="2">2.0×</button>
+    </div>
     <div class="hud-row hud-primary-row">
       <button id="btn-play-pause" class="pill-btn" type="button" aria-pressed="false">Play</button>
+      <button id="btn-speed" class="pill-btn speed-pill-btn" type="button" aria-haspopup="true" aria-expanded="false" title="切换空间视频播放倍速">1.0×</button>
       <button id="btn-reset" class="pill-btn" type="button" title="在当前体位与摆放视角下居中 (R / 双击)">◎ 居中</button>
+      <button id="btn-bg-remove" class="pill-btn cta-bg-remove-btn" type="button" aria-pressed="false" title="一键移除视频背景，将立体主体直接置入 6DoF 房间">移除背景</button>
       <button id="btn-bullet-time" class="pill-btn cta-bullet-btn" type="button" aria-pressed="false" title="进入高画质 3DGS 子弹时间 (T)">3DGS</button>
       <button id="btn-view-exp" class="pill-btn" type="button" aria-pressed="false" title="HDR 模式 · 体位视角 · 摆放视角一体化面板">✦ 观影</button>
       <button id="btn-drag-place" class="pill-btn" type="button" aria-pressed="false" title="单眼模式下自由拖拽摆放并记忆到当前体位">✋ 摆位</button>
@@ -110,7 +122,9 @@
 
   <!-- Active Mono Drag-Placement Pill Banner (only shown while dragging/placing) -->
   <div id="drag-place-banner" class="drag-place-banner frosted-pill hud-chrome mono-chrome" hidden>
-    <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位 · 自动记忆</span>
+    <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位缩放 · 自动记忆</span>
+    <button id="btn-drag-place-near" class="pill-btn nudge-btn" type="button" data-place-nudge="z+" title="短按微调拉近 / 长按无级连续拉近">拉近</button>
+    <button id="btn-drag-place-far" class="pill-btn nudge-btn" type="button" data-place-nudge="z-" title="短按微调推远 / 长按无级连续推远">推远</button>
     <button id="btn-drag-place-reset" class="pill-btn" type="button">↺ 竖立</button>
     <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
   </div>
@@ -329,6 +343,10 @@
         <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="ceiling">仰卧顶置</button>
         <button id="btn-modal-drag-place" class="pill-btn cta-immersive-btn" type="button">✋ 单眼拖拽摆放</button>
       </div>
+      <label class="calib-row place-z-prominent">
+        <span>前后远近 Z <em id="place-z-val">0.00 m</em></span>
+        <input id="place-z" type="range" min="-1.20" max="1.20" step="0.02" value="0" />
+      </label>
       <details class="exp-details">
         <summary class="exp-details-summary">精细角度与位置微调</summary>
         <div class="exp-details-body">
@@ -351,10 +369,6 @@
           <label class="calib-row">
             <span>左右位置 X <em id="place-x-val">0.00 m</em></span>
             <input id="place-x" type="range" min="-1.50" max="1.50" step="0.02" value="0" />
-          </label>
-          <label class="calib-row">
-            <span>前后距离微调 Z <em id="place-z-val">0.00 m</em></span>
-            <input id="place-z" type="range" min="-1.20" max="1.20" step="0.02" value="0" />
           </label>
         </div>
       </details>

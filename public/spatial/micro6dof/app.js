@@ -2,7 +2,14 @@ import { normalizeMetadata, clampPhysPose, computeCandB2Pose, resolveCooptOptics
 import { VisionWindowRenderer } from './visionWindowRenderer.js';
 import { isFlagshipNative3dgsTier } from './bulletTime3dgs.js';
 import { bindMicro6dofControls } from './micro6dofControls.js';
-import { SPATIAL_ENV_CATALOG, SPATIAL_ENV_IDS, normalizeSpatialEnvId } from './visionSpatialEnv.js';
+import {
+  SPATIAL_ENV_CATALOG,
+  SPATIAL_ENV_IDS,
+  getSpatialEnvCatalog,
+  getSpatialEnvIds,
+  normalizeSpatialEnvId,
+  refreshRoomsManifest,
+} from './visionSpatialEnv.js';
 import { SixDofPoseController, computeOpticalLensShiftLeft, quatToEulerDeg } from './sixDofPoseController.js';
 import {
   Micro6dofVrBoxUi,
@@ -10,6 +17,9 @@ import {
   PLACEMENT_STORAGE_KEY,
   DEFAULT_PLACEMENT_POSE,
   PLACEMENT_PRESETS,
+  PLAYBACK_SPEED_PRESETS,
+  formatPlaybackRateLabel,
+  nextPlaybackRate,
   sanitizePlacementPose,
 } from './vrBoxUi.js';
 import { quatRotateVec3 } from '../v2/poseMath.js';
@@ -371,8 +381,10 @@ const initialImmersiveParam = qs.get('immersive');
 const initialMode = (isQiyuNative || qs.get('mode') === 'sbs' || qs.get('mode') === 'stereo' || qs.get('vr') === '1')
   ? 'sbs'
   : 'mono';
+const initialEnvRawParam = qs.get('env');
+let pendingInitialEnvParam = initialEnvRawParam ? String(initialEnvRawParam).trim().toLowerCase() : '';
 const initialEnvId = normalizeSpatialEnvId(
-  qs.get('env') || (captureMode && initialMode !== 'sbs' ? 'vision_void' : 'alpine_terrace')
+  initialEnvRawParam || (captureMode && initialMode !== 'sbs' ? 'vision_void' : 'alpine_terrace')
 );
 const initialReplayPreset = qs.get('replay') || '';
 
@@ -397,6 +409,10 @@ const poseReadout = document.getElementById('pose-readout');
 const poseSourceBadge = document.getElementById('pose-source-badge');
 const fpsReadout = document.getElementById('fps-readout');
 const btnPlayPause = document.getElementById('btn-play-pause');
+const btnSpeed = document.getElementById('btn-speed');
+const speedPopoverEl = document.getElementById('speed-popover');
+const speedOptBtns = Array.from(document.querySelectorAll('.speed-opt-btn'));
+const btnBgRemove = document.getElementById('btn-bg-remove');
 const btnAudio = document.getElementById('btn-audio');
 const btnReset = document.getElementById('btn-reset');
 const btnGyro = document.getElementById('btn-gyro');
@@ -409,6 +425,8 @@ const btnMonoMore = document.getElementById('btn-mono-more');
 const monoMoreMenuEl = document.getElementById('mono-more-menu');
 const dragPlaceBannerEl = document.getElementById('drag-place-banner');
 const dragPlaceLabelEl = document.getElementById('drag-place-label');
+const btnDragPlaceNear = document.getElementById('btn-drag-place-near');
+const btnDragPlaceFar = document.getElementById('btn-drag-place-far');
 const btnDragPlaceReset = document.getElementById('btn-drag-place-reset');
 const btnDragPlaceDone = document.getElementById('btn-drag-place-done');
 const btnBulletPlacement = document.getElementById('btn-bullet-placement');
@@ -755,7 +773,17 @@ const state = {
   _pendingRafPngResolve: null,
   viewMode: initialMode,
   envId: initialEnvId,
+  envCatalog: getSpatialEnvCatalog(),
   immersiveTheater: false,
+  videoBgRemoved: false,
+  playbackRate: 1.0,
+  speedPopoverOpen: false,
+  supportsNativeVrOverlay: false,
+  _nativeVrOverlaySentActive: false,
+  _lastNativeVrOverlaySig: '',
+  _lastNativeVrOverlayPushMs: 0,
+  _nativeVrOverlayInFlight: false,
+  _nativeVrOverlayDirtyPending: false,
   immersiveUserOverrideByOrient: { landscape: null, portrait: null },
   hudHidden: false,
   physPose: { dxM: initialDx, dyM: initialDy, dzM: initialDz },
@@ -934,11 +962,16 @@ syncPostureModeUi(initialPostureMode);
 function syncSubjectCloseUpLimit(calib = null) {
   if (state.envId === 'calib_room') return 3.0;
   const activeCalib = calib || (typeof vrBoxUi !== 'undefined' && vrBoxUi ? vrBoxUi.getCalib() : null);
-  const fallbackDist = Number.isFinite(activeCalib?.windowDistM) ? activeCalib.windowDistM : DEFAULT_VR_CALIB.windowDistM;
+  const winDistM = Number.isFinite(renderer?.winMetrics?.winDistM)
+    ? renderer.winMetrics.winDistM
+    : (Number.isFinite(activeCalib?.windowDistM) ? activeCalib.windowDistM : DEFAULT_VR_CALIB.windowDistM);
   const rawLimit = (renderer && typeof renderer.getSubjectCloseUpLimitM === 'function')
     ? renderer.getSubjectCloseUpLimitM()
-    : (fallbackDist + 0.30);
-  const limitM = Math.max(0.45, Math.min(3.2, Number.isFinite(rawLimit) ? rawLimit : (fallbackDist + 0.30)));
+    : (winDistM + 0.85);
+  // Point 1: Lift restrictive early stop ceiling to >= windowDistM + 0.85m so physical ARKit/ARCore walk-in
+  // and Z slider can move freely right up to and naturally pass through the spatial video plane.
+  const walkThroughLimit = winDistM + 0.85;
+  const limitM = Math.max(0.45, Math.min(4.2, Math.max(walkThroughLimit, Number.isFinite(rawLimit) ? rawLimit : walkThroughLimit)));
   poseController.setZNearLimit(limitM);
   if (sliderZ) {
     const maxAttr = Math.max(0.30, limitM).toFixed(2);
@@ -1409,6 +1442,11 @@ try {
       else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
     },
   });
+  if (renderer?.spatialEnv && typeof renderer.spatialEnv.setOnCatalogUpdated === 'function') {
+    renderer.spatialEnv.setOnCatalogUpdated((catalog) => {
+      syncEnvCatalogUi(catalog);
+    });
+  }
   renderer.setEnvironment(state.envId);
   renderer.setQualityPreference(state.qualityPreference);
   renderer.setPlacementPose(state.placementPose);
@@ -1424,6 +1462,12 @@ try {
   }
   if (vrBoxUi.drawerCanvas) {
     renderer.bindDrawerCanvas(vrBoxUi.drawerCanvas);
+  }
+  if (vrBoxUi.recenterCanvas && typeof renderer.bindRecenterCanvas === 'function') {
+    renderer.bindRecenterCanvas(vrBoxUi.recenterCanvas);
+  }
+  if (typeof renderer.setVideoBgRemoved === 'function') {
+    renderer.setVideoBgRemoved(state.videoBgRemoved);
   }
 } catch (err) {
   state.error = err;
@@ -1486,8 +1530,83 @@ function recordFrameDelta(now) {
   return dtSec;
 }
 
+function formatEnvSelectOptionText(entry) {
+  if (!entry) return '';
+  const lbl = String(entry.label || entry.id || '');
+  if (entry.isRealRoom && !/6DoF/i.test(lbl)) {
+    return `${lbl} (6DoF实景)`;
+  }
+  return lbl;
+}
+
+function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
+  const list = Array.isArray(catalog) && catalog.length > 0 ? catalog : getSpatialEnvCatalog();
+  state.envCatalog = list;
+  if (envSelect) {
+    const prevSig = Array.from(envSelect.options).map((o) => `${o.value}\t${o.textContent}`).join('\n');
+    const nextSig = list.map((e) => `${e.id}\t${formatEnvSelectOptionText(e)}`).join('\n');
+    if (prevSig !== nextSig) {
+      envSelect.innerHTML = '';
+      for (const entry of list) {
+        const opt = document.createElement('option');
+        opt.value = entry.id;
+        opt.textContent = formatEnvSelectOptionText(entry);
+        envSelect.appendChild(opt);
+      }
+    }
+  }
+  if (pendingInitialEnvParam && list.some((e) => e.id === pendingInitialEnvParam)) {
+    const target = pendingInitialEnvParam;
+    pendingInitialEnvParam = '';
+    if (state.envId !== target) {
+      setEnvironment(target);
+      return list;
+    }
+  }
+  const validEnvId = normalizeSpatialEnvId(state.envId);
+  if (validEnvId !== state.envId) {
+    setEnvironment(validEnvId);
+    return list;
+  }
+  if (envSelect) envSelect.value = state.envId;
+  if (vrBoxUi && vrBoxUi.activePanel === 'envs') {
+    vrBoxUi._lastDrawDrawerSig = '';
+  }
+  return list;
+}
+
+async function refreshOnlineSpatialRooms({ force = true, serverBaseUrl = null, token = null } = {}) {
+  const effBase = serverBaseUrl !== null ? serverBaseUrl : (state.activeFetchBaseUrl || state.serverBaseUrl || '');
+  const effToken = token !== null ? token : (!state.usingNativeProxy ? (state.serverToken || '') : '');
+  try {
+    if (renderer?.spatialEnv && typeof renderer.spatialEnv.refreshRoomsManifest === 'function') {
+      const res = await renderer.spatialEnv.refreshRoomsManifest({
+        serverBaseUrl: effBase,
+        token: effToken,
+        force,
+      });
+      syncEnvCatalogUi(res?.catalog || getSpatialEnvCatalog());
+      return res;
+    }
+    const res = await refreshRoomsManifest({
+      serverBaseUrl: effBase,
+      token: effToken,
+      force,
+    });
+    syncEnvCatalogUi(res?.catalog || getSpatialEnvCatalog());
+    return res;
+  } catch (_) {
+    const cat = getSpatialEnvCatalog();
+    syncEnvCatalogUi(cat);
+    return { ok: false, catalog: cat };
+  }
+}
+
 function getEnvLabel(envId) {
-  const entry = SPATIAL_ENV_CATALOG.find((e) => e.id === envId);
+  const catalog = Array.isArray(state.envCatalog) && state.envCatalog.length > 0
+    ? state.envCatalog
+    : getSpatialEnvCatalog();
+  const entry = catalog.find((e) => e.id === envId) || SPATIAL_ENV_CATALOG.find((e) => e.id === envId);
   return entry ? entry.label : envId;
 }
 
@@ -1619,6 +1738,9 @@ function updateBulletUi() {
     const hasFull = moments.some((m) => Boolean(m.native_hd_full_url || m.full_url || m.full_mobile_url));
     btnBulletModeFull.hidden = !hasFull;
     btnBulletModeFull.classList.toggle('is-active', state.bulletPlacementMode === 'full');
+  }
+  if (typeof updateVideoBgRemovedUi === 'function') {
+    updateVideoBgRemovedUi();
   }
   if (btnBulletOrbit) {
     const orb = Boolean(bState?.orbitActive);
@@ -2303,6 +2425,8 @@ async function probeNativeCapabilities() {
     }
   }
   state.nativeCapabilities = caps;
+  state.supportsNativeVrOverlay = Boolean(caps.supportsNativeVrOverlay === true);
+  syncNativeV2VrOverlayClass();
   if (canUseNativePlayerV2() && !state._nativeV2ListenersRegistered && dispPlugin && typeof dispPlugin.addListener === 'function') {
     state._nativeV2ListenersRegistered = true;
     try {
@@ -2316,6 +2440,10 @@ async function probeNativeCapabilities() {
         if (typeof ev.playing === 'boolean') {
           state.nativeHdrPlaying = ev.playing;
           updatePlayButtonHud();
+        }
+        if (Number.isFinite(ev.playbackRate) && ev.playbackRate > 0.1 && Math.abs(ev.playbackRate - state.playbackRate) > 0.01) {
+          state.playbackRate = ev.playbackRate;
+          updatePlaybackSpeedUi();
         }
         if (Number.isFinite(ev.currentTimeSec) && ev.currentTimeSec >= 0) {
           state.nativeHdrTimeSec = ev.currentTimeSec;
@@ -2357,11 +2485,183 @@ async function probeNativeCapabilities() {
   return caps;
 }
 
-function syncNativeV2VrOverlayClass() {
+function isNativeVrOverlayActive() {
+  return Boolean(state.nativePlayerV2Active && state.supportsNativeVrOverlay && state.viewMode === 'sbs' && !captureMode);
+}
+
+function stripPngDataUrl(canvasEl) {
+  if (!canvasEl || typeof canvasEl.toDataURL !== 'function') return '';
   try {
+    const raw = canvasEl.toDataURL('image/png');
+    const comma = raw.indexOf(',');
+    return comma >= 0 ? raw.slice(comma + 1) : raw;
+  } catch (_) {
+    return '';
+  }
+}
+
+function disableNativeVrOverlayQuadsIfNeeded() {
+  if (!state._nativeVrOverlaySentActive) return;
+  state._nativeVrOverlaySentActive = false;
+  state._lastNativeVrOverlaySig = '';
+  state._nativeVrOverlayDirtyPending = false;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setVrOverlayQuads === 'function') {
+      dispPlugin.setVrOverlayQuads({
+        enabled: false,
+        active: false,
+        clear: true,
+        surfaces: [],
+        quads: [],
+        reticle: { visible: false },
+      }).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativeVrOverlayQuads(gazeState, nowMs = performance.now()) {
+  if (!isNativeVrOverlayActive()) {
+    disableNativeVrOverlayQuadsIfNeeded();
+    return;
+  }
+  const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+  if (!dispPlugin || typeof dispPlugin.setVrOverlayQuads !== 'function') return;
+  const gs = gazeState;
+  if (!gs) return;
+
+  const firstEnable = !state._nativeVrOverlaySentActive;
+  const dockDirty = Boolean(gs.textureDirty || state._nativeVrOverlayDirtyDock || (firstEnable && gs.dockVisible));
+  const drawerDirty = Boolean(gs.drawerTextureDirty || state._nativeVrOverlayDirtyDrawer || (firstEnable && gs.drawerVisible));
+  const recenterDirty = Boolean(gs.recenterTextureDirty || state._nativeVrOverlayDirtyRecenter || (firstEnable && gs.recenterVisible));
+  const anyDirty = Boolean(dockDirty || drawerDirty || recenterDirty || state._nativeVrOverlayDirtyPending);
+
+  const q3 = (v) => (Number.isFinite(v) ? Math.round(v * 1000) : 0);
+  const q2 = (v) => (Number.isFinite(v) ? Math.round(v * 100) : 0);
+  const poseSig = [
+    gs.dockVisible ? 1 : 0, q2(gs.capsuleAlpha),
+    q3(gs.dockPos?.[0]), q3(gs.dockPos?.[1]), q3(gs.dockPos?.[2]),
+    q3(gs.dockQuat?.[0]), q3(gs.dockQuat?.[1]), q3(gs.dockQuat?.[2]), q3(gs.dockQuat?.[3]),
+    q3(gs.dockHalfW), q3(gs.dockHalfH),
+    gs.drawerVisible ? 1 : 0, q2(gs.drawerAlpha),
+    q3(gs.drawerPos?.[0]), q3(gs.drawerPos?.[1]), q3(gs.drawerPos?.[2]),
+    q3(gs.drawerQuat?.[0]), q3(gs.drawerQuat?.[1]), q3(gs.drawerQuat?.[2]), q3(gs.drawerQuat?.[3]),
+    gs.recenterVisible ? 1 : 0, q2(gs.recenterAlpha),
+    q3(gs.recenterPos?.[0]), q3(gs.recenterPos?.[1]), q3(gs.recenterPos?.[2]),
+    q3(gs.recenterQuat?.[0]), q3(gs.recenterQuat?.[1]), q3(gs.recenterQuat?.[2]), q3(gs.recenterQuat?.[3]),
+    gs.reticleVisible ? 1 : 0, q2(gs.dwellProgress), gs.reticleWarn ? 1 : 0,
+    q3(gs.reticleX), q3(gs.reticleY), q3(gs.reticleZ),
+  ].join(',');
+
+  // Skip IPC completely when world-anchored quads & reticle are unchanged and no texture is dirty!
+  if (!anyDirty && poseSig === state._lastNativeVrOverlaySig) {
+    return;
+  }
+  // Throttle non-dirty pose-only updates (~30Hz) and drop while IPC is in flight; always honor texture-dirty updates!
+  if (!anyDirty && (state._nativeVrOverlayInFlight || (nowMs - state._lastNativeVrOverlayPushMs) < 32)) {
+    return;
+  }
+  if (anyDirty && state._nativeVrOverlayInFlight) {
+    state._nativeVrOverlayDirtyPending = true;
+    if (dockDirty) state._nativeVrOverlayDirtyDock = true;
+    if (drawerDirty) state._nativeVrOverlayDirtyDrawer = true;
+    if (recenterDirty) state._nativeVrOverlayDirtyRecenter = true;
+    return;
+  }
+
+  state._nativeVrOverlaySentActive = true;
+  state._lastNativeVrOverlaySig = poseSig;
+  state._lastNativeVrOverlayPushMs = nowMs;
+  state._nativeVrOverlayDirtyPending = false;
+  state._nativeVrOverlayDirtyDock = false;
+  state._nativeVrOverlayDirtyDrawer = false;
+  state._nativeVrOverlayDirtyRecenter = false;
+
+  const surfaces = [
+    {
+      id: 'dock',
+      visible: Boolean(gs.dockVisible),
+      alpha: +Number(gs.capsuleAlpha ?? 0).toFixed(3),
+      pos: [gs.dockPos[0], gs.dockPos[1], gs.dockPos[2]],
+      quat: [gs.dockQuat[0], gs.dockQuat[1], gs.dockQuat[2], gs.dockQuat[3]],
+      halfW: gs.dockHalfW,
+      halfH: gs.dockHalfH,
+    },
+    {
+      id: 'drawer',
+      visible: Boolean(gs.drawerVisible),
+      alpha: +Number(gs.drawerAlpha ?? 0).toFixed(3),
+      pos: [gs.drawerPos[0], gs.drawerPos[1], gs.drawerPos[2]],
+      quat: [gs.drawerQuat[0], gs.drawerQuat[1], gs.drawerQuat[2], gs.drawerQuat[3]],
+      halfW: gs.drawerHalfW,
+      halfH: gs.drawerHalfH,
+    },
+    {
+      id: 'recenter',
+      visible: Boolean(gs.recenterVisible),
+      alpha: +Number(gs.recenterAlpha ?? 0).toFixed(3),
+      pos: [gs.recenterPos[0], gs.recenterPos[1], gs.recenterPos[2]],
+      quat: [gs.recenterQuat[0], gs.recenterQuat[1], gs.recenterQuat[2], gs.recenterQuat[3]],
+      halfW: gs.recenterHalfW,
+      halfH: gs.recenterHalfH,
+    },
+  ];
+  if (dockDirty && gs.dockVisible) {
+    const b64 = stripPngDataUrl(vrBoxUi.capsuleCanvas);
+    if (b64) surfaces[0].pngBase64 = b64;
+  }
+  if (drawerDirty && gs.drawerVisible) {
+    const b64 = stripPngDataUrl(vrBoxUi.drawerCanvas);
+    if (b64) surfaces[1].pngBase64 = b64;
+  }
+  if (recenterDirty && gs.recenterVisible) {
+    const b64 = stripPngDataUrl(vrBoxUi.recenterCanvas);
+    if (b64) surfaces[2].pngBase64 = b64;
+  }
+
+  const isMetalBackend = state.nativeCapabilities?.rendererBackend === 'metal' || /iPhone|iPad|iPod/i.test(_uaBoot);
+  const payload = {
+    enabled: true,
+    active: true,
+    surfaces,
+    ...(isMetalBackend ? {} : { quads: surfaces }),
+    reticle: {
+      visible: Boolean(gs.reticleVisible),
+      alpha: +Number(gs.reticleAlpha ?? 0).toFixed(3),
+      progress: +Number(gs.dwellProgress ?? 0).toFixed(3),
+      warn: gs.reticleWarn ? 1 : 0,
+      sizeM: 0.024,
+      pos: [gs.reticleX, gs.reticleY, gs.reticleZ],
+      quat: [gs.reticleQuat[0], gs.reticleQuat[1], gs.reticleQuat[2], gs.reticleQuat[3]],
+    },
+  };
+
+  state._nativeVrOverlayInFlight = true;
+  try {
+    const p = dispPlugin.setVrOverlayQuads(payload);
+    if (p && typeof p.finally === 'function') {
+      p.catch(() => {}).finally(() => { state._nativeVrOverlayInFlight = false; });
+    } else {
+      state._nativeVrOverlayInFlight = false;
+    }
+  } catch (_) {
+    state._nativeVrOverlayInFlight = false;
+  }
+}
+
+function syncNativeV2VrOverlayClass() {
+  const nativeOverlay = isNativeVrOverlayActive();
+  if (renderer && typeof renderer.setNativeVrOverlayActive === 'function') {
+    renderer.setNativeVrOverlayActive(nativeOverlay);
+  }
+  if (!nativeOverlay) {
+    disableNativeVrOverlayQuadsIfNeeded();
+  }
+  try {
+    // When native GPU renders the VR overlay directly, do NOT enable WebGL2 VR overlay canvas pass!
     document.documentElement.classList.toggle(
       'native-v2-vr-overlay',
-      Boolean(state.nativePlayerV2Active && state.viewMode === 'sbs')
+      Boolean(state.nativePlayerV2Active && state.viewMode === 'sbs' && !nativeOverlay)
     );
   } catch (_) {}
 }
@@ -2407,6 +2707,7 @@ function buildNativeV2ViewConfigPayload() {
     hdrTuning: { ...state.hdrTuning },
     environmentId: state.envId || 'alpine_terrace',
     immersiveTheater: Boolean(state.immersiveTheater),
+    videoBgRemoved: Boolean(state.videoBgRemoved),
     placementPose: { ...state.placementPose },
     postureMode: getActivePostureMode(),
     bulletTransform,
@@ -2559,6 +2860,7 @@ function syncNativePlayerV2PlaybackState(opts = {}) {
       dispPlugin.setPlaybackState({
         playing: Boolean(state.nativeHdrPlaying),
         currentTimeSec: Number.isFinite(state.nativeHdrTimeSec) ? state.nativeHdrTimeSec : 0,
+        playbackRate: Number.isFinite(state.playbackRate) ? state.playbackRate : 1.0,
         loop: true,
         muted: Boolean(video.muted),
         volume: Number.isFinite(video.volume) ? video.volume : 1.0,
@@ -2675,6 +2977,8 @@ async function configureNativePlayerV2({
     hardwareTierPolicy: (typeof renderer?.deviceTier === 'string' ? renderer.deviceTier : renderer?.deviceTier?.id) || null,
     playing: wantPlaying,
     currentTimeSec: startSec,
+    playbackRate: Number.isFinite(state.playbackRate) ? state.playbackRate : 1.0,
+    videoBgRemoved: Boolean(state.videoBgRemoved),
     muted: Boolean(video.muted),
     volume: Number.isFinite(video.volume) ? video.volume : 1.0,
     trackingEnabled: Boolean(!state.userDisabledMonoSensor && !captureMode && !evalMode),
@@ -3246,15 +3550,118 @@ function armRvfc() {
   state._rvfcHandle = video.requestVideoFrameCallback(onVideoFrame);
 }
 
+function applyVideoPlaybackRateToEl() {
+  if (!video) return;
+  const rate = Number.isFinite(state.playbackRate) && state.playbackRate > 0 ? state.playbackRate : 1.0;
+  try {
+    if ('preservesPitch' in video) video.preservesPitch = true;
+    if ('webkitPreservesPitch' in video) video.webkitPreservesPitch = true;
+    if ('mozPreservesPitch' in video) video.mozPreservesPitch = true;
+    if (Math.abs((video.playbackRate || 1.0) - rate) > 1e-3) {
+      video.playbackRate = rate;
+    }
+    video.defaultPlaybackRate = rate;
+  } catch (_) {}
+}
+
+function updatePlaybackSpeedUi() {
+  const rate = Number.isFinite(state.playbackRate) ? state.playbackRate : 1.0;
+  const label = formatPlaybackRateLabel(rate);
+  if (btnSpeed) {
+    btnSpeed.textContent = label;
+    btnSpeed.classList.toggle('is-active', Math.abs(rate - 1.0) > 0.015);
+    btnSpeed.setAttribute('aria-expanded', state.speedPopoverOpen ? 'true' : 'false');
+  }
+  for (const b of speedOptBtns) {
+    const r = Number(b.dataset.playbackRate);
+    const active = Number.isFinite(r) && Math.abs(r - rate) < 0.015;
+    b.classList.toggle('is-active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+function toggleSpeedPopover(forceOpen = null) {
+  const next = forceOpen === null ? !state.speedPopoverOpen : Boolean(forceOpen);
+  state.speedPopoverOpen = next;
+  if (speedPopoverEl) speedPopoverEl.hidden = !next;
+  if (btnSpeed) btnSpeed.setAttribute('aria-expanded', next ? 'true' : 'false');
+  return next;
+}
+
+function setPlaybackRate(rate, { toast = false } = {}) {
+  const num = Number(rate);
+  const clamped = Number.isFinite(num) ? Math.max(0.25, Math.min(4.0, num)) : 1.0;
+  const snapped = PLAYBACK_SPEED_PRESETS.find((p) => Math.abs(p - clamped) < 0.02) ?? +clamped.toFixed(2);
+  state.playbackRate = snapped;
+  applyVideoPlaybackRateToEl();
+  syncNativePlayerV2PlaybackState({ playbackRate: snapped });
+  updatePlaybackSpeedUi();
+  if (toast) {
+    const msg = `播放倍速: ${formatPlaybackRateLabel(snapped)}`;
+    if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 1800);
+    else if (typeof monoToast !== 'undefined' && monoToast) monoToast.show(msg, 1600);
+  }
+  return state.playbackRate;
+}
+
+function cyclePlaybackRate({ toast = true } = {}) {
+  return setPlaybackRate(nextPlaybackRate(state.playbackRate), { toast });
+}
+
+function updateVideoBgRemovedUi() {
+  const active = state.bulletActive
+    ? (state.bulletPlacementMode === 'scene')
+    : Boolean(state.videoBgRemoved);
+  if (btnBgRemove) {
+    btnBgRemove.textContent = active ? '去背景✓' : '移除背景';
+    btnBgRemove.classList.toggle('is-active', active);
+    btnBgRemove.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+function setVideoBgRemoved(enabled, { toast = false } = {}) {
+  const next = Boolean(enabled);
+  state.videoBgRemoved = next;
+  if (renderer && typeof renderer.setVideoBgRemoved === 'function') {
+    renderer.setVideoBgRemoved(next);
+  }
+  syncNativePlayerV2ViewConfig();
+  updateVideoBgRemovedUi();
+  if (state.ready) renderCurrentFrame(false);
+  if (toast) {
+    const msg = next ? '已移除视频背景 · 主体直接置入当前 6DoF 房间' : '已恢复完整空间视频视窗';
+    if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 2200);
+    else if (typeof monoToast !== 'undefined' && monoToast) monoToast.show(msg, 1800);
+  }
+  return state.videoBgRemoved;
+}
+
+function toggleVideoBgRemoved({ toast = true } = {}) {
+  // Unified mental model: in 3DGS bullet mode, toggles 'scene' vs 'full' seamlessly!
+  if (state.bulletActive) {
+    const nextMode = state.bulletPlacementMode === 'scene' ? 'full' : 'scene';
+    setBulletPlacementMode(nextMode);
+    updateVideoBgRemovedUi();
+    return nextMode === 'scene';
+  }
+  return setVideoBgRemoved(!state.videoBgRemoved, { toast });
+}
+
+video.addEventListener('loadedmetadata', () => {
+  applyVideoPlaybackRateToEl();
+});
 video.addEventListener('play', () => {
+  applyVideoPlaybackRateToEl();
   updatePlayButtonHud();
   armRvfc();
 });
 video.addEventListener('playing', () => {
+  applyVideoPlaybackRateToEl();
   state.videoDirty = true;
   if (state._rvfcHandle === null) armRvfc();
 });
 video.addEventListener('seeked', () => {
+  applyVideoPlaybackRateToEl();
   state.videoDirty = true;
   if (!video.paused && state._rvfcHandle === null) armRvfc();
 });
@@ -3290,6 +3697,7 @@ function buildVrGazeMetaState(sampled) {
     apiUrlResolver: apiUrl,
     envId: state.envId,
     envLabel: getEnvLabel(state.envId),
+    envCatalog: Array.isArray(state.envCatalog) && state.envCatalog.length > 0 ? state.envCatalog : getSpatialEnvCatalog(),
     boxFrame: vrBoxUi.calib.boxFrame,
     placementPose: { ...state.placementPose },
     replayActive: state.replayActive,
@@ -3312,6 +3720,12 @@ function buildVrGazeMetaState(sampled) {
     bulletYawDeg: bState?.userYawDeg ?? 0,
     bulletScale: bState?.userScale ?? 1.0,
     immersiveTheater: state.immersiveTheater,
+    videoBgRemoved: Boolean(state.videoBgRemoved),
+    playbackRate: Number.isFinite(state.playbackRate) ? state.playbackRate : 1.0,
+    winCenterW: renderer?._winCenterWScratch
+      ? [renderer._winCenterWScratch.x, renderer._winCenterWScratch.y, renderer._winCenterWScratch.z]
+      : null,
+    winHalfH: renderer?.winMetrics?.halfH ?? null,
     deviceTier: renderer?.deviceTier?.id || 'unknown',
     canvasW: canvas.width,
     canvasH: canvas.height,
@@ -3364,6 +3778,7 @@ function renderStandbyFrame(dtSec = 1 / 60) {
         buildVrGazeMetaState(sampled)
       );
       updateVrAssist(now, sampled);
+      pushNativeVrOverlayQuads(gazeState, now);
     }
     renderer.renderSbsStandbyFrame(sampled.pos, sampled.quat, gazeState);
   } else {
@@ -3432,7 +3847,9 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
       buildVrGazeMetaState(sampled)
     );
     updateVrAssist(now, sampled);
+    pushNativeVrOverlayQuads(gazeState, now);
   } else if (!captureMode) {
+    disableNativeVrOverlayQuadsIfNeeded();
     vrStatusNotices.update(now, { videoDriven: !state.nativeHdrMetalActive && !state.bulletActive });
   }
 
@@ -3609,15 +4026,40 @@ function moveInteractivePose(dx, dy, dz) {
     }, true);
   }
 
-  const nextX = Math.max(-1.15, Math.min(1.15, cur[0] + (Number(dx) || 0)));
-  const nextY = Math.max(-0.65, Math.min(0.65, cur[1] + (Number(dy) || 0)));
-  const curZForward = -cur[2];
-  const nextZForward = Math.max(-0.50, Math.min(maxZForward, curZForward + (Number(dz) || 0)));
+  const rawDx = Number(dx) || 0;
+  const rawDy = Number(dy) || 0;
+  const rawDz = Number(dz) || 0;
+  // Always project horizontal left/right (dx) and forward/back (dz) movement onto the viewer's current
+  // horizontal facing direction so turning 90°/180° around a 360° room never scrambles left/right or forward/back!
+  _moveDeltaLocal[0] = 1;
+  _moveDeltaLocal[1] = 0;
+  _moveDeltaLocal[2] = 0;
+  quatRotateVec3(_moveDeltaWorld, sampled.quat, _moveDeltaLocal);
+  let rightX = _moveDeltaWorld[0];
+  let rightZ = _moveDeltaWorld[2];
+  const rLen = Math.hypot(rightX, rightZ);
+  if (rLen > 1e-4) {
+    rightX /= rLen;
+    rightZ /= rLen;
+  } else {
+    rightX = 1;
+    rightZ = 0;
+  }
+  // Right-handed horizontal forward = up(0,1,0) × right(rightX,0,rightZ) -> (rightZ, 0, -rightX)
+  const fwdX = rightZ;
+  const fwdZ = -rightX;
+  const worldDx = rightX * rawDx + fwdX * rawDz;
+  const worldDz = rightZ * rawDx + fwdZ * rawDz;
+
+  const maxRoomX = 1.65;
+  const nextX = Math.max(-maxRoomX, Math.min(maxRoomX, cur[0] + worldDx));
+  const nextY = Math.max(-0.85, Math.min(0.85, cur[1] + rawDy));
+  const nextZ = Math.max(-maxZForward, Math.min(1.55, cur[2] + worldDz));
   // Subtract live ARKit/ARCore sensor offset so pinch/drag/slider combine cleanly with physical 6DoF tracking!
   return setHeadPose({
     x: nextX - sensorX,
     y: nextY - sensorY,
-    z: -nextZForward - sensorZ,
+    z: nextZ - sensorZ,
   }, true);
 }
 
@@ -3633,17 +4075,24 @@ function setInteractiveZ(zForwardM) {
 function setEnvironment(rawEnvId) {
   const next = normalizeSpatialEnvId(rawEnvId);
   state.envId = next;
+  pendingInitialEnvParam = '';
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
   syncNativePlayerV2ViewConfig();
-  if (envSelect) envSelect.value = next;
+  if (envSelect) {
+    if (!Array.from(envSelect.options).some((o) => o.value === next)) {
+      syncEnvCatalogUi();
+    }
+    envSelect.value = next;
+  }
   if (state.ready) renderCurrentFrame(false);
   return next;
 }
 
 function cycleEnvironment() {
-  const idx = SPATIAL_ENV_IDS.indexOf(state.envId);
-  const next = SPATIAL_ENV_IDS[(idx + 1) % SPATIAL_ENV_IDS.length];
+  const ids = getSpatialEnvIds();
+  const idx = ids.indexOf(state.envId);
+  const next = ids[(idx + 1) % ids.length];
   return setEnvironment(next);
 }
 
@@ -4607,6 +5056,13 @@ function handleVrAction(actionId, payload = null) {
       populateLibrarySelect({ forceNetwork: true }).then((list) => {
         vrBoxUi.showToast(`片库已刷新 (${list.length} 部作品)`);
       });
+      refreshOnlineSpatialRooms({ force: true }).catch(() => {});
+      break;
+    case 'refreshRooms':
+      refreshOnlineSpatialRooms({ force: true }).then((res) => {
+        const count = Array.isArray(res?.catalog) ? res.catalog.length : getSpatialEnvCatalog().length;
+        vrBoxUi.showToast(`空间场景已刷新 (${count} 个)`);
+      });
       break;
     case 'nextEnv':
       cycleEnvironment();
@@ -4615,6 +5071,20 @@ function handleVrAction(actionId, payload = null) {
       if (payload) {
         setEnvironment(String(payload));
         vrBoxUi.showToast(`已切换场景: ${getEnvLabel(state.envId)}`);
+      }
+      break;
+    case 'toggleVideoBgRemoved':
+      toggleVideoBgRemoved({ toast: true });
+      break;
+    case 'setVideoBgRemoved':
+      setVideoBgRemoved(Boolean(payload), { toast: true });
+      break;
+    case 'cyclePlaybackRate':
+      cyclePlaybackRate({ toast: true });
+      break;
+    case 'setPlaybackRate':
+      if (Number.isFinite(Number(payload))) {
+        setPlaybackRate(Number(payload), { toast: true });
       }
       break;
     case 'boxFrame':
@@ -5394,6 +5864,7 @@ async function populateLibrarySelect({ forceNetwork = false } = {}) {
 
 async function reloadLibraryAndCurrentClip() {
   try {
+    refreshOnlineSpatialRooms({ force: true }).catch(() => {});
     const clips = await populateLibrarySelect();
     let targetClip = state.clipId || initialClipParam;
     if ((!targetClip || !clips.some((c) => (c.clip_id || c.id) === targetClip)) && clips.length > 0) {
@@ -5532,10 +6003,26 @@ window.__MICRO6DOF_TEST__ = {
   getTrackingProfile: () => trackingProfile,
   getHeadPose,
   getSubjectCloseUpLimitM: () => (renderer ? renderer.getSubjectCloseUpLimitM() : null),
+  syncSubjectCloseUpLimit: () => syncSubjectCloseUpLimit(),
   setViewMode,
   getViewMode: () => state.viewMode,
   setImmersiveTheater: (enabled, immediate = true) => setImmersiveTheater(enabled, { immediate, user: true }),
   getImmersiveTheater: () => Boolean(state.immersiveTheater),
+  setVideoBgRemoved: (enabled) => setVideoBgRemoved(enabled, { toast: false }),
+  getVideoBgRemoved: () => Boolean(state.videoBgRemoved),
+  toggleVideoBgRemoved: () => toggleVideoBgRemoved({ toast: false }),
+  setPlaybackRate: (rate) => setPlaybackRate(rate, { toast: false }),
+  getPlaybackRate: () => state.playbackRate,
+  cyclePlaybackRate: () => cyclePlaybackRate({ toast: false }),
+  PLAYBACK_SPEED_PRESETS,
+  getRoomShellInfo: () => renderer?.spatialEnv?.getRoomShellInfo?.() || null,
+  getSpatialEnvCatalog: () => getSpatialEnvCatalog(),
+  refreshRoomsManifest: (opts = {}) => refreshOnlineSpatialRooms(opts),
+  getNativeVrOverlayState: () => ({
+    supported: Boolean(state.supportsNativeVrOverlay),
+    active: isNativeVrOverlayActive(),
+    sentActive: Boolean(state._nativeVrOverlaySentActive),
+  }),
   setHudHidden: (hidden) => setHudHidden(hidden),
   setEnvironment,
   getEnvironment: () => state.envId,
@@ -5920,6 +6407,12 @@ bindMicro6dofControls({
   isDragPlaceActive() {
     return Boolean(state.dragPlaceMode && state.viewMode !== 'sbs' && !captureMode);
   },
+  getDragMode() {
+    return (state.dragPlaceMode && state.viewMode !== 'sbs' && !captureMode) ? 'place' : 'translate';
+  },
+  onPlacementChange() {
+    // Placement pose already updated & scheduled for persistence in onDragPlacePan/Rotate
+  },
   onDragPlaceRotate(dYawDeg, dPitchDeg) {
     if (!state.dragPlaceMode || state.viewMode === 'sbs') return;
     if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
@@ -5959,6 +6452,8 @@ bindMicro6dofControls({
   onCanvasTap() {
     if (state.viewMode === 'sbs') {
       vrBoxUi.handlePhoneSbsTap();
+    } else if (state.speedPopoverOpen) {
+      toggleSpeedPopover(false);
     } else if (state.monoMoreOpen) {
       toggleMonoMoreMenu(false);
     } else if (state.bulletMoreOpen) {
@@ -5987,6 +6482,7 @@ bindMicro6dofControls({
 
 window.addEventListener('keydown', (ev) => {
   if (ev.code === 'Escape') {
+    if (state.speedPopoverOpen) toggleSpeedPopover(false);
     if (state.dragPlaceMode) setDragPlaceMode(false);
     if (state.monoMoreOpen) toggleMonoMoreMenu(false);
     if (state.bulletMoreOpen) toggleBulletMoreMenu(false);
@@ -6027,6 +6523,150 @@ if (btnDragPlaceDone) {
 if (btnDragPlaceReset) {
   btnDragPlaceReset.addEventListener('click', () => resetPlacementPose({ persist: true, alignManualView: false, toast: false }));
 }
+
+// Point 4B: Stepless press-and-hold 拉近 (z+) / 推远 (z-) placement Z controls on #drag-place-banner
+(() => {
+  const placeNudgeBtns = Array.from(document.querySelectorAll('[data-place-nudge]'));
+  if (!placeNudgeBtns.length) return;
+  const HOLD_DELAY_MS = 110;
+  const TAP_STEP_M = 0.08;
+  const BASE_SPEED_MPS = 0.42;
+  const MAX_SPEED_MPS = 0.92;
+  const RAMP_MS = 520;
+  let activeStop = null;
+
+  const cancelAll = () => {
+    if (typeof activeStop === 'function') activeStop(false);
+  };
+  window.addEventListener('blur', cancelAll);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) cancelAll();
+  });
+
+  for (const btn of placeNudgeBtns) {
+    const dirToken = String(btn.dataset.placeNudge || '').trim().toLowerCase();
+    const zSign = dirToken === 'z+' ? 1 : (dirToken === 'z-' ? -1 : 0);
+    if (!zSign) continue;
+
+    const applyZStep = (distM) => {
+      if (!Number.isFinite(distM) || distM <= 0) return;
+      if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
+      const nextZ = Math.max(-1.2, Math.min(1.2, (Number(dragPlaceAccum.offsetZ) || 0) + zSign * distM));
+      dragPlaceAccum.offsetZ = nextZ;
+      applyPlacementPose(
+        { preset: 'custom', offsetZ: nextZ },
+        { persist: false, alignManualView: false, toast: false, fromDrag: true }
+      );
+      schedulePlacementPersist();
+    };
+
+    let rafId = 0;
+    let holding = false;
+    let pointerId = null;
+    let startMs = 0;
+    let lastMs = 0;
+    let moved = false;
+    let lastStopMs = -1e9;
+
+    const stopHold = (allowTapStep = true) => {
+      if (!holding) return;
+      holding = false;
+      lastStopMs = performance.now();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      btn.classList.remove('is-holding');
+      if (pointerId !== null && typeof btn.releasePointerCapture === 'function') {
+        try {
+          if (btn.hasPointerCapture?.(pointerId)) btn.releasePointerCapture(pointerId);
+        } catch (_) {}
+      }
+      pointerId = null;
+      if (activeStop === stopHold) activeStop = null;
+      if (allowTapStep && !moved) {
+        applyZStep(TAP_STEP_M);
+      }
+      flushPlacementPersist();
+    };
+
+    const tickHold = (nowMs) => {
+      if (!holding) return;
+      const heldMs = Math.max(0, nowMs - startMs);
+      const dtSec = Math.min(0.05, Math.max(0.004, (nowMs - lastMs) / 1000));
+      lastMs = nowMs;
+      if (heldMs >= HOLD_DELAY_MS) {
+        moved = true;
+        const rampT = Math.min(1.0, (heldMs - HOLD_DELAY_MS) / RAMP_MS);
+        const smoothT = rampT * rampT * (3.0 - 2.0 * rampT);
+        const speedMps = BASE_SPEED_MPS + (MAX_SPEED_MPS - BASE_SPEED_MPS) * smoothT;
+        applyZStep(speedMps * dtSec);
+      }
+      rafId = requestAnimationFrame(tickHold);
+    };
+
+    btn.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    btn.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelAll();
+      holding = true;
+      moved = false;
+      pointerId = ev.pointerId ?? null;
+      startMs = performance.now();
+      lastMs = startMs;
+      activeStop = stopHold;
+      btn.classList.add('is-holding');
+      if (pointerId !== null && typeof btn.setPointerCapture === 'function') {
+        try { btn.setPointerCapture(pointerId); } catch (_) {}
+      }
+      rafId = requestAnimationFrame(tickHold);
+    });
+    btn.addEventListener('pointerup', (ev) => { ev.stopPropagation(); stopHold(true); });
+    btn.addEventListener('pointercancel', () => stopHold(false));
+    btn.addEventListener('lostpointercapture', () => stopHold(true));
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (performance.now() - lastStopMs < 350) return;
+      applyZStep(TAP_STEP_M);
+      flushPlacementPersist();
+    });
+  }
+})();
+
+// Point 6: One-click Spatial Video Background Removal / Subject Placement toggle (unified with 3DGS scene/full!)
+if (btnBgRemove) {
+  btnBgRemove.addEventListener('click', () => {
+    toggleVideoBgRemoved({ toast: true });
+  });
+}
+updateVideoBgRemovedUi();
+
+// Point 7: Playback Speed Pill + 6-Preset Popover (0.5x / 0.75x / 1.0x / 1.25x / 1.5x / 2.0x)
+if (btnSpeed) {
+  btnSpeed.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    toggleSpeedPopover();
+  });
+}
+for (const spBtn of speedOptBtns) {
+  spBtn.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const rate = Number(spBtn.dataset.playbackRate);
+    if (Number.isFinite(rate)) {
+      setPlaybackRate(rate, { toast: true });
+    }
+    toggleSpeedPopover(false);
+  });
+}
+document.addEventListener('click', (ev) => {
+  if (!state.speedPopoverOpen) return;
+  if (btnSpeed && btnSpeed.contains(ev.target)) return;
+  if (speedPopoverEl && speedPopoverEl.contains(ev.target)) return;
+  toggleSpeedPopover(false);
+});
+updatePlaybackSpeedUi();
 if (btnMonoMore) {
   btnMonoMore.addEventListener('click', () => toggleMonoMoreMenu());
 }
@@ -6385,6 +7025,7 @@ async function discoverFastLanServerFirst() {
         persistDualPref(SERVER_STORAGE_KEY, state.serverDisplayUrl);
         persistDualPref(SERVER_TOKEN_STORAGE_KEY, state.serverToken);
         await syncNativeRemoteServerProxy();
+        refreshOnlineSpatialRooms({ force: true }).catch(() => {});
         state.serverStatusText = `已直连局域网 (极速): ${parsed.origin}`;
         vrBoxUi.setServerModalState(state.serverDisplayUrl, state.serverStatusText);
         if (state.viewMode === 'sbs' && !captureMode) {
@@ -6457,6 +7098,7 @@ async function autoDiscoverWorkingServer() {
         persistDualPref(SERVER_STORAGE_KEY, state.serverDisplayUrl);
         persistDualPref(SERVER_TOKEN_STORAGE_KEY, state.serverToken);
         await syncNativeRemoteServerProxy();
+        refreshOnlineSpatialRooms({ force: true }).catch(() => {});
         state.serverStatusText = isLan
           ? `已自动连接局域网: ${parsed.origin}`
           : `已自动切换远程隧道: ${parsed.origin}`;
@@ -6692,6 +7334,7 @@ async function runIosSimSmoke() {
   }
   try {
     await syncNativeRemoteServerProxy();
+    refreshOnlineSpatialRooms({ force: true }).catch(() => {});
     vrBoxUi.setServerModalState(
       state.serverDisplayUrl || state.serverBaseUrl,
       state.serverBaseUrl

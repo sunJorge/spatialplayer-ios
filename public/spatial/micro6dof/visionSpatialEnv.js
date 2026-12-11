@@ -13,6 +13,8 @@
 import * as THREE from 'three';
 
 export const SPATIAL_ENV_IDS = Object.freeze([
+  'cozy_pink_bedroom',
+  'seaside_villa_suite',
   'alpine_terrace',
   'sky_lounge',
   'vision_cinema',
@@ -21,7 +23,16 @@ export const SPATIAL_ENV_IDS = Object.freeze([
   'vision_void',
 ]);
 
+export const REAL_6DOF_ROOM_IDS = Object.freeze([
+  'cozy_pink_bedroom',
+  'seaside_villa_suite',
+  'alpine_terrace',
+  'sky_lounge',
+]);
+
 export const SPATIAL_ENV_CATALOG = Object.freeze([
+  { id: 'cozy_pink_bedroom', label: '温馨粉调卧室', enLabel: 'Cozy Pink Bedroom' },
+  { id: 'seaside_villa_suite', label: '海景别墅套房', enLabel: 'Seaside Villa Suite' },
   { id: 'alpine_terrace', label: '雪山露台', enLabel: 'Alpine Terrace' },
   { id: 'sky_lounge', label: '湖景客厅', enLabel: 'Lakeview Lounge' },
   { id: 'vision_cinema', label: 'Vision 影院', enLabel: 'Vision Cinema' },
@@ -30,31 +41,1026 @@ export const SPATIAL_ENV_CATALOG = Object.freeze([
   { id: 'vision_void', label: '纯暗沉浸', enLabel: 'Dark Void' },
 ]);
 
-export function normalizeSpatialEnvId(rawId) {
-  const s = String(rawId || '').trim().toLowerCase();
+const ASSETS_BASE_URL = new URL('./assets/', import.meta.url).href;
+const BUILTIN_ENV_CATALOG_MAP = new Map(SPATIAL_ENV_CATALOG.map((item) => [item.id, item]));
+const BUILTIN_PROCEDURAL_ENV_IDS = Object.freeze([
+  'vision_cinema',
+  'vision_mountain',
+  'calib_room',
+  'vision_void',
+]);
+
+// Dynamic online rooms registry populated from remote/LAN/bundled `rooms_manifest.json`
+const _dynamicRooms = new Map(); // id -> { id, label, shortLabel, enLabel, swatches, version, isRealRoom: true, isDynamic: true, entry }
+const _builtInRoomOverrides = new Map(); // builtInId -> { label, shortLabel, enLabel, swatches, version, entry }
+let _latestManifestMeta = {
+  rev: '',
+  assetBaseUrl: ASSETS_BASE_URL,
+  token: '',
+  source: 'default',
+};
+
+function isValidDynamicRoomId(key) {
+  return typeof key === 'string' && /^[a-z0-9][a-z0-9._-]{0,79}$/.test(key);
+}
+
+function resolveBuiltInSpatialEnvId(s) {
+  if (s === 'cozy_pink_bedroom' || s === 'pink_bedroom' || s === 'cozy_bedroom' || s === 'bedroom' || s === 'pink') return 'cozy_pink_bedroom';
+  if (s === 'seaside_villa_suite' || s === 'seaside_villa' || s === 'seaside' || s === 'villa' || s === 'ocean_villa' || s === 'sea_villa') return 'seaside_villa_suite';
   if (s === 'terrace' || s === 'alpine' || s === 'alpine_terrace' || s === 'alps' || s === 'real') return 'alpine_terrace';
   if (s === 'sky_lounge' || s === 'lake_lounge' || s === 'living' || s === 'living_room' || s === 'interior') return 'sky_lounge';
   if (s === 'cinema' || s === 'lounge' || s === 'vision_lounge' || s === 'vision_cinema') return 'vision_cinema';
   if (s === 'mountain' || s === 'hood' || s === 'mthood' || s === 'vision_mountain') return 'vision_mountain';
   if (s === 'calib' || s === 'calib-6dof' || s === 'calib_6dof' || s === 'calib_room' || s === 'room') return 'calib_room';
   if (s === 'void' || s === 'dark' || s === 'vision_void' || s === 'none') return 'vision_void';
+  return null;
+}
+
+export function normalizeSpatialEnvId(rawId) {
+  const s = String(rawId || '').trim().toLowerCase();
+  if (!s) return 'alpine_terrace';
+  const builtIn = resolveBuiltInSpatialEnvId(s);
+  if (builtIn) return builtIn;
+  if (_dynamicRooms.has(s)) return s;
   return 'alpine_terrace';
 }
 
-const PANO_ASSET_URLS = Object.freeze({
-  alpine_terrace: new URL('./assets/alpine_terrace.jpg', import.meta.url).href,
-  sky_lounge: new URL('./assets/sky_lounge_vista.jpg', import.meta.url).href,
+export function isReal6DofRoomId(envId) {
+  const id = normalizeSpatialEnvId(envId);
+  return REAL_6DOF_ROOM_IDS.includes(id) || _dynamicRooms.has(id);
+}
+
+const ROOM_AMBIENT_TINTS = Object.freeze({
+  cozy_pink_bedroom: Object.freeze([1.03, 0.985, 0.975]),
+  seaside_villa_suite: Object.freeze([0.995, 1.005, 1.02]),
+  alpine_terrace: Object.freeze([0.98, 1.00, 1.03]),
+  sky_lounge: Object.freeze([1.02, 0.995, 0.96]),
 });
 
-// Photorealistic CC0 360 Panorama Sky Dome Shader (instant sunlit sky fallback while 4K JPG decodes)
+export function getRoomAmbientTint(envId) {
+  const id = normalizeSpatialEnvId(envId);
+  const isDaylight = isReal6DofRoomId(id);
+  const base = ROOM_AMBIENT_TINTS[id];
+  return {
+    tint: base ? [base[0], base[1], base[2]] : [1.0, 1.0, 1.0],
+    isDaylight,
+  };
+}
+
+export function getSpatialEnvCatalog() {
+  const list = [];
+  for (const id of REAL_6DOF_ROOM_IDS) {
+    const base = BUILTIN_ENV_CATALOG_MAP.get(id);
+    const ov = _builtInRoomOverrides.get(id);
+    list.push({
+      id,
+      label: ov?.label || base.label,
+      shortLabel: ov?.shortLabel || ov?.label || base.label,
+      enLabel: ov?.enLabel || base.enLabel,
+      swatches: Array.isArray(ov?.swatches) && ov.swatches.length >= 3 ? [...ov.swatches] : null,
+      version: ov?.version || '',
+      isRealRoom: true,
+      isDynamic: false,
+    });
+  }
+  for (const dyn of _dynamicRooms.values()) {
+    list.push({
+      id: dyn.id,
+      label: dyn.label,
+      shortLabel: dyn.shortLabel || dyn.label,
+      enLabel: dyn.enLabel || dyn.id,
+      swatches: Array.isArray(dyn.swatches) && dyn.swatches.length >= 3 ? [...dyn.swatches] : null,
+      version: dyn.version || '',
+      isRealRoom: true,
+      isDynamic: true,
+    });
+  }
+  for (const id of BUILTIN_PROCEDURAL_ENV_IDS) {
+    const base = BUILTIN_ENV_CATALOG_MAP.get(id);
+    list.push({
+      id,
+      label: base.label,
+      shortLabel: base.label,
+      enLabel: base.enLabel,
+      swatches: null,
+      version: '',
+      isRealRoom: false,
+      isDynamic: false,
+    });
+  }
+  return list;
+}
+
+export function getSpatialEnvIds() {
+  return getSpatialEnvCatalog().map((entry) => entry.id);
+}
+
+export function getDynamicRoomEntry(envId) {
+  const id = normalizeSpatialEnvId(envId);
+  return _dynamicRooms.get(id)?.entry || _builtInRoomOverrides.get(id)?.entry || null;
+}
+
+export function getLatestRoomsManifestMeta() {
+  return { ..._latestManifestMeta };
+}
+
+export function clearDynamicRoomsRegistry() {
+  _dynamicRooms.clear();
+  _builtInRoomOverrides.clear();
+  _latestManifestMeta = {
+    rev: '',
+    assetBaseUrl: ASSETS_BASE_URL,
+    token: '',
+    source: 'default',
+  };
+}
+
+export const ROOM_SHELL_SEGMENTS_W = 160;
+export const ROOM_SHELL_SEGMENTS_H = 80;
+
+export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
+  schema: 'spatial_rooms_manifest/2',
+  rooms: {
+    cozy_pink_bedroom: {
+      id: 'cozy_pink_bedroom',
+      label: '温馨粉调卧室',
+      erp: 'cozy_pink_bedroom_erp.jpg',
+      depth: 'cozy_pink_bedroom_depth.png',
+      dMinM: 1.15,
+      dMaxM: 28.0,
+      floorY: -1.35,
+      ceilY: 2.2,
+      rx: 3.6,
+      rz: 4.4,
+      yawOffsetDeg: 0,
+      exposure: 0.98,
+      fallbackTheme: 2,
+      meshes: [],
+      props: [],
+    },
+    seaside_villa_suite: {
+      id: 'seaside_villa_suite',
+      label: '海景别墅套房',
+      erp: 'seaside_villa_suite_erp.jpg',
+      depth: 'seaside_villa_suite_depth.png',
+      dMinM: 1.15,
+      dMaxM: 48.0,
+      floorY: -1.35,
+      ceilY: 2.2,
+      rx: 4.2,
+      rz: 5.0,
+      yawOffsetDeg: 0,
+      exposure: 0.98,
+      fallbackTheme: 3,
+      meshes: [],
+      props: [],
+    },
+    alpine_terrace: {
+      id: 'alpine_terrace',
+      label: '雪山露台',
+      erp: 'alpine_terrace.jpg',
+      depth: 'alpine_terrace_depth.png',
+      dMinM: 1.15,
+      dMaxM: 48.0,
+      floorY: -1.35,
+      ceilY: 2.2,
+      rx: 4.0,
+      rz: 4.8,
+      yawOffsetDeg: (0.56 - 0.75) * 360,
+      exposure: 0.98,
+      fallbackTheme: 0,
+      meshes: [],
+      props: [],
+    },
+    sky_lounge: {
+      id: 'sky_lounge',
+      label: '湖景客厅',
+      erp: 'sky_lounge_vista.jpg',
+      depth: 'sky_lounge_depth.png',
+      dMinM: 1.15,
+      dMaxM: 48.0,
+      floorY: -1.35,
+      ceilY: 2.2,
+      rx: 4.0,
+      rz: 4.8,
+      yawOffsetDeg: (0.72 - 0.75) * 360,
+      exposure: 0.96,
+      fallbackTheme: 1,
+      meshes: [],
+      props: [],
+    },
+  },
+});
+
+export const SM3D_MAGIC = 'SM3D';
+export const SM3D_VERSION = 1;
+export const SM3D_VERSION_PBR = 2;
+export const SM3D_HEADER_BYTES = 40;
+export const SM3D_VERTEX_STRIDE_BYTES = 32;
+export const SM3D_V2_VERTEX_STRIDE_BYTES = 48;
+
+/**
+ * Pure parser for the locked `.sm3d` v1 (32B stride) and v2 PBR (48B stride with orthogonal tangent)
+ * little-endian binary volumetric mesh formats:
+ *   - Bytes  0..3 : ASCII "SM3D" (0x53, 0x4D, 0x33, 0x44)
+ *   - Bytes  4..7 : uint32 version = 1 or 2
+ *   - Bytes  8..11: uint32 vertexCount
+ *   - Bytes 12..15: uint32 indexCount (positive multiple of 3, CCW front-facing triangles)
+ *   - Bytes 16..27: float32[3] bboxMin (meters; normalized bboxMin.y == 0.0, centered XZ)
+ *   - Bytes 28..39: float32[3] bboxMax (meters)
+ *   - v1 vertices (32B): interleaved float32[8]  [px, py, pz, nx, ny, nz, u, v]
+ *   - v2 vertices (48B): interleaved float32[12] [px, py, pz, nx, ny, nz, u, v, tx, ty, tz, tw]
+ *   - Index array: uint32[indexCount] triangle indices
+ *
+ * Returns de-interleaved typed arrays ready for `THREE.BufferGeometry`.
+ */
+export function parseSm3dBuffer(arrayBuffer) {
+  let buffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+  if (arrayBuffer instanceof ArrayBuffer) {
+    buffer = arrayBuffer;
+    byteLength = arrayBuffer.byteLength;
+  } else if (ArrayBuffer.isView(arrayBuffer)) {
+    buffer = arrayBuffer.buffer;
+    byteOffset = arrayBuffer.byteOffset;
+    byteLength = arrayBuffer.byteLength;
+  } else {
+    throw new Error('Invalid SM3D input: expected ArrayBuffer or ArrayBufferView');
+  }
+
+  if (byteLength < SM3D_HEADER_BYTES) {
+    throw new Error(`Invalid SM3D buffer: truncated header (${byteLength} < ${SM3D_HEADER_BYTES} bytes)`);
+  }
+
+  const view = new DataView(buffer, byteOffset, byteLength);
+  if (
+    view.getUint8(0) !== 0x53 ||
+    view.getUint8(1) !== 0x4D ||
+    view.getUint8(2) !== 0x33 ||
+    view.getUint8(3) !== 0x44
+  ) {
+    throw new Error('Invalid SM3D buffer: bad magic header (expected "SM3D")');
+  }
+
+  const version = view.getUint32(4, true);
+  if (version !== SM3D_VERSION && version !== SM3D_VERSION_PBR) {
+    throw new Error(`Unsupported SM3D version: ${version} (expected ${SM3D_VERSION} or ${SM3D_VERSION_PBR})`);
+  }
+
+  const vertexCount = view.getUint32(8, true);
+  const indexCount = view.getUint32(12, true);
+  if (vertexCount === 0) {
+    throw new Error('Invalid SM3D buffer: vertexCount must be > 0');
+  }
+  if (indexCount === 0 || indexCount % 3 !== 0) {
+    throw new Error(`Invalid SM3D buffer: indexCount (${indexCount}) must be a positive multiple of 3`);
+  }
+
+  const strideBytes = version === SM3D_VERSION_PBR ? SM3D_V2_VERTEX_STRIDE_BYTES : SM3D_VERTEX_STRIDE_BYTES;
+  const vertexBytes = vertexCount * strideBytes;
+  const indexBytes = indexCount * 4;
+  const requiredBytes = SM3D_HEADER_BYTES + vertexBytes + indexBytes;
+  if (!Number.isSafeInteger(requiredBytes) || byteLength < requiredBytes) {
+    throw new Error(`Invalid SM3D buffer: truncated payload (${byteLength} < ${requiredBytes} bytes)`);
+  }
+
+  const bboxMin = [
+    view.getFloat32(16, true),
+    view.getFloat32(20, true),
+    view.getFloat32(24, true),
+  ];
+  const bboxMax = [
+    view.getFloat32(28, true),
+    view.getFloat32(32, true),
+    view.getFloat32(36, true),
+  ];
+  for (let i = 0; i < 3; i++) {
+    if (!Number.isFinite(bboxMin[i]) || !Number.isFinite(bboxMax[i])) {
+      throw new Error('Invalid SM3D buffer: non-finite bounding box values');
+    }
+  }
+
+  const positions = new Float32Array(vertexCount * 3);
+  const normals = new Float32Array(vertexCount * 3);
+  const uvs = new Float32Array(vertexCount * 2);
+  const tangents = new Float32Array(vertexCount * 4);
+
+  let off = SM3D_HEADER_BYTES;
+  for (let i = 0; i < vertexCount; i++) {
+    const p3 = i * 3;
+    const p2 = i * 2;
+    const p4 = i * 4;
+    positions[p3] = view.getFloat32(off, true);
+    positions[p3 + 1] = view.getFloat32(off + 4, true);
+    positions[p3 + 2] = view.getFloat32(off + 8, true);
+    normals[p3] = view.getFloat32(off + 12, true);
+    normals[p3 + 1] = view.getFloat32(off + 16, true);
+    normals[p3 + 2] = view.getFloat32(off + 20, true);
+    uvs[p2] = view.getFloat32(off + 24, true);
+    uvs[p2 + 1] = view.getFloat32(off + 28, true);
+    if (version === SM3D_VERSION_PBR) {
+      tangents[p4] = view.getFloat32(off + 32, true);
+      tangents[p4 + 1] = view.getFloat32(off + 36, true);
+      tangents[p4 + 2] = view.getFloat32(off + 40, true);
+      tangents[p4 + 3] = view.getFloat32(off + 44, true);
+    } else {
+      tangents[p4] = 1.0;
+      tangents[p4 + 1] = 0.0;
+      tangents[p4 + 2] = 0.0;
+      tangents[p4 + 3] = 1.0;
+    }
+    off += strideBytes;
+  }
+
+  const indices = new Uint32Array(indexCount);
+  for (let i = 0; i < indexCount; i++) {
+    const idx = view.getUint32(off, true);
+    if (idx >= vertexCount) {
+      throw new Error(`Invalid SM3D buffer: triangle index ${idx} out of bounds (vertexCount=${vertexCount})`);
+    }
+    indices[i] = idx;
+    off += 4;
+  }
+
+  return {
+    version,
+    vertexCount,
+    indexCount,
+    bboxMin,
+    bboxMax,
+    positions,
+    normals,
+    uvs,
+    tangents,
+    indices,
+  };
+}
+
+/**
+ * Builds a `THREE.BufferGeometry` directly from the de-interleaved output of `parseSm3dBuffer()`.
+ */
+export function buildSm3dBufferGeometry(parsed) {
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(parsed.positions, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(parsed.normals, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(parsed.uvs, 2));
+  if (parsed.tangents instanceof Float32Array && parsed.tangents.length === parsed.vertexCount * 4) {
+    geom.setAttribute('aTangent', new THREE.BufferAttribute(parsed.tangents, 4));
+  }
+  geom.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
+  if (Array.isArray(parsed.bboxMin) && Array.isArray(parsed.bboxMax)) {
+    geom.boundingBox = new THREE.Box3(
+      new THREE.Vector3(parsed.bboxMin[0], parsed.bboxMin[1], parsed.bboxMin[2]),
+      new THREE.Vector3(parsed.bboxMax[0], parsed.bboxMax[1], parsed.bboxMax[2])
+    );
+    geom.boundingSphere = new THREE.Sphere();
+    geom.boundingBox.getBoundingSphere(geom.boundingSphere);
+  } else {
+    geom.computeBoundingBox();
+    geom.computeBoundingSphere();
+  }
+  return geom;
+}
+
+function normalizeAssetBaseUrl(rawBase) {
+  const s = String(rawBase || '').trim();
+  if (!s) return ASSETS_BASE_URL;
+  if (/^https?:\/\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      u.search = '';
+      u.hash = '';
+      if (/\.json$/i.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/[^/]+$/, '');
+      }
+      if (!u.pathname.endsWith('/')) {
+        u.pathname += '/';
+      }
+      return u.href;
+    } catch (_) {
+      return s.endsWith('/') ? s : `${s}/`;
+    }
+  }
+  if (s.startsWith('/')) {
+    let p = s.split(/[?#]/)[0];
+    if (/\.json$/i.test(p)) p = p.replace(/[^/]+$/, '');
+    if (!p.endsWith('/')) p += '/';
+    if (typeof location !== 'undefined' && /^https?:/i.test(location.origin || '')) {
+      try {
+        return new URL(p, `${location.origin}/`).href;
+      } catch (_) {}
+    }
+    return p;
+  }
+  try {
+    const u = new URL(s, ASSETS_BASE_URL);
+    u.search = '';
+    u.hash = '';
+    if (/\.json$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/[^/]+$/, '');
+    }
+    if (!u.pathname.endsWith('/')) {
+      u.pathname += '/';
+    }
+    return u.href;
+  } catch (_) {
+    return ASSETS_BASE_URL;
+  }
+}
+
+export function resolveRoomAssetUrl(relOrAbs, opts = {}) {
+  if (!relOrAbs || typeof relOrAbs !== 'string') return '';
+  const trimmed = relOrAbs.trim();
+  if (!trimmed) return '';
+  if (/^(data:|blob:)/i.test(trimmed)) return trimmed;
+
+  const explicitBase = Boolean(opts && typeof opts === 'object' && opts.assetBaseUrl && String(opts.assetBaseUrl).trim());
+  const baseHref = explicitBase ? normalizeAssetBaseUrl(opts.assetBaseUrl) : ASSETS_BASE_URL;
+  const ver = String((opts && (opts.version ?? opts.rev)) || '').trim();
+  const tok = String((opts && opts.token) || '').trim();
+
+  let baseOrigin = '';
+  if (/^https?:\/\//i.test(baseHref)) {
+    try { baseOrigin = new URL(baseHref).origin; } catch (_) {}
+  }
+
+  let resolved = '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    resolved = trimmed;
+  } else if (trimmed.startsWith('/')) {
+    if (explicitBase && baseOrigin) {
+      try {
+        resolved = new URL(trimmed, baseHref).href;
+      } catch (_) {
+        resolved = `${baseOrigin}${trimmed}`;
+      }
+    } else {
+      resolved = trimmed;
+    }
+  } else {
+    const cleaned = trimmed.replace(/^\.?\/*assets\//i, '').replace(/^\.\//, '');
+    if (/^https?:\/\//i.test(baseHref) || /^file:\/\//i.test(baseHref) || /^[a-z][a-z0-9+.-]*:\/\//i.test(baseHref)) {
+      try {
+        resolved = new URL(cleaned, baseHref).href;
+      } catch (_) {
+        resolved = `${baseHref}${cleaned}`;
+      }
+    } else {
+      resolved = `${baseHref.replace(/\/+$/, '')}/${cleaned}`;
+    }
+  }
+
+  if (!ver && !tok) return resolved;
+
+  if (/^https?:\/\//i.test(resolved)) {
+    try {
+      const u = new URL(resolved);
+      if (ver && !u.searchParams.has('v')) u.searchParams.set('v', ver);
+      if (tok && !u.searchParams.has('k') && (!explicitBase || !baseOrigin || u.origin === baseOrigin)) {
+        u.searchParams.set('k', tok);
+      }
+      return u.href;
+    } catch (_) {
+      return resolved;
+    }
+  }
+  if (resolved.startsWith('/')) {
+    try {
+      const u = new URL(resolved, 'http://local.invalid');
+      if (ver && !u.searchParams.has('v')) u.searchParams.set('v', ver);
+      if (tok && !u.searchParams.has('k')) u.searchParams.set('k', tok);
+      return `${u.pathname}${u.search}${u.hash}`;
+    } catch (_) {
+      return resolved;
+    }
+  }
+  if (ver) {
+    try {
+      const u = new URL(resolved);
+      if (!u.searchParams.has('v')) u.searchParams.set('v', ver);
+      return u.href;
+    } catch (_) {
+      return resolved;
+    }
+  }
+  return resolved;
+}
+
+/**
+ * Decodes an 8-bit log-depth pixel value (`0..255`) into metric radial distance (meters):
+ *   depthM = dMinM * Math.pow(dMaxM / dMinM, px / 255.0)
+ */
+export function decodeLogDepthMeters(px, dMinM = 1.4, dMaxM = 18.0) {
+  const minD = Math.max(0.35, Number.isFinite(dMinM) ? Number(dMinM) : 1.4);
+  const maxD = Math.max(minD + 0.1, Number.isFinite(dMaxM) ? Number(dMaxM) : 18.0);
+  const p = Math.max(0, Math.min(255, Number.isFinite(px) ? Number(px) : 128));
+  return minD * Math.pow(maxD / minD, p / 255.0);
+}
+
+/**
+ * Shapes canonical inward-facing spherical unit directions into a true metric 3D room shell
+ * (`rx = 4.0m, floorY = -1.35m, ceilY = +2.2m, rz = 4.8m`) centered at world `[0, 0, 0]` so
+ * even before `<room>_depth.png` loads, walking in 6DoF yields genuine metric wall/floor parallax.
+ */
+export function buildMetricRoomShellPositions(
+  unitDirs,
+  { rx = 4.0, rz = 4.8, floorY = -1.35, ceilY = 2.2 } = {},
+  outPositions = null
+) {
+  const nVerts = Math.floor(unitDirs.length / 3);
+  const out = outPositions && outPositions.length === nVerts * 3
+    ? outPositions
+    : new Float32Array(nVerts * 3);
+  const safeRx = Math.max(1.5, Number(rx) || 4.0);
+  const safeRz = Math.max(1.5, Number(rz) || 4.8);
+  const safeFloorY = Number.isFinite(floorY) ? Number(floorY) : -1.35;
+  const safeCeilY = Number.isFinite(ceilY) ? Number(ceilY) : 2.2;
+  for (let i = 0; i < nVerts; i++) {
+    const i3 = i * 3;
+    const dx = unitDirs[i3];
+    const dy = unitDirs[i3 + 1];
+    const dz = unitDirs[i3 + 2];
+    const tx = Math.abs(dx) > 1e-4 ? safeRx / Math.abs(dx) : 1e6;
+    const tz = Math.abs(dz) > 1e-4 ? safeRz / Math.abs(dz) : 1e6;
+    const ty = dy < -1e-4
+      ? Math.abs(safeFloorY) / Math.abs(dy)
+      : (dy > 1e-4 ? Math.abs(safeCeilY) / dy : 1e6);
+    // Smooth superquadric room-corner blend (p = 6) avoids sharp seam creases while preserving flat floor/walls
+    const invP = Math.pow(1 / tx, 6) + Math.pow(1 / tz, 6) + Math.pow(1 / ty, 6);
+    const t = Math.max(1.0, Math.min(9.5, Math.pow(Math.max(invP, 1e-12), -1 / 6)));
+    let py = dy * t;
+    const minY = safeFloorY - 0.15;
+    if (py < minY) py = minY;
+    out[i3] = dx * t;
+    out[i3 + 1] = py;
+    out[i3 + 2] = dz * t;
+  }
+  return out;
+}
+
+/**
+ * Displaces every vertex of the `96×48` spherical UV room shell radially using an 8-bit log-depth
+ * image (`RGBA` Uint8Array/Uint8ClampedArray or 1-channel Uint8Array), clamping floor vertices
+ * to `y >= floorY - 0.15` so the floor stays solid underfoot in 6DoF.
+ */
+export function displaceRoomShellByDepth(
+  unitDirs,
+  uvs,
+  depthPixels,
+  imgW,
+  imgH,
+  { dMinM = 1.4, dMaxM = 18.0, floorY = -1.35, channels = 4 } = {},
+  outPositions = null
+) {
+  const nVerts = Math.floor(unitDirs.length / 3);
+  const out = outPositions && outPositions.length === nVerts * 3
+    ? outPositions
+    : new Float32Array(nVerts * 3);
+  const safeW = Math.max(1, imgW | 0);
+  const safeH = Math.max(1, imgH | 0);
+  const stride = Math.max(1, channels | 0);
+  const minY = (Number.isFinite(floorY) ? Number(floorY) : -1.35) - 0.15;
+
+  const samplePx = (u, v) => {
+    const uc = ((u % 1) + 1) % 1;
+    const vc = Math.max(0, Math.min(1, 1 - v)); // flipY equirectangular UV -> top-down image Y
+    const fx = uc * (safeW - 1);
+    const fy = vc * (safeH - 1);
+    const x0 = Math.floor(fx);
+    const y0 = Math.floor(fy);
+    const x1 = (x0 + 1) % safeW;
+    const y1 = Math.min(safeH - 1, y0 + 1);
+    const tx = fx - x0;
+    const ty = fy - y0;
+    const p00 = depthPixels[(y0 * safeW + x0) * stride] ?? 128;
+    const p10 = depthPixels[(y0 * safeW + x1) * stride] ?? p00;
+    const p01 = depthPixels[(y1 * safeW + x0) * stride] ?? p00;
+    const p11 = depthPixels[(y1 * safeW + x1) * stride] ?? p00;
+    const top = p00 + (p10 - p00) * tx;
+    const bot = p01 + (p11 - p01) * tx;
+    return top + (bot - top) * ty;
+  };
+
+  for (let i = 0; i < nVerts; i++) {
+    const i3 = i * 3;
+    const i2 = i * 2;
+    const dx = unitDirs[i3];
+    const dy = unitDirs[i3 + 1];
+    const dz = unitDirs[i3 + 2];
+    const px = samplePx(uvs[i2], uvs[i2 + 1]);
+    const depthM = decodeLogDepthMeters(px, dMinM, dMaxM);
+    let pxW = dx * depthM;
+    let pyW = dy * depthM;
+    let pzW = dz * depthM;
+    if (pyW < minY) {
+      pyW = minY;
+    }
+    out[i3] = pxW;
+    out[i3 + 1] = pyW;
+    out[i3 + 2] = pzW;
+  }
+  return out;
+}
+
+export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const fb = fallback && typeof fallback === 'object' ? fallback : {};
+  const rawKey = String(roomId || src.id || fb.id || '').trim().toLowerCase();
+  const builtInId = resolveBuiltInSpatialEnvId(rawKey);
+  const id = builtInId || (isValidDynamicRoomId(rawKey) ? rawKey : normalizeSpatialEnvId(rawKey));
+  const isDynamic = !builtInId && isValidDynamicRoomId(id);
+
+  const roomVersion = String(src.version ?? src.rev ?? opts?.rev ?? opts?.version ?? fb.version ?? '').trim();
+  const urlOpts = {
+    assetBaseUrl: opts?.assetBaseUrl || '',
+    version: roomVersion,
+    token: opts?.token || '',
+  };
+
+  const floorY = Number.isFinite(Number(src.floorY ?? src.floor_y))
+    ? Number(src.floorY ?? src.floor_y)
+    : (fb.floorY ?? -1.35);
+
+  const hasExplicitMeshes = Array.isArray(src.meshes);
+  const hasExplicitProps = Array.isArray(src.props);
+  const rawMeshes = hasExplicitMeshes
+    ? src.meshes
+    : ((hasExplicitProps && src.props.length > 0) ? [] : (Array.isArray(fb.meshes) ? fb.meshes : []));
+  const meshes = rawMeshes
+    .map((m, idx) => {
+      if (!m || typeof m !== 'object') return null;
+      const meshFile = m.mesh || m.meshUrl || m.mesh_url || m.file || m.url || '';
+      if (!meshFile) return null;
+      const texFile = m.texture || m.textureUrl || m.texture_url || m.albedo || m.albedoUrl || '';
+      const normalFile = m.normal || m.normalUrl || m.normal_url || m.normalMap || '';
+      const ormFile = m.orm || m.ormUrl || m.orm_url || m.ormMap || '';
+      const meshVer = String(m.version ?? m.rev ?? roomVersion).trim();
+      const meshUrlOpts = meshVer === roomVersion ? urlOpts : { ...urlOpts, version: meshVer };
+      const pos = Array.isArray(m.pos) && m.pos.length >= 3
+        ? [
+          Number(m.pos[0]) || 0,
+          Number.isFinite(Number(m.pos[1])) ? Number(m.pos[1]) : floorY,
+          Number(m.pos[2]) || -1.6,
+        ]
+        : [
+          Number(m.x) || 0,
+          Number.isFinite(Number(m.y)) ? Number(m.y) : floorY,
+          Number(m.z) || -1.6,
+        ];
+      const rawScale = Number(m.scale ?? m.scaleM ?? 1.0);
+      const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1.0;
+      const rawShadow = Number(m.shadowRadiusM ?? m.shadow_radius_m ?? m.shadowRadius ?? 0.55);
+      const shadowRadiusM = Number.isFinite(rawShadow) && rawShadow > 0 ? rawShadow : 0.55;
+      const doubleSided = Boolean(
+        m.doubleSided ?? m.double_sided ?? m.twoSided ?? m.two_sided ?? false
+      );
+      return {
+        id: String(m.id || `${id}_mesh_${idx}`),
+        mesh: meshFile,
+        meshUrl: resolveRoomAssetUrl(meshFile, meshUrlOpts),
+        texture: texFile,
+        textureUrl: resolveRoomAssetUrl(texFile, meshUrlOpts),
+        normal: normalFile,
+        normalUrl: resolveRoomAssetUrl(normalFile, meshUrlOpts),
+        orm: ormFile,
+        ormUrl: resolveRoomAssetUrl(ormFile, meshUrlOpts),
+        pos,
+        yawDeg: Number(m.yawDeg ?? m.yaw_deg ?? m.yaw ?? 0) || 0,
+        scale,
+        shadowRadiusM,
+        doubleSided,
+      };
+    })
+    .filter(Boolean);
+
+  // Keep legacy props[] loader intact ONLY when a room manifest explicitly provides non-empty props[]
+  // (or fallback has props[] when meshes[] is empty; DEFAULT_ROOMS_MANIFEST uses props: [] so no duplicate 2D cards load).
+  const rawProps = hasExplicitProps
+    ? src.props
+    : (meshes.length > 0 ? [] : (Array.isArray(fb.props) ? fb.props : []));
+  const props = rawProps.map((p, idx) => {
+    const pos = Array.isArray(p?.pos) && p.pos.length >= 3
+      ? [Number(p.pos[0]) || 0, Number(p.pos[1]) || 0, Number(p.pos[2]) || -1.6]
+      : [Number(p?.x) || 0, Number(p?.y) || 0, Number(p?.z) || -1.6];
+    const img = p?.file || p?.image || p?.url || p?.texture || p?.src || '';
+    return {
+      id: String(p?.id || `${id}_prop_${idx}`),
+      file: img,
+      image: img,
+      url: resolveRoomAssetUrl(img, urlOpts),
+      pos,
+      widthM: Math.max(0.10, Number(p?.widthM ?? p?.width_m ?? p?.width ?? 0.6) || 0.6),
+      heightM: Math.max(0.10, Number(p?.heightM ?? p?.height_m ?? p?.height ?? 1.2) || 1.2),
+      yawDeg: Number(p?.yawDeg ?? p?.yaw_deg ?? p?.yaw ?? 0) || 0,
+    };
+  });
+  const panoRaw = src.erp || src.pano || src.panoUrl || src.pano_url || src.image || fb.erp || fb.pano || '';
+  const depthRaw = src.depth || src.depthUrl || src.depth_url || src.depthMap || fb.depth || '';
+  const resolvedPanoUrl = resolveRoomAssetUrl(panoRaw, urlOpts);
+  const resolvedDepthUrl = resolveRoomAssetUrl(depthRaw, urlOpts);
+  const rawYaw = src.yawOffsetDeg ?? src.yaw_offset_deg;
+  const yawOffsetDeg = (Number.isFinite(Number(rawYaw)) && (Number(rawYaw) !== 0 || !(id === 'alpine_terrace' || id === 'sky_lounge')))
+    ? Number(rawYaw)
+    : (fb.yawOffsetDeg ?? 0);
+  const rawSwatches = src.swatches || src.colors || src.palette || fb.swatches;
+  const swatches = Array.isArray(rawSwatches) && rawSwatches.length >= 3
+    ? rawSwatches.slice(0, 3).map((c) => String(c))
+    : null;
+  const label = String(src.label || fb.label || id);
+  const shortLabel = String(src.shortLabel || src.short_label || fb.shortLabel || label);
+  const enLabel = String(src.enLabel || src.en_label || fb.enLabel || id);
+  return {
+    id,
+    label,
+    shortLabel,
+    enLabel,
+    version: roomVersion,
+    swatches,
+    isDynamic,
+    erp: panoRaw,
+    erpUrl: resolvedPanoUrl,
+    pano: panoRaw,
+    panoUrl: resolvedPanoUrl,
+    depth: depthRaw,
+    depthUrl: resolvedDepthUrl,
+    dMinM: Math.max(0.35, Number(src.dMinM ?? src.d_min_m ?? src.depthMinM ?? fb.dMinM ?? 1.15) || 1.15),
+    dMaxM: Math.max(2.0, Number(src.dMaxM ?? src.d_max_m ?? src.depthMaxM ?? fb.dMaxM ?? 28.0) || 28.0),
+    floorY,
+    ceilY: Number.isFinite(Number(src.ceilY ?? src.ceil_y)) ? Number(src.ceilY ?? src.ceil_y) : (fb.ceilY ?? 2.2),
+    rx: Number.isFinite(Number(src.rx)) ? Number(src.rx) : (fb.rx ?? 4.0),
+    rz: Number.isFinite(Number(src.rz)) ? Number(src.rz) : (fb.rz ?? 4.8),
+    yawOffsetDeg,
+    exposure: Number.isFinite(Number(src.exposure)) ? Number(src.exposure) : (fb.exposure ?? 0.98),
+    fallbackTheme: Number.isFinite(Number(src.fallbackTheme)) ? Number(src.fallbackTheme) : (fb.fallbackTheme ?? 0),
+    meshes,
+    props,
+  };
+}
+
+function extractManifestRoomPairs(manifest) {
+  const pairs = [];
+  if (!manifest || typeof manifest !== 'object') return pairs;
+  const rawRooms = manifest.rooms;
+  if (Array.isArray(rawRooms)) {
+    for (const item of rawRooms) {
+      if (item && typeof item === 'object' && item.id) {
+        pairs.push([item.id, item]);
+      }
+    }
+  } else if (rawRooms && typeof rawRooms === 'object') {
+    for (const [k, v] of Object.entries(rawRooms)) {
+      if (v && typeof v === 'object') {
+        pairs.push([k, v]);
+      }
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Registers dynamic online rooms (and updates built-in room overrides) from a `rooms_manifest.json`
+ * payload against its resolved `assetBaseUrl`, enabling zero-rebuild / zero-OTA online room discovery.
+ */
+export function registerDynamicRoomsFromManifest(manifest, assetBaseUrl = '', opts = {}) {
+  if (!manifest || typeof manifest !== 'object') {
+    return {
+      ok: false,
+      rev: '',
+      assetBaseUrl: normalizeAssetBaseUrl(assetBaseUrl),
+      roomIds: [],
+      dynamicRoomIds: Array.from(_dynamicRooms.keys()),
+      entries: new Map(),
+      catalog: getSpatialEnvCatalog(),
+    };
+  }
+  const hasExplicitBase = Boolean(assetBaseUrl && String(assetBaseUrl).trim());
+  const resolvedBase = hasExplicitBase ? normalizeAssetBaseUrl(assetBaseUrl) : ASSETS_BASE_URL;
+  const manifestRev = String(opts?.rev ?? opts?.version ?? manifest.rev ?? manifest.version ?? '').trim();
+  const token = String(opts?.token ?? '').trim();
+  const merge = Boolean(opts?.merge);
+
+  if (!merge) {
+    _dynamicRooms.clear();
+    _builtInRoomOverrides.clear();
+  }
+
+  const pairs = extractManifestRoomPairs(manifest);
+  const entries = new Map();
+
+  for (const [rawId, rawEntry] of pairs) {
+    const rawKey = String(rawId || rawEntry?.id || '').trim().toLowerCase();
+    if (!rawKey) continue;
+    const builtInId = resolveBuiltInSpatialEnvId(rawKey);
+    // Ignore procedural built-in IDs in rooms_manifest.json so they remain procedural
+    if (builtInId && !REAL_6DOF_ROOM_IDS.includes(builtInId)) continue;
+    if (!builtInId && !isValidDynamicRoomId(rawKey)) continue;
+
+    const targetId = builtInId || rawKey;
+    const fb = builtInId ? (DEFAULT_ROOMS_MANIFEST.rooms[builtInId] || {}) : {};
+    const normEntry = normalizeRoomManifestEntry(targetId, rawEntry, fb, {
+      assetBaseUrl: hasExplicitBase ? resolvedBase : '',
+      rev: manifestRev,
+      token,
+    });
+    entries.set(targetId, normEntry);
+
+    if (builtInId) {
+      const staticItem = BUILTIN_ENV_CATALOG_MAP.get(builtInId);
+      _builtInRoomOverrides.set(builtInId, {
+        label: rawEntry?.label ? String(rawEntry.label) : (staticItem?.label || normEntry.label),
+        shortLabel: rawEntry?.shortLabel || rawEntry?.short_label
+          ? String(rawEntry.shortLabel || rawEntry.short_label)
+          : (staticItem?.label || normEntry.shortLabel),
+        enLabel: rawEntry?.enLabel || rawEntry?.en_label
+          ? String(rawEntry.enLabel || rawEntry.en_label)
+          : (staticItem?.enLabel || normEntry.enLabel),
+        swatches: normEntry.swatches,
+        version: normEntry.version,
+        entry: normEntry,
+      });
+    } else {
+      _dynamicRooms.set(targetId, {
+        id: targetId,
+        label: normEntry.label,
+        shortLabel: normEntry.shortLabel,
+        enLabel: normEntry.enLabel,
+        swatches: normEntry.swatches,
+        version: normEntry.version,
+        isRealRoom: true,
+        isDynamic: true,
+        entry: normEntry,
+      });
+    }
+  }
+
+  _latestManifestMeta = {
+    rev: manifestRev,
+    assetBaseUrl: resolvedBase,
+    token,
+    source: String(opts?.source || (hasExplicitBase ? 'remote' : 'bundled')),
+  };
+
+  return {
+    ok: entries.size > 0,
+    rev: manifestRev,
+    assetBaseUrl: resolvedBase,
+    roomIds: Array.from(entries.keys()),
+    dynamicRoomIds: Array.from(_dynamicRooms.keys()),
+    entries,
+    catalog: getSpatialEnvCatalog(),
+  };
+}
+
+/**
+ * Online-first rooms manifest fetcher (LAN or Oracle Cloud) with `?rev=<timestamp>` cache-buster
+ * & `?k=<token>` auth support, falling back cleanly to bundled `./assets/rooms_manifest.json` offline.
+ */
+export async function refreshRoomsManifest({
+  serverBaseUrl = '',
+  token = '',
+  force = true,
+  timeoutMs = 5000,
+  fetchImpl = null,
+  onCatalogUpdated = null,
+} = {}) {
+  const fetcher = typeof fetchImpl === 'function'
+    ? fetchImpl
+    : (typeof fetch === 'function' ? fetch : null);
+  const cleanServer = String(serverBaseUrl || '').trim().replace(/\/+$/, '');
+  const cleanToken = String(token || '').trim();
+  const candidates = [];
+
+  if (cleanServer && /^https?:\/\//i.test(cleanServer)) {
+    const remoteAssetBase = `${cleanServer}/spatial/micro6dof/assets/`;
+    try {
+      const u = new URL('rooms_manifest.json', remoteAssetBase);
+      if (force) u.searchParams.set('rev', String(Date.now()));
+      if (cleanToken) u.searchParams.set('k', cleanToken);
+      candidates.push({
+        url: u.href,
+        assetBaseUrl: remoteAssetBase,
+        token: cleanToken,
+        source: 'remote',
+      });
+    } catch (_) {}
+  }
+
+  // Bundled / same-origin fallback (or primary when serverBaseUrl is empty)
+  try {
+    const localBase = ASSETS_BASE_URL;
+    const localUrl = new URL('rooms_manifest.json', localBase);
+    const isHttpLocal = /^https?:$/i.test(localUrl.protocol);
+    if (!candidates.length && isHttpLocal) {
+      if (force) localUrl.searchParams.set('rev', String(Date.now()));
+      if (cleanToken) localUrl.searchParams.set('k', cleanToken);
+    }
+    const alreadySame = candidates.some(
+      (c) => c.assetBaseUrl.replace(/\/+$/, '') === localBase.replace(/\/+$/, '')
+    );
+    if (!alreadySame) {
+      candidates.push({
+        url: localUrl.href,
+        assetBaseUrl: isHttpLocal && cleanServer ? localBase : '',
+        token: candidates.length ? '' : cleanToken,
+        source: candidates.length ? 'bundled' : (isHttpLocal ? 'local' : 'bundled'),
+      });
+    }
+  } catch (_) {}
+
+  if (!fetcher || candidates.length === 0) {
+    const catalog = getSpatialEnvCatalog();
+    if (typeof onCatalogUpdated === 'function') {
+      try { onCatalogUpdated(catalog, { source: 'fallback', rev: _latestManifestMeta.rev, assetBaseUrl: ASSETS_BASE_URL }); } catch (_) {}
+    }
+    return {
+      ok: false,
+      source: 'fallback',
+      manifestUrl: '',
+      assetBaseUrl: ASSETS_BASE_URL,
+      token: '',
+      rev: _latestManifestMeta.rev,
+      manifest: null,
+      entries: new Map(),
+      roomIds: [],
+      dynamicRoomIds: Array.from(_dynamicRooms.keys()),
+      catalog,
+    };
+  }
+
+  for (const cand of candidates) {
+    let timer = null;
+    let ac = null;
+    try {
+      const fetchOpts = { cache: force ? 'no-store' : 'no-cache' };
+      if (typeof AbortController !== 'undefined' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        ac = new AbortController();
+        fetchOpts.signal = ac.signal;
+        timer = setTimeout(() => { try { ac.abort(); } catch (_) {} }, timeoutMs);
+      }
+      const res = await fetcher(cand.url, fetchOpts);
+      if (timer) clearTimeout(timer);
+      if (!res || !res.ok) continue;
+      const json = await res.json();
+      if (!json || typeof json !== 'object' || !json.rooms) continue;
+
+      const reg = registerDynamicRoomsFromManifest(json, cand.assetBaseUrl, {
+        token: cand.token,
+        source: cand.source,
+      });
+      const result = {
+        ok: reg.ok,
+        source: cand.source,
+        manifestUrl: cand.url,
+        assetBaseUrl: reg.assetBaseUrl,
+        token: cand.token,
+        rev: reg.rev,
+        manifest: json,
+        entries: reg.entries,
+        roomIds: reg.roomIds,
+        dynamicRoomIds: reg.dynamicRoomIds,
+        catalog: reg.catalog,
+      };
+      if (typeof onCatalogUpdated === 'function') {
+        try { onCatalogUpdated(result.catalog, result); } catch (_) {}
+      }
+      return result;
+    } catch (_) {
+      if (timer) clearTimeout(timer);
+      // Try next fallback candidate cleanly
+    }
+  }
+
+  const catalog = getSpatialEnvCatalog();
+  if (typeof onCatalogUpdated === 'function') {
+    try { onCatalogUpdated(catalog, { source: 'fallback', rev: _latestManifestMeta.rev, assetBaseUrl: ASSETS_BASE_URL }); } catch (_) {}
+  }
+  return {
+    ok: false,
+    source: 'fallback',
+    manifestUrl: '',
+    assetBaseUrl: ASSETS_BASE_URL,
+    token: '',
+    rev: _latestManifestMeta.rev,
+    manifest: null,
+    entries: new Map(),
+    roomIds: [],
+    dynamicRoomIds: Array.from(_dynamicRooms.keys()),
+    catalog,
+  };
+}
+
+// True 6DoF Depth-Displaced 3D Room Shell Shader (world-centered at [0,0,0], instant sunlit room fallback before JPG decodes)
 const PANO_SKY_VS = `
 precision highp float;
 out vec2 vUv;
 out vec3 vDir;
+out vec3 vWorldPos;
 void main() {
   vUv = uv;
   vDir = normalize(position);
   vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
   gl_Position = projectionMatrix * viewMatrix * wp;
 }
 `;
@@ -63,27 +1069,433 @@ const PANO_SKY_FS = `
 precision highp float;
 in vec2 vUv;
 in vec3 vDir;
+in vec3 vWorldPos;
 uniform sampler2D uPanoTex;
 uniform int uTexReady;
 uniform float uExposure;
-uniform int uFallbackTheme; // 0 = alpine sunlit, 1 = lakeview warm daylight
+uniform int uFallbackTheme; // 0 = alpine sunlit, 1 = lakeview warm daylight, 2 = cozy_pink_bedroom, 3 = seaside_villa_suite
+uniform float uHdrActive;
+uniform float uRoomHdrPeak;
+uniform vec3 uVideoTint;
+uniform float uVideoLuma;
+uniform float uUserBright;
+uniform vec3 uWinCenterW;
+uniform float uScRgbOutput;
 out vec4 outColor;
 
+vec3 srgbToLinear(vec3 c) {
+  vec3 cc = clamp(c, 0.0, 1.0);
+  vec3 lo = cc / 12.92;
+  vec3 hi = pow(max((cc + 0.055) / 1.055, vec3(1e-6)), vec3(2.4));
+  return mix(lo, hi, step(vec3(0.04045), cc));
+}
+
+vec3 linearToSrgb(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+}
+
+vec3 linearToSrgbExtended(vec3 lin) {
+  vec3 sgn = sign(lin);
+  vec3 a = abs(lin);
+  vec3 lo = a * 12.92;
+  vec3 hi = 1.055 * pow(max(a, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return sgn * mix(lo, hi, step(vec3(0.0031308), a));
+}
+
+vec3 softShoulderSdr(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  if (y <= 0.82) return clamp(c, 0.0, 1.0);
+  float head = 0.18;
+  float yOut = 0.82 + head * ((y - 0.82) / ((y - 0.82) + head));
+  return clamp(c * (yOut / max(y, 1e-6)), 0.0, 1.0);
+}
+
+vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
+  vec3 lin = srgbToLinear(baseSrgb);
+  float expAdapt = uHdrActive > 0.5
+    ? (uExposure * mix(0.84, 1.06, smoothstep(0.08, 0.45, uVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35))
+    : uExposure;
+  lin *= expAdapt;
+  vec3 safeTint = dot(uVideoTint, uVideoTint) < 0.01 ? vec3(1.0) : clamp(uVideoTint, vec3(0.84), vec3(1.18));
+  vec3 wbTint = mix(vec3(1.0), safeTint, uHdrActive > 0.5 ? 0.22 : 0.08);
+  lin *= wbTint;
+  float dist = length(vWorldPos - uWinCenterW);
+  vec3 bounce = safeTint * clamp(uVideoLuma, 0.0, 0.85) * 0.14 * exp(-(dist * dist) / 3.2) * (0.4 + 0.6 * uHdrActive);
+  lin += bounce;
+  if (uRoomHdrPeak > 1.02) {
+    float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float hiT = smoothstep(0.58, 1.0, y);
+    lin *= 1.0 + (uRoomHdrPeak - 1.0) * hiT * hiT * 0.92;
+  }
+  if (uScRgbOutput > 0.5) {
+    return linearToSrgbExtended(lin);
+  }
+  return linearToSrgb(softShoulderSdr(lin));
+}
+
 void main() {
+  vec3 baseSrgb;
   if (uTexReady == 1) {
-    vec3 rgb = texture(uPanoTex, vUv).rgb * uExposure;
-    outColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    baseSrgb = texture(uPanoTex, vUv).rgb;
+  } else {
+    vec3 d = normalize(vDir);
+    float h = clamp(d.y, -1.0, 1.0);
+    if (uFallbackTheme == 2) {
+      // Cozy Pink Bedroom warm daylight architectural gradient (blush plaster walls, cream ceiling, soft oak floor)
+      vec3 ceilCol = vec3(0.95, 0.90, 0.89);
+      vec3 wallCol = vec3(0.92, 0.78, 0.80);
+      vec3 wainscot = vec3(0.84, 0.68, 0.71);
+      vec3 floorCol = vec3(0.68, 0.55, 0.46);
+      float wallSun = 0.92 + 0.12 * clamp(-d.z * 0.6 + d.x * 0.4, -0.5, 0.8);
+      vec3 col = h >= 0.34
+        ? mix(wallCol, ceilCol, smoothstep(0.34, 0.68, h))
+        : (h >= -0.22
+            ? mix(wainscot, wallCol, smoothstep(-0.22, 0.25, h)) * wallSun
+            : mix(wainscot * 0.82, floorCol, smoothstep(-0.22, -0.42, h)));
+      // Subtle 6DoF spatial paneling rhythm along walls/floor so 6DoF parallax is immediately readable offline
+      float plank = 0.97 + 0.03 * sin(vWorldPos.x * 12.0) * sin(vWorldPos.z * 12.0);
+      baseSrgb = clamp(col * plank, 0.0, 1.0);
+    } else if (uFallbackTheme == 3) {
+      // Seaside Villa Suite airy sunlit white plaster + turquoise ocean horizon + warm travertine floor
+      vec3 skyCol = vec3(0.32, 0.62, 0.88);
+      vec3 seaCol = vec3(0.14, 0.56, 0.74);
+      vec3 horizonCol = vec3(0.84, 0.92, 0.96);
+      vec3 travertine = vec3(0.82, 0.76, 0.66);
+      vec3 plaster = vec3(0.93, 0.91, 0.87);
+      float oceanMask = smoothstep(0.25, 0.75, -d.z);
+      vec3 upper = mix(plaster, mix(horizonCol, skyCol, smoothstep(0.02, 0.55, h)), oceanMask);
+      vec3 lower = h > -0.22
+        ? mix(plaster * 0.90, mix(horizonCol, seaCol, smoothstep(0.0, -0.18, h)), oceanMask)
+        : mix(travertine * 0.92, travertine * 0.78, smoothstep(-0.22, -0.65, h));
+      vec3 col = h >= 0.0 ? upper : lower;
+      float tile = 0.97 + 0.03 * cos(vWorldPos.x * 6.0) * cos(vWorldPos.z * 6.0);
+      baseSrgb = clamp(col * tile, 0.0, 1.0);
+    } else {
+      vec3 zenith = uFallbackTheme == 0 ? vec3(0.24, 0.46, 0.78) : vec3(0.28, 0.48, 0.76);
+      vec3 horizon = uFallbackTheme == 0 ? vec3(0.76, 0.86, 0.96) : vec3(0.86, 0.85, 0.82);
+      vec3 ground = uFallbackTheme == 0 ? vec3(0.30, 0.40, 0.24) : vec3(0.26, 0.34, 0.42);
+      baseSrgb = h >= 0.0
+        ? mix(horizon, zenith, smoothstep(0.0, 0.70, h))
+        : mix(horizon * 0.75, ground, smoothstep(0.0, -0.25, h));
+    }
+  }
+  outColor = vec4(applyRoomHdrHarmony(baseSrgb), 1.0);
+}
+`;
+
+// Layered Photorealistic Foreground Reference Prop Shader (depth-tested RGBA quad + ground AO)
+const PROP_QUAD_VS = `
+precision highp float;
+out vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const PROP_QUAD_FS = `
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uPropTex;
+uniform float uOpacity;
+out vec4 outColor;
+void main() {
+  vec4 tex = texture(uPropTex, vUv);
+  float a = tex.a * uOpacity;
+  if (a < 0.04) discard;
+  // Subtle grounded contact ambient occlusion near the bottom edge so props sit naturally on the floor
+  float footAo = mix(0.86, 1.0, smoothstep(0.0, 0.12, vUv.y));
+  outColor = vec4(tex.rgb * footAo, a);
+}
+`;
+
+// Grounded Radial Contact Shadow Disc beneath each layered foreground reference prop
+const PROP_SHADOW_VS = `
+precision highp float;
+out vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const PROP_SHADOW_FS = `
+precision highp float;
+in vec2 vUv;
+uniform float uStrength;
+out vec4 outColor;
+void main() {
+  vec2 d = (vUv - vec2(0.5)) * 2.0;
+  float r2 = dot(d, d);
+  if (r2 >= 1.0) discard;
+  float a = uStrength * exp(-r2 * 3.1) * (1.0 - smoothstep(0.55, 1.0, r2));
+  if (a < 0.004) discard;
+  outColor = vec4(0.03, 0.03, 0.04, a);
+}
+`;
+
+// Real 3D Volumetric Furniture Mesh Shader (.sm3d v1 diffuse + .sm3d v2 Full Cook-Torrance GGX PBR + 4K Room IBL)
+// Cross-platform shading formula shared across WebGL2, iOS Metal, and Android GLES/Vulkan.
+const ROOM_MESH_VS = `
+precision highp float;
+in vec4 aTangent;
+out vec2 vUv;
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+out vec3 vWorldTangent;
+out float vTangentW;
+void main() {
+  vUv = uv;
+  mat3 m3 = mat3(modelMatrix);
+  vec3 wn = m3 * normal;
+  float wnLen = length(wn);
+  vWorldNormal = wnLen > 1e-5 ? (wn / wnLen) : vec3(0.0, 1.0, 0.0);
+  vec3 wt = m3 * aTangent.xyz;
+  float wtLen = length(wt);
+  vWorldTangent = wtLen > 1e-5 ? (wt / wtLen) : vec3(1.0, 0.0, 0.0);
+  vTangentW = abs(aTangent.w) > 0.5 ? sign(aTangent.w) : 1.0;
+  vec4 wp = modelMatrix * vec4(position, 1.0);
+  vWorldPos = wp.xyz;
+  gl_Position = projectionMatrix * viewMatrix * wp;
+}
+`;
+
+const ROOM_MESH_FS = `
+precision highp float;
+const float PI = 3.14159265359;
+in vec2 vUv;
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+in vec3 vWorldTangent;
+in float vTangentW;
+uniform sampler2D uAlbedoTex;
+uniform sampler2D uNormalTex;
+uniform sampler2D uOrmTex;
+uniform sampler2D uEnvErp;
+uniform float uHasTex;
+uniform float uHasNormal;
+uniform float uHasOrm;
+uniform float uHasEnv;
+uniform float uMaxMip;
+uniform float uExposure;
+uniform vec3 uKeyDir;
+uniform vec3 uKeyColor;
+uniform float uHdrActive;
+uniform float uRoomHdrPeak;
+uniform vec3 uVideoTint;
+uniform float uVideoLuma;
+uniform float uUserBright;
+uniform vec3 uWinCenterW;
+uniform float uScRgbOutput;
+out vec4 outColor;
+
+vec2 dirToErpUvFlipY(vec3 d) {
+  float phi = atan(d.x, -d.z);
+  float theta = acos(clamp(d.y, -1.0, 1.0));
+  // Three.js TextureLoader loads room ERP with flipY=true (v=1 top/zenith, v=0 bottom/nadir)
+  return vec2(fract(phi / (2.0 * PI) + 0.5), 1.0 - clamp(theta / PI, 0.002, 0.998));
+}
+
+vec3 sampleEnvLinear(vec3 d, float lod) {
+  vec3 lin;
+  if (uHasEnv < 0.5) {
+    float h = 0.5 + 0.5 * clamp(d.y, -1.0, 1.0);
+    lin = mix(vec3(0.28, 0.25, 0.22), vec3(0.85, 0.88, 0.92), h);
+  } else {
+    vec3 c = textureLod(uEnvErp, dirToErpUvFlipY(normalize(d)), clamp(lod, 0.0, uMaxMip)).rgb;
+    lin = pow(max(c, vec3(1e-6)), vec3(2.2)) * step(vec3(1e-6), c);
+  }
+  if (uRoomHdrPeak > 1.02) {
+    float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float hiT = smoothstep(0.55, 1.0, y);
+    lin *= 1.0 + (uRoomHdrPeak - 1.0) * hiT * hiT * 1.15;
+  }
+  return lin;
+}
+
+float D_GGX(float NdotH, float r) {
+  float a = r * r;
+  float a2 = a * a;
+  float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
+  return a2 / max(PI * denom * denom, 1e-6);
+}
+
+float G_SchlickGGX(float NdotX, float r) {
+  float k = (r + 1.0);
+  k = (k * k) * 0.125;
+  return NdotX / max(NdotX * (1.0 - k) + k, 1e-6);
+}
+
+vec3 F_Schlick(float cosTheta, vec3 F0) {
+  return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 F_SchlickRoughness(float cosTheta, vec3 F0, float r) {
+  return F0 + (max(vec3(1.0 - r), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 linearToSrgbExtended(vec3 lin) {
+  vec3 sgn = sign(lin);
+  vec3 a = abs(lin);
+  vec3 lo = a * 12.92;
+  vec3 hi = 1.055 * pow(max(a, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return sgn * mix(lo, hi, step(vec3(0.0031308), a));
+}
+
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+vec3 acesToneMapHdr(vec3 x, float peak) {
+  vec3 c = max(x, vec3(0.0));
+  if (peak <= 1.02) {
+    return acesToneMap(c);
+  }
+  vec3 sdr = acesToneMap(c);
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  if (y <= 0.55) {
+    return sdr;
+  }
+  float sY = clamp((y * (2.51 * y + 0.03)) / (y * (2.43 * y + 0.59) + 0.14), 0.0, 1.0);
+  float head = max(peak - 1.0, 0.0);
+  float yEx = y - 0.55;
+  float yBoost = head * (yEx / (yEx + max(head * 1.4, 0.55)));
+  float yOut = min(peak, sY + yBoost);
+  float sdrY = max(dot(sdr, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+  vec3 hdrCol = sdr * (yOut / sdrY);
+  float hiDesat = smoothstep(0.85, max(peak, 1.05), yOut) * 0.22;
+  return mix(hdrCol, vec3(yOut), hiDesat);
+}
+
+void main() {
+  vec3 albedoSrgb = uHasTex > 0.5 ? texture(uAlbedoTex, vUv).rgb : vec3(0.82, 0.78, 0.74);
+  vec3 N = normalize(vWorldNormal);
+  if (!gl_FrontFacing) N = -N;
+  vec3 safeTint = dot(uVideoTint, uVideoTint) < 0.01 ? vec3(1.0) : clamp(uVideoTint, vec3(0.84), vec3(1.18));
+  float safeVideoLuma = clamp(uVideoLuma, 0.0, 0.85);
+
+  // Backward-compatible v1 diffuse path for meshes without PBR normal/ORM maps
+  if (uHasNormal < 0.5 && uHasOrm < 0.5) {
+    float hemi = 0.5 + 0.5 * N.y;
+    float keyDot = max(dot(N, normalize(vec3(0.25, 0.72, 0.65))), 0.0);
+    float rimDot = max(dot(N, normalize(vec3(-0.35, 0.35, -0.86))), 0.0);
+    float shade = 0.78 + 0.14 * hemi + 0.14 * keyDot + 0.06 * rimDot;
+    if (uHdrActive < 0.5 && uScRgbOutput < 0.5) {
+      vec3 lit = clamp(albedoSrgb * shade * uExposure, 0.0, 1.0);
+      outColor = vec4(lit, 1.0);
+      return;
+    }
+    vec3 linV1 = pow(max(albedoSrgb, vec3(1e-6)), vec3(2.2)) * step(vec3(1e-6), albedoSrgb) * shade;
+    float expV1 = uExposure * mix(0.86, 1.06, smoothstep(0.08, 0.45, safeVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35);
+    vec3 toWinV1 = uWinCenterW - vWorldPos;
+    float distV1 = length(toWinV1);
+    float nWinV1 = max(dot(N, distV1 > 1e-4 ? (toWinV1 / distV1) : vec3(0.0, 0.0, 1.0)), 0.0);
+    vec3 bounceV1 = safeTint * safeVideoLuma * 0.24 * nWinV1 / (1.0 + 0.45 * distV1 * distV1);
+    vec3 mappedV1 = acesToneMapHdr((linV1 + linV1 * bounceV1) * expV1, uRoomHdrPeak);
+    if (uScRgbOutput > 0.5) {
+      outColor = vec4(linearToSrgbExtended(mappedV1), 1.0);
+    } else {
+      vec3 clV1 = clamp(mappedV1, 0.0, 1.0);
+      outColor = vec4(pow(max(clV1, vec3(1e-6)), vec3(1.0 / 2.2)) * step(vec3(1e-6), clV1), 1.0);
+    }
     return;
   }
-  vec3 d = normalize(vDir);
-  float h = clamp(d.y, -1.0, 1.0);
-  vec3 zenith = uFallbackTheme == 0 ? vec3(0.24, 0.46, 0.78) : vec3(0.28, 0.48, 0.76);
-  vec3 horizon = uFallbackTheme == 0 ? vec3(0.76, 0.86, 0.96) : vec3(0.86, 0.85, 0.82);
-  vec3 ground = uFallbackTheme == 0 ? vec3(0.30, 0.40, 0.24) : vec3(0.26, 0.34, 0.42);
-  vec3 col = h >= 0.0
-    ? mix(horizon, zenith, smoothstep(0.0, 0.70, h))
-    : mix(horizon * 0.75, ground, smoothstep(0.0, -0.25, h));
-  outColor = vec4(col, 1.0);
+
+  vec3 albedo = pow(max(albedoSrgb, vec3(1e-6)), vec3(2.2)) * step(vec3(1e-6), albedoSrgb);
+  if (uHasNormal > 0.5) {
+    vec3 T = vWorldTangent - N * dot(N, vWorldTangent);
+    float tLen = length(T);
+    if (tLen > 1e-4) {
+      T /= tLen;
+      vec3 B = cross(N, T) * vTangentW;
+      vec3 nTex = texture(uNormalTex, vUv).xyz * 2.0 - 1.0;
+      N = normalize(T * nTex.x + B * nTex.y + N * nTex.z);
+    }
+  }
+
+  float ao = 1.0;
+  float roughness = 0.68;
+  float metallic = 0.02;
+  if (uHasOrm > 0.5) {
+    vec3 orm = texture(uOrmTex, vUv).rgb;
+    ao = clamp(orm.r, 0.08, 1.0);
+    roughness = clamp(orm.g, 0.06, 1.0);
+    metallic = clamp(orm.b, 0.0, 1.0);
+  }
+
+  vec3 V = normalize(cameraPosition - vWorldPos);
+  float NdotV = max(dot(N, V), 0.001);
+  vec3 F0 = mix(vec3(0.04), albedo, metallic);
+
+  vec3 L = normalize(uKeyDir);
+  vec3 H = normalize(V + L);
+  float NdotL = max(dot(N, L), 0.0);
+  float NdotH = max(dot(N, H), 0.0);
+  float HdotV = max(dot(H, V), 0.0);
+
+  vec3 direct = vec3(0.0);
+  if (NdotL > 0.0) {
+    float D = D_GGX(NdotH, roughness);
+    float G = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
+    vec3 F = F_Schlick(HdotV, F0);
+    vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    direct = (kD * albedo / PI + spec) * uKeyColor * NdotL;
+  }
+
+  // Soft 2nd fill light from spatial video window illuminating nearby 3D PBR furniture
+  vec3 toWin = uWinCenterW - vWorldPos;
+  float winDist = length(toWin);
+  vec3 Lwin = winDist > 1e-4 ? (toWin / winDist) : vec3(0.0, 0.0, 1.0);
+  float NdotLwin = max(dot(N, Lwin), 0.0);
+  vec3 winFill = vec3(0.0);
+  if (NdotLwin > 0.0) {
+    vec3 Hwin = normalize(V + Lwin);
+    float NdotHwin = max(dot(N, Hwin), 0.0);
+    float HdotVwin = max(dot(Hwin, V), 0.0);
+    float Dwin = D_GGX(NdotHwin, max(roughness, 0.22));
+    float Gwin = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotLwin, roughness);
+    vec3 Fwin = F_Schlick(HdotVwin, F0);
+    vec3 specWin = (Dwin * Gwin * Fwin) / max(4.0 * NdotV * NdotLwin, 1e-4);
+    vec3 kDwin = (vec3(1.0) - Fwin) * (1.0 - metallic);
+    vec3 winLightCol = safeTint * safeVideoLuma * 0.38 / (1.0 + 0.45 * winDist * winDist);
+    winFill = (kDwin * albedo / PI + specWin) * winLightCol * NdotLwin;
+  }
+
+  vec3 kS_env = F_SchlickRoughness(NdotV, F0, roughness);
+  vec3 kD_env = (vec3(1.0) - kS_env) * (1.0 - metallic);
+  vec3 irr = sampleEnvLinear(N, uMaxMip - 0.5) * 0.65
+           + sampleEnvLinear(normalize(N + vec3(0.0, 0.5, 0.0)), uMaxMip - 0.5) * 0.25
+           + sampleEnvLinear(vec3(0.0, -1.0, 0.0), uMaxMip - 0.5) * 0.10;
+  vec3 diffuseIBL = kD_env * albedo * irr * ao * 0.94;
+
+  vec3 R = reflect(-V, N);
+  float specLod = roughness * (uMaxMip - 0.35);
+  vec3 envSpec = sampleEnvLinear(R, specLod);
+  float envBrdf = mix(0.88, 0.32, roughness * roughness);
+  float specAO = clamp(pow(NdotV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+  vec3 specularIBL = envSpec * kS_env * envBrdf * specAO * 1.12;
+
+  float expAdapt = uHdrActive > 0.5
+    ? (uExposure * mix(0.86, 1.06, smoothstep(0.08, 0.45, safeVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35))
+    : uExposure;
+  vec3 color = (direct + winFill) * mix(0.45, 1.0, ao) + diffuseIBL + specularIBL;
+  vec3 mapped = acesToneMapHdr(color * expAdapt * 0.96, uRoomHdrPeak);
+  if (uScRgbOutput > 0.5) {
+    outColor = vec4(linearToSrgbExtended(mapped), 1.0);
+  } else {
+    vec3 cl = clamp(mapped, 0.0, 1.0);
+    outColor = vec4(pow(max(cl, vec3(1e-6)), vec3(1.0 / 2.2)) * step(vec3(1e-6), cl), 1.0);
+  }
 }
 `;
 
@@ -1134,14 +2546,61 @@ export class VisionSpatialEnvironment extends THREE.Group {
     super();
     this.envId = 'alpine_terrace';
     this._onAssetLoaded = typeof opts.onAssetLoaded === 'function' ? opts.onAssetLoaded : null;
+    this._onCatalogUpdated = typeof opts.onCatalogUpdated === 'function' ? opts.onCatalogUpdated : null;
     this._maxAnisotropy = Math.max(1, Math.min(8, Number(opts.maxAnisotropy) || 4));
     this._disposables = [];
     this._panoCache = new Map();
+    this._depthShellCache = new Map(); // envId -> { positions: Float32Array, fromDepthMap: boolean, loading: boolean }
+    this._propTexCache = new Map(); // url -> { tex, ready, failed }
+    this._roomManifest = new Map();
+    this._manifestLoaded = false;
+    this._manifestRefreshSeq = 0;
+    this._manifestRev = '';
+    this._manifestAssetBaseUrl = ASSETS_BASE_URL;
+    this._manifestToken = '';
+    this._initFallbackManifest();
     this._panoLoader = new THREE.TextureLoader();
+    if (typeof this._panoLoader.setCrossOrigin === 'function') {
+      this._panoLoader.setCrossOrigin('anonymous');
+    }
 
-    // 0. Photorealistic 4K CC0 360 Panorama Sky Dome (alpine_terrace & sky_lounge)
-    const panoGeom = new THREE.SphereGeometry(38, 48, 24);
+    // 0. True 6DoF Depth-Displaced 3D Room Shell (96x48 spherical UV mesh centered at world [0, 0, 0] — NOT camera-locked!)
+    const panoGeom = new THREE.SphereGeometry(1.0, ROOM_SHELL_SEGMENTS_W, ROOM_SHELL_SEGMENTS_H);
     panoGeom.scale(-1, 1, 1); // Un-mirrored inward-facing real-world orientation
+    const posAttr = panoGeom.getAttribute('position');
+    const uvAttr = panoGeom.getAttribute('uv');
+    this._shellUnitDirs = new Float32Array(posAttr.count * 3);
+    this._shellUvs = new Float32Array(uvAttr.count * 2);
+    for (let i = 0; i < posAttr.count; i++) {
+      const vx = posAttr.getX(i);
+      const vy = posAttr.getY(i);
+      const vz = posAttr.getZ(i);
+      const len = Math.hypot(vx, vy, vz) || 1;
+      this._shellUnitDirs[i * 3] = vx / len;
+      this._shellUnitDirs[i * 3 + 1] = vy / len;
+      this._shellUnitDirs[i * 3 + 2] = vz / len;
+      this._shellUvs[i * 2] = uvAttr.getX(i);
+      this._shellUvs[i * 2 + 1] = uvAttr.getY(i);
+    }
+    // Shape immediately into real metric 3D room shell (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m) for instant 6DoF parallax!
+    const initShellPos = buildMetricRoomShellPositions(this._shellUnitDirs, { rx: 4.0, rz: 4.8, floorY: -1.35, ceilY: 2.2 });
+    posAttr.array.set(initShellPos);
+    posAttr.needsUpdate = true;
+    panoGeom.computeBoundingSphere();
+    this._panoGeom = panoGeom;
+    this._activeShellEnvId = null;
+    this._activeShellHasDepth = false;
+
+    this._hdrHarmony = {
+      hdrActive: 0.0,
+      roomHdrPeak: 1.0,
+      videoTint: new THREE.Vector3(1.0, 1.0, 1.0),
+      videoLuma: 0.35,
+      userBright: 0.0,
+      winCenterW: new THREE.Vector3(0.0, 0.0, -1.40),
+      scRgbOutput: 0.0,
+    };
+
     this._panoMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: PANO_SKY_VS,
@@ -1151,15 +2610,65 @@ export class VisionSpatialEnvironment extends THREE.Group {
         uTexReady: { value: 0 },
         uExposure: { value: 1.0 },
         uFallbackTheme: { value: 0 },
+        uHdrActive: { value: 0.0 },
+        uRoomHdrPeak: { value: 1.0 },
+        uVideoTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+        uVideoLuma: { value: 0.35 },
+        uUserBright: { value: 0.0 },
+        uWinCenterW: { value: new THREE.Vector3(0.0, 0.0, -1.40) },
+        uScRgbOutput: { value: 0.0 },
       },
       side: THREE.FrontSide,
-      depthWrite: false,
+      depthWrite: true,
       depthTest: true,
     });
     this._panoSkyMesh = new THREE.Mesh(panoGeom, this._panoMat);
+    this._panoSkyMesh.position.set(0, 0, 0); // Strictly world-locked at [0, 0, 0] for true 6DoF translation parallax!
     this._panoSkyMesh.renderOrder = -22;
     this._panoSkyMesh.frustumCulled = false;
     this._disposables.push(panoGeom, this._panoMat);
+
+    // 0b. Layered Photorealistic Foreground Reference Props Group (legacy manifest props[] + grounded radial contact shadow discs)
+    this._propsGroup = new THREE.Group();
+    this._propsGroup.renderOrder = -7;
+    this._propUnitQuadGeom = new THREE.PlaneGeometry(1, 1);
+    this._propShadowGeom = new THREE.PlaneGeometry(1, 1);
+    this._propShadowGeom.rotateX(-Math.PI * 0.5);
+    this._propShadowMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: PROP_SHADOW_VS,
+      fragmentShader: PROP_SHADOW_FS,
+      uniforms: { uStrength: { value: 0.34 } },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+    });
+    this._activePropEntries = [];
+    this._disposables.push(this._propUnitQuadGeom, this._propShadowGeom, this._propShadowMat);
+
+    // 0c. Real 3D Volumetric Furniture Meshes Group (`spatial_rooms_manifest/2` meshes[] .sm3d + _albedo.jpg + radial contact shadow)
+    this._roomMeshesGroup = new THREE.Group();
+    this._roomMeshesGroup.renderOrder = -8;
+    this._roomMeshPlaceholderGeom = new THREE.BufferGeometry();
+    this._roomMeshShadowMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: PROP_SHADOW_VS,
+      fragmentShader: PROP_SHADOW_FS,
+      uniforms: { uStrength: { value: 0.34 } },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    this._activeMeshEntries = [];
+    this._sm3dGeomCache = new Map(); // meshUrl -> { geom, parsed, ready, failed, promise }
+    this._sm3dTexCache = new Map();  // texUrl  -> { tex, ready, failed, callbacks }
+    this._immersiveTheater = false;
+    this._disposed = false;
+    this._autoLoadManifest = opts.autoLoadManifest !== false;
+    this._disposables.push(this._roomMeshPlaceholderGeom, this._roomMeshShadowMat);
 
     // 1. Real-World 1:1 Photorealistic Scenes (`alpine_terrace` & `sky_lounge`)
     this._realFloorMats = [];
@@ -1278,6 +2787,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
     this.add(
       this._panoSkyMesh,
+      this._roomMeshesGroup,
+      this._propsGroup,
       this._alpineGroup,
       this._skyLoungeGroup,
       this._skyMesh,
@@ -1287,16 +2798,617 @@ export class VisionSpatialEnvironment extends THREE.Group {
       this._calibGroup
     );
     this.setEnvironment('alpine_terrace');
+    if (this._autoLoadManifest) {
+      this._loadRoomsManifestAsync();
+    }
   }
 
-  _ensurePanoTexture(envId) {
-    const url = PANO_ASSET_URLS[envId];
+  setOnCatalogUpdated(fn) {
+    this._onCatalogUpdated = typeof fn === 'function' ? fn : null;
+  }
+
+  _initFallbackManifest() {
+    for (const [id, entry] of Object.entries(DEFAULT_ROOMS_MANIFEST.rooms)) {
+      this._roomManifest.set(id, normalizeRoomManifestEntry(id, entry, entry));
+    }
+  }
+
+  _loadRoomsManifestAsync() {
+    if (typeof fetch !== 'function') return;
+    this.refreshRoomsManifest({ force: true }).catch(() => {
+      // Offline / manifest not generated yet: fallback manifest remains seamlessly active
+    });
+  }
+
+  _applyRegisteredRooms(reg, { source = 'manifest', emitCatalog = true, merge = false, token = '' } = {}) {
+    if (!reg || !reg.entries || reg.entries.size === 0) return false;
+    if (!merge) {
+      for (const existingId of Array.from(this._roomManifest.keys())) {
+        if (!REAL_6DOF_ROOM_IDS.includes(existingId) && !_dynamicRooms.has(existingId)) {
+          this._roomManifest.delete(existingId);
+          this._depthShellCache.delete(existingId);
+        }
+      }
+    }
+    let updated = 0;
+    for (const [id, nextEntry] of reg.entries.entries()) {
+      const prevEntry = this._roomManifest.get(id);
+      const depthChanged = !prevEntry
+        || prevEntry.depthUrl !== nextEntry.depthUrl
+        || prevEntry.dMinM !== nextEntry.dMinM
+        || prevEntry.dMaxM !== nextEntry.dMaxM
+        || prevEntry.floorY !== nextEntry.floorY
+        || prevEntry.rx !== nextEntry.rx
+        || prevEntry.rz !== nextEntry.rz;
+      this._roomManifest.set(id, nextEntry);
+      if (depthChanged) {
+        this._depthShellCache.delete(id);
+      }
+      updated++;
+    }
+    this._manifestLoaded = updated > 0;
+    this._manifestRev = reg.rev || '';
+    this._manifestAssetBaseUrl = reg.assetBaseUrl || ASSETS_BASE_URL;
+    this._manifestToken = token || '';
+
+    const normalizedCur = normalizeSpatialEnvId(this.envId);
+    if (normalizedCur !== this.envId) {
+      this.setEnvironment(normalizedCur);
+    } else if (updated > 0 && isReal6DofRoomId(this.envId)) {
+      this._applyRealRoomConfig(this.envId);
+    }
+    if (emitCatalog && this._onCatalogUpdated) {
+      try {
+        this._onCatalogUpdated(reg.catalog || getSpatialEnvCatalog(), {
+          rev: this._manifestRev,
+          assetBaseUrl: this._manifestAssetBaseUrl,
+          source,
+        });
+      } catch (_) {}
+    }
+    return this._manifestLoaded;
+  }
+
+  applyRoomsManifest(manifestJson, opts = {}) {
+    if (!manifestJson || typeof manifestJson !== 'object') return false;
+    const reg = registerDynamicRoomsFromManifest(manifestJson, opts.assetBaseUrl || '', {
+      token: opts.token || '',
+      rev: opts.rev || '',
+      merge: Boolean(opts.merge),
+      source: opts.source || (opts.assetBaseUrl ? 'remote' : 'manual'),
+    });
+    return this._applyRegisteredRooms(reg, {
+      source: opts.source || (opts.assetBaseUrl ? 'remote' : 'manual'),
+      emitCatalog: opts.emitCatalog !== false,
+      merge: Boolean(opts.merge),
+      token: opts.token || '',
+    });
+  }
+
+  async refreshRoomsManifest({ serverBaseUrl = '', token = '', force = true, timeoutMs = 5000, fetchImpl = null } = {}) {
+    const seq = ++this._manifestRefreshSeq;
+    const res = await refreshRoomsManifest({
+      serverBaseUrl,
+      token,
+      force,
+      timeoutMs,
+      fetchImpl,
+    });
+    if (this._disposed || seq !== this._manifestRefreshSeq) {
+      return { ...res, stale: true };
+    }
+    if (res.ok && res.entries && res.entries.size > 0) {
+      this._applyRegisteredRooms(res, {
+        source: res.source,
+        emitCatalog: true,
+        merge: false,
+        token: res.token,
+      });
+    } else if (this._onCatalogUpdated) {
+      try {
+        this._onCatalogUpdated(res.catalog || getSpatialEnvCatalog(), {
+          rev: this._manifestRev,
+          assetBaseUrl: this._manifestAssetBaseUrl,
+          source: res.source || 'fallback',
+        });
+      } catch (_) {}
+    }
+    return res;
+  }
+
+  getRoomManifestEntry(envId) {
+    const id = normalizeSpatialEnvId(envId);
+    return this._roomManifest.get(id) || getDynamicRoomEntry(id) || null;
+  }
+
+  getRoomShellInfo() {
+    const entry = this.getRoomManifestEntry(this.envId);
+    let loadedPropsCount = 0;
+    for (const pe of this._activePropEntries) {
+      if (pe.loaded) loadedPropsCount++;
+    }
+    let loadedMeshesCount = 0;
+    let totalMeshTriangles = 0;
+    for (const me of this._activeMeshEntries) {
+      if (me.geomLoaded) {
+        totalMeshTriangles += Math.floor((me.indexCount || 0) / 3);
+      }
+      if (me.loaded) loadedMeshesCount++;
+    }
+    return {
+      envId: this.envId,
+      isRealRoom: isReal6DofRoomId(this.envId),
+      hasDepthDisplaced: Boolean(this._activeShellHasDepth),
+      shellVertexCount: this._panoGeom ? this._panoGeom.getAttribute('position').count : 0,
+      meshGrid: [ROOM_SHELL_SEGMENTS_W, ROOM_SHELL_SEGMENTS_H],
+      activePropsCount: this._activePropEntries.length,
+      loadedPropsCount,
+      activeMeshesCount: this._activeMeshEntries.length,
+      loadedMeshesCount,
+      totalMeshTriangles,
+      meshesVisible: Boolean(this._roomMeshesGroup?.visible),
+      immersiveTheater: Boolean(this._immersiveTheater),
+      manifestLoaded: this._manifestLoaded,
+      manifestRev: this._manifestRev,
+      manifestAssetBaseUrl: this._manifestAssetBaseUrl,
+      catalogCount: getSpatialEnvCatalog().length,
+      floorY: entry ? entry.floorY : (this.envId === 'calib_room' ? -0.55 : -1.20),
+    };
+  }
+
+  _applyShellPositions(positions, fromDepthMap) {
+    if (!this._panoGeom || !positions) return;
+    const attr = this._panoGeom.getAttribute('position');
+    if (attr && attr.array.length === positions.length) {
+      attr.array.set(positions);
+      attr.needsUpdate = true;
+      this._panoGeom.computeBoundingSphere();
+      this._activeShellHasDepth = Boolean(fromDepthMap);
+    }
+  }
+
+  _ensureRoomDepthShell(envId, entry) {
+    const cached = this._depthShellCache.get(envId);
+    if (cached) {
+      this._applyShellPositions(cached.positions, cached.fromDepthMap);
+      return;
+    }
+    // Instant metric 3D room shell (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m) before depth PNG arrives
+    const fallbackPos = buildMetricRoomShellPositions(this._shellUnitDirs, {
+      rx: entry?.rx ?? 4.0,
+      rz: entry?.rz ?? 4.8,
+      floorY: entry?.floorY ?? -1.35,
+      ceilY: entry?.ceilY ?? 2.2,
+    });
+    const shellEntry = { positions: fallbackPos, fromDepthMap: false, loading: false };
+    this._depthShellCache.set(envId, shellEntry);
+    this._applyShellPositions(fallbackPos, false);
+
+    const depthUrl = entry?.depthUrl;
+    if (!depthUrl || typeof Image === 'undefined' || typeof document === 'undefined') return;
+    shellEntry.loading = true;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      shellEntry.loading = false;
+      try {
+        const w = Math.min(256, Math.max(16, img.naturalWidth || img.width || 256));
+        const h = Math.min(128, Math.max(16, img.naturalHeight || img.height || 128));
+        const cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        const ctx = cv.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const displaced = displaceRoomShellByDepth(
+          this._shellUnitDirs,
+          this._shellUvs,
+          imgData.data,
+          w,
+          h,
+          {
+            dMinM: entry.dMinM,
+            dMaxM: entry.dMaxM,
+            floorY: entry.floorY,
+            channels: 4,
+          }
+        );
+        shellEntry.positions = displaced;
+        shellEntry.fromDepthMap = true;
+        if (this.envId === envId) {
+          this._applyShellPositions(displaced, true);
+        }
+        if (this._onAssetLoaded) this._onAssetLoaded(envId);
+      } catch (_) {
+        // Keep metric 3D room shell cleanly active on canvas/CORS failure
+      }
+    };
+    img.onerror = () => {
+      shellEntry.loading = false;
+      // Metric 3D room shell fallback stays cleanly active (still full 6DoF parallax!)
+    };
+    img.src = depthUrl;
+  }
+
+  _clearActiveRoomMeshes() {
+    for (const item of this._activeMeshEntries) {
+      if (item.meshObj) this._roomMeshesGroup.remove(item.meshObj);
+      if (item.shadowMesh) this._roomMeshesGroup.remove(item.shadowMesh);
+      if (item.mat) item.mat.dispose();
+    }
+    this._activeMeshEntries.length = 0;
+  }
+
+  _loadSm3dGeometry(url, onReady) {
     if (!url) return;
-    const cached = this._panoCache.get(envId);
+    let entry = this._sm3dGeomCache.get(url);
+    if (entry) {
+      if (entry.ready && entry.geom) {
+        onReady(entry);
+      } else if (!entry.failed && entry.promise) {
+        entry.promise.then((res) => {
+          if (res && res.ready && res.geom && !this._disposed) onReady(res);
+        });
+      }
+      return;
+    }
+    if (typeof fetch !== 'function') return;
+    entry = { geom: null, parsed: null, ready: false, failed: false, promise: null };
+    this._sm3dGeomCache.set(url, entry);
+    entry.promise = fetch(url)
+      .then((res) => {
+        if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : 0}`);
+        return res.arrayBuffer();
+      })
+      .then((buf) => {
+        if (this._disposed) return null;
+        const parsed = parseSm3dBuffer(buf);
+        const geom = buildSm3dBufferGeometry(parsed);
+        entry.parsed = parsed;
+        entry.geom = geom;
+        entry.ready = true;
+        this._disposables.push(geom);
+        return entry;
+      })
+      .catch(() => {
+        entry.failed = true;
+        return null;
+      });
+    entry.promise.then((res) => {
+      if (res && res.ready && res.geom && !this._disposed) onReady(res);
+    });
+  }
+
+  _loadSm3dTexture(url, onDone) {
+    if (!url) {
+      onDone(null, false);
+      return;
+    }
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      onDone(null, false);
+      return;
+    }
+    let entry = this._sm3dTexCache.get(url);
+    if (entry) {
+      if (entry.ready) {
+        onDone(entry.tex, true);
+      } else if (entry.failed) {
+        onDone(null, false);
+      } else {
+        entry.callbacks.push(onDone);
+      }
+      return;
+    }
+    entry = { tex: null, ready: false, failed: false, callbacks: [onDone] };
+    this._sm3dTexCache.set(url, entry);
+    this._panoLoader.load(
+      url,
+      (tex) => {
+        if (this._disposed) {
+          tex.dispose();
+          return;
+        }
+        // LOCKED .sm3d v1 UV contract: (0, 0) = top-left of JPEG texture -> flipY MUST be false!
+        tex.flipY = false;
+        tex.wrapS = THREE.ClampToEdgeWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = this._maxAnisotropy;
+        // Linear-matched with ROOM_MESH_FS & renderer.outputColorSpace = LinearSRGBColorSpace (matches uPanoTex)
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.needsUpdate = true;
+        entry.tex = tex;
+        entry.ready = true;
+        this._disposables.push(tex);
+        const cbs = entry.callbacks.splice(0);
+        for (const cb of cbs) cb(tex, true);
+      },
+      undefined,
+      () => {
+        entry.failed = true;
+        const cbs = entry.callbacks.splice(0);
+        for (const cb of cbs) cb(null, false);
+      }
+    );
+  }
+
+  _syncRoomMeshes(envId, entry) {
+    this._clearActiveRoomMeshes();
+    if (!entry || !Array.isArray(entry.meshes) || entry.meshes.length === 0) {
+      this._roomMeshesGroup.visible = false;
+      return;
+    }
+    this._roomMeshesGroup.visible = !this._immersiveTheater;
+    const exposure = Number.isFinite(entry.exposure) ? entry.exposure : 0.98;
+    const isSeaside = envId === 'seaside_villa_suite';
+    const keyDir = isSeaside ? new THREE.Vector3(0.35, 0.68, -0.64) : new THREE.Vector3(0.20, 0.65, -0.73);
+    const keyColor = isSeaside ? new THREE.Vector3(2.35, 2.28, 2.16) : new THREE.Vector3(2.20, 2.02, 1.88);
+    const activePanoTex = this._panoMat?.uniforms?.uTexReady?.value > 0.5 ? this._panoMat.uniforms.uPanoTex.value : null;
+
+    for (const spec of entry.meshes) {
+      const [px, py, pz] = spec.pos;
+      const isThinFoliage = Boolean(spec.doubleSided)
+        || /(plant|palm|leaf|leaves|foliage|fern|tree|monstera|olive|ficus|flower|botanical)/i.test(spec.id || spec.mesh || '');
+      const h = this._hdrHarmony;
+      const mat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: ROOM_MESH_VS,
+        fragmentShader: ROOM_MESH_FS,
+        uniforms: {
+          uAlbedoTex: { value: null },
+          uNormalTex: { value: null },
+          uOrmTex: { value: null },
+          uEnvErp: { value: activePanoTex },
+          uHasTex: { value: 0.0 },
+          uHasNormal: { value: 0.0 },
+          uHasOrm: { value: 0.0 },
+          uHasEnv: { value: activePanoTex ? 1.0 : 0.0 },
+          uMaxMip: { value: 9.0 },
+          uExposure: { value: exposure },
+          uKeyDir: { value: keyDir.clone() },
+          uKeyColor: { value: keyColor.clone() },
+          uHdrActive: { value: h.hdrActive },
+          uRoomHdrPeak: { value: h.roomHdrPeak },
+          uVideoTint: { value: h.videoTint.clone() },
+          uVideoLuma: { value: h.videoLuma },
+          uUserBright: { value: h.userBright },
+          uWinCenterW: { value: h.winCenterW.clone() },
+          uScRgbOutput: { value: h.scRgbOutput },
+        },
+        side: isThinFoliage ? THREE.DoubleSide : THREE.FrontSide,
+        depthTest: true,
+        depthWrite: true,
+      });
+
+      const meshObj = new THREE.Mesh(this._roomMeshPlaceholderGeom, mat);
+      meshObj.name = spec.id;
+      meshObj.position.set(px, py, pz);
+      meshObj.rotation.y = (spec.yawDeg * Math.PI) / 180;
+      meshObj.scale.setScalar(spec.scale);
+      meshObj.renderOrder = -8;
+      meshObj.visible = false;
+
+      const shadowRadius = (Number.isFinite(spec.shadowRadiusM) && spec.shadowRadiusM > 0)
+        ? spec.shadowRadiusM
+        : 0.55;
+      const shadowMesh = new THREE.Mesh(this._propShadowGeom, this._roomMeshShadowMat);
+      shadowMesh.name = `${spec.id}_shadow`;
+      shadowMesh.position.set(px, py + 0.004, pz);
+      shadowMesh.scale.set(shadowRadius * 2, 1, shadowRadius * 2);
+      shadowMesh.renderOrder = -9;
+      shadowMesh.visible = false;
+
+      this._roomMeshesGroup.add(shadowMesh, meshObj);
+
+      const rec = {
+        spec,
+        mat,
+        meshObj,
+        shadowMesh,
+        geomLoaded: false,
+        texSettled: !spec.textureUrl,
+        normalSettled: !spec.normalUrl,
+        ormSettled: !spec.ormUrl,
+        texLoaded: false,
+        loaded: false,
+        vertexCount: 0,
+        indexCount: 0,
+      };
+      this._activeMeshEntries.push(rec);
+
+      const tryReveal = () => {
+        if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+        if (rec.geomLoaded && rec.texSettled && rec.normalSettled && rec.ormSettled) {
+          meshObj.visible = true;
+          shadowMesh.visible = true;
+          rec.loaded = true;
+          if (this._onAssetLoaded) this._onAssetLoaded(envId);
+        }
+      };
+
+      this._loadSm3dGeometry(spec.meshUrl, (geomEntry) => {
+        if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+        meshObj.geometry = geomEntry.geom;
+        rec.geomLoaded = true;
+        rec.vertexCount = geomEntry.parsed ? geomEntry.parsed.vertexCount : 0;
+        rec.indexCount = geomEntry.parsed ? geomEntry.parsed.indexCount : 0;
+        tryReveal();
+      });
+
+      this._loadSm3dTexture(spec.textureUrl, (tex, ok) => {
+        if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+        if (ok && tex) {
+          mat.uniforms.uAlbedoTex.value = tex;
+          mat.uniforms.uHasTex.value = 1.0;
+          rec.texLoaded = true;
+        }
+        rec.texSettled = true;
+        tryReveal();
+      });
+
+      if (spec.normalUrl) {
+        this._loadSm3dTexture(spec.normalUrl, (tex, ok) => {
+          if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+          if (ok && tex) {
+            mat.uniforms.uNormalTex.value = tex;
+            mat.uniforms.uHasNormal.value = 1.0;
+          }
+          rec.normalSettled = true;
+          tryReveal();
+        });
+      }
+
+      if (spec.ormUrl) {
+        this._loadSm3dTexture(spec.ormUrl, (tex, ok) => {
+          if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+          if (ok && tex) {
+            mat.uniforms.uOrmTex.value = tex;
+            mat.uniforms.uHasOrm.value = 1.0;
+          }
+          rec.ormSettled = true;
+          tryReveal();
+        });
+      }
+    }
+  }
+
+  _clearActiveProps() {
+    for (const item of this._activePropEntries) {
+      if (item.quadMesh) this._propsGroup.remove(item.quadMesh);
+      if (item.shadowMesh) this._propsGroup.remove(item.shadowMesh);
+      if (item.mat) item.mat.dispose();
+    }
+    this._activePropEntries.length = 0;
+  }
+
+  _syncRoomProps(envId, entry) {
+    this._clearActiveProps();
+    if (!entry || !Array.isArray(entry.props) || entry.props.length === 0) {
+      this._propsGroup.visible = false;
+      return;
+    }
+    this._propsGroup.visible = !this._immersiveTheater;
+    const floorY = Number.isFinite(entry.floorY) ? entry.floorY : -1.35;
+
+    for (const prop of entry.props) {
+      const [px, py, pz] = prop.pos;
+      const mat = new THREE.ShaderMaterial({
+        glslVersion: THREE.GLSL3,
+        vertexShader: PROP_QUAD_VS,
+        fragmentShader: PROP_QUAD_FS,
+        uniforms: {
+          uPropTex: { value: null },
+          uOpacity: { value: 1.0 },
+        },
+        side: THREE.DoubleSide,
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+      });
+      const quadMesh = new THREE.Mesh(this._propUnitQuadGeom, mat);
+      quadMesh.position.set(px, py, pz);
+      quadMesh.scale.set(prop.widthM, prop.heightM, 1);
+      quadMesh.rotation.y = (prop.yawDeg * Math.PI) / 180;
+      quadMesh.renderOrder = -6;
+      quadMesh.visible = false; // Stay hidden until photorealistic RGBA PNG loads cleanly!
+
+      const shadowMesh = new THREE.Mesh(this._propShadowGeom, this._propShadowMat);
+      shadowMesh.position.set(px, floorY + 0.006, pz);
+      const sw = Math.max(0.28, prop.widthM * 0.72);
+      shadowMesh.scale.set(sw, 1, sw * 0.85);
+      shadowMesh.renderOrder = -7;
+      shadowMesh.visible = false;
+
+      this._propsGroup.add(shadowMesh, quadMesh);
+      const rec = { prop, mat, quadMesh, shadowMesh, loaded: false };
+      this._activePropEntries.push(rec);
+
+      const url = prop.url;
+      if (!url || typeof Image === 'undefined' || typeof document === 'undefined') continue;
+      const cached = this._propTexCache.get(url);
+      if (cached) {
+        if (cached.ready && cached.tex) {
+          mat.uniforms.uPropTex.value = cached.tex;
+          quadMesh.visible = true;
+          shadowMesh.visible = true;
+          rec.loaded = true;
+        }
+        continue;
+      }
+
+      const texEntry = { tex: null, ready: false, failed: false };
+      this._propTexCache.set(url, texEntry);
+      this._panoLoader.load(
+        url,
+        (tex) => {
+          if (this._disposed) {
+            tex.dispose();
+            return;
+          }
+          tex.generateMipmaps = true;
+          tex.minFilter = THREE.LinearMipmapLinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.anisotropy = this._maxAnisotropy;
+          tex.colorSpace = THREE.NoColorSpace;
+          tex.needsUpdate = true;
+          texEntry.tex = tex;
+          texEntry.ready = true;
+          this._disposables.push(tex);
+          if (this.envId === envId && this._activePropEntries.includes(rec)) {
+            mat.uniforms.uPropTex.value = tex;
+            quadMesh.visible = true;
+            shadowMesh.visible = true;
+            rec.loaded = true;
+          }
+          if (this._onAssetLoaded) this._onAssetLoaded(envId);
+        },
+        undefined,
+        () => {
+          texEntry.failed = true;
+        }
+      );
+    }
+  }
+
+  _applyRealRoomConfig(envId) {
+    const entry = this.getRoomManifestEntry(envId);
+    if (!entry) return;
+    this._panoSkyMesh.rotation.y = (entry.yawOffsetDeg * Math.PI) / 180;
+    this._panoMat.uniforms.uExposure.value = entry.exposure;
+    this._panoMat.uniforms.uFallbackTheme.value = entry.fallbackTheme;
+    // Full 6DoF room shells (cozy_pink_bedroom, seaside_villa_suite) write depth directly so foreground 3D meshes &
+    // spatial video subject depth-test cleanly; alpine_terrace/sky_lounge keep depthWrite=false so their 1:1
+    // architectural cedar deck / oak lounge overlays never Z-fight against the outer shell.
+    const hasProceduralDeck = envId === 'alpine_terrace' || envId === 'sky_lounge';
+    this._panoMat.depthWrite = !hasProceduralDeck;
+    this._ensureRoomDepthShell(envId, entry);
+    this._ensurePanoTexture(envId, entry.panoUrl);
+    this._syncRoomMeshes(envId, entry);
+    this._syncRoomProps(envId, entry);
+  }
+
+  _ensurePanoTexture(envId, explicitUrl = '') {
+    const entryCfg = this.getRoomManifestEntry(envId);
+    const url = explicitUrl || entryCfg?.panoUrl || '';
+    if (!url || typeof Image === 'undefined' || typeof document === 'undefined') {
+      if (this.envId === envId) this._panoMat.uniforms.uTexReady.value = 0;
+      return;
+    }
+    const cacheKey = `${envId}::${url}`;
+    const cached = this._panoCache.get(cacheKey);
     if (cached) {
       if (cached.ready && this.envId === envId) {
         this._panoMat.uniforms.uPanoTex.value = cached.tex;
         this._panoMat.uniforms.uTexReady.value = 1;
+        for (const rec of this._activeMeshEntries) {
+          if (rec?.mat?.uniforms?.uEnvErp) {
+            rec.mat.uniforms.uEnvErp.value = cached.tex;
+            rec.mat.uniforms.uHasEnv.value = 1.0;
+          }
+        }
       } else if (this.envId === envId) {
         this._panoMat.uniforms.uTexReady.value = 0;
       }
@@ -1304,7 +3416,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
 
     const entry = { tex: null, ready: false };
-    this._panoCache.set(envId, entry);
+    this._panoCache.set(cacheKey, entry);
     this._panoMat.uniforms.uTexReady.value = 0;
 
     this._panoLoader.load(
@@ -1324,12 +3436,18 @@ export class VisionSpatialEnvironment extends THREE.Group {
         if (this.envId === envId) {
           this._panoMat.uniforms.uPanoTex.value = tex;
           this._panoMat.uniforms.uTexReady.value = 1;
+          for (const rec of this._activeMeshEntries) {
+            if (rec?.mat?.uniforms?.uEnvErp) {
+              rec.mat.uniforms.uEnvErp.value = tex;
+              rec.mat.uniforms.uHasEnv.value = 1.0;
+            }
+          }
         }
         if (this._onAssetLoaded) this._onAssetLoaded(envId);
       },
       undefined,
       () => {
-        // Fallback gradient sky remains cleanly active on load failure
+        // Fallback sunlit room gradient remains cleanly active on load failure
       }
     );
   }
@@ -1916,18 +4034,33 @@ export class VisionSpatialEnvironment extends THREE.Group {
     return group;
   }
 
+  setImmersiveTheater(enabled) {
+    this._immersiveTheater = Boolean(enabled);
+    const isRealRoom = isReal6DofRoomId(this.envId);
+    if (this._roomMeshesGroup) {
+      this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater && this._activeMeshEntries.length > 0;
+    }
+    if (this._propsGroup) {
+      this._propsGroup.visible = isRealRoom && !this._immersiveTheater && this._activePropEntries.length > 0;
+    }
+    return this._immersiveTheater;
+  }
+
   setEnvironment(rawEnvId) {
     const id = normalizeSpatialEnvId(rawEnvId);
     this.envId = id;
 
     const isAlpine = id === 'alpine_terrace';
     const isSkyLounge = id === 'sky_lounge';
+    const isRealRoom = isReal6DofRoomId(id);
     const isCinema = id === 'vision_cinema';
     const isMountain = id === 'vision_mountain';
     const isCalib = id === 'calib_room';
     const isVoid = id === 'vision_void';
 
-    this._panoSkyMesh.visible = isAlpine || isSkyLounge;
+    this._panoSkyMesh.visible = isRealRoom;
+    this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater;
+    this._propsGroup.visible = isRealRoom && !this._immersiveTheater;
     this._alpineGroup.visible = isAlpine;
     this._skyLoungeGroup.visible = isSkyLounge;
     this._skyMesh.visible = isCinema || isMountain;
@@ -1936,19 +4069,14 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._loungeGroup.visible = isCinema;
     this._calibGroup.visible = isCalib;
 
-    if (isAlpine) {
-      // Align sunlit Alps peaks (u = 0.56) straight ahead (-Z) behind floating window
-      this._panoSkyMesh.rotation.y = (0.56 - 0.75) * Math.PI * 2;
-      this._panoMat.uniforms.uExposure.value = 0.98;
-      this._panoMat.uniforms.uFallbackTheme.value = 0;
-      this._ensurePanoTexture('alpine_terrace');
-    } else if (isSkyLounge) {
-      // Align mountain lake & golden clouds (u = 0.72) straight outside panoramic glass window
-      this._panoSkyMesh.rotation.y = (0.72 - 0.75) * Math.PI * 2;
-      this._panoMat.uniforms.uExposure.value = 0.96;
-      this._panoMat.uniforms.uFallbackTheme.value = 1;
-      this._ensurePanoTexture('sky_lounge');
-    } else if (isCinema) {
+    if (isRealRoom) {
+      this._applyRealRoomConfig(id);
+    } else {
+      this._clearActiveRoomMeshes();
+      this._clearActiveProps();
+    }
+
+    if (isCinema) {
       this._skyMat.uniforms.uTheme.value = 0;
       this._floorMat.uniforms.uTheme.value = 0;
       this._nearMtnMat.uniforms.uBaseColor.value.set(0.016, 0.022, 0.038);
@@ -1972,6 +4100,83 @@ export class VisionSpatialEnvironment extends THREE.Group {
     return id;
   }
 
+  setHdrLightingHarmony({
+    hdrActive,
+    edrPeak,
+    videoTint,
+    videoLuma,
+    userBright,
+    winCenterW,
+    scRgbOutput,
+  } = {}) {
+    const h = this._hdrHarmony;
+    if (hdrActive !== undefined) {
+      h.hdrActive = hdrActive ? 1.0 : 0.0;
+    }
+    const isHdr = h.hdrActive > 0.5;
+    if (edrPeak !== undefined || hdrActive !== undefined) {
+      const rawPeak = Number.isFinite(Number(edrPeak)) ? Number(edrPeak) : 1.0;
+      h.roomHdrPeak = isHdr
+        ? Math.max(1.0, Math.min(1.85, 1.0 + Math.max(0.0, rawPeak - 1.0) * 0.62))
+        : 1.0;
+    }
+    if (videoTint) {
+      const rx = Array.isArray(videoTint) ? Number(videoTint[0]) : Number(videoTint.x);
+      const gy = Array.isArray(videoTint) ? Number(videoTint[1]) : Number(videoTint.y);
+      const bz = Array.isArray(videoTint) ? Number(videoTint[2]) : Number(videoTint.z);
+      h.videoTint.set(
+        Number.isFinite(rx) ? Math.max(0.84, Math.min(1.18, rx)) : 1.0,
+        Number.isFinite(gy) ? Math.max(0.84, Math.min(1.18, gy)) : 1.0,
+        Number.isFinite(bz) ? Math.max(0.84, Math.min(1.18, bz)) : 1.0
+      );
+    }
+    if (videoLuma !== undefined && Number.isFinite(Number(videoLuma))) {
+      h.videoLuma = Math.max(0.06, Math.min(0.85, Number(videoLuma)));
+    }
+    if (userBright !== undefined && Number.isFinite(Number(userBright))) {
+      h.userBright = Math.max(-0.35, Math.min(0.35, Number(userBright)));
+    }
+    if (winCenterW) {
+      const wx = Array.isArray(winCenterW) ? Number(winCenterW[0]) : Number(winCenterW.x);
+      const wy = Array.isArray(winCenterW) ? Number(winCenterW[1]) : Number(winCenterW.y);
+      const wz = Array.isArray(winCenterW) ? Number(winCenterW[2]) : Number(winCenterW.z);
+      if (Number.isFinite(wx) && Number.isFinite(wy) && Number.isFinite(wz)) {
+        h.winCenterW.set(wx, wy, wz);
+      }
+    }
+    if (scRgbOutput !== undefined) {
+      h.scRgbOutput = scRgbOutput ? 1.0 : 0.0;
+    }
+
+    this._applyHdrHarmonyToMaterials();
+    return h;
+  }
+
+  _applyHdrHarmonyToMaterials() {
+    const h = this._hdrHarmony;
+    const pu = this._panoMat?.uniforms;
+    if (pu) {
+      pu.uHdrActive.value = h.hdrActive;
+      pu.uRoomHdrPeak.value = h.roomHdrPeak;
+      pu.uVideoTint.value.copy(h.videoTint);
+      pu.uVideoLuma.value = h.videoLuma;
+      pu.uUserBright.value = h.userBright;
+      pu.uWinCenterW.value.copy(h.winCenterW);
+      pu.uScRgbOutput.value = h.scRgbOutput;
+    }
+    for (let i = 0; i < this._activeMeshEntries.length; i++) {
+      const mu = this._activeMeshEntries[i]?.mat?.uniforms;
+      if (!mu) continue;
+      mu.uHdrActive.value = h.hdrActive;
+      mu.uRoomHdrPeak.value = h.roomHdrPeak;
+      mu.uVideoTint.value.copy(h.videoTint);
+      mu.uVideoLuma.value = h.videoLuma;
+      mu.uUserBright.value = h.userBright;
+      mu.uWinCenterW.value.copy(h.winCenterW);
+      mu.uScRgbOutput.value = h.scRgbOutput;
+    }
+  }
+
   updateGlowState(glowTexture, winCenterX, winCenterY, winCenterZ, winW, winH, glowStrength) {
     const u = this._floorMat.uniforms;
     u.uGlowTex.value = glowTexture;
@@ -1989,9 +4194,17 @@ export class VisionSpatialEnvironment extends THREE.Group {
   }
 
   dispose() {
+    this._disposed = true;
+    this._clearActiveRoomMeshes();
+    this._clearActiveProps();
     for (const d of this._disposables) {
       if (d && typeof d.dispose === 'function') d.dispose();
     }
     this._disposables.length = 0;
+    this._sm3dGeomCache.clear();
+    this._sm3dTexCache.clear();
+    this._propTexCache.clear();
+    this._panoCache.clear();
+    this._depthShellCache.clear();
   }
 }

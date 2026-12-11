@@ -14,6 +14,7 @@
  */
 import * as THREE from 'three';
 import { isMobilePerfTier, clampBufferDimensions } from './deviceTier.js';
+import { isReal6DofRoomId, normalizeSpatialEnvId, getDynamicRoomEntry } from './visionSpatialEnv.js';
 
 export function isFlagshipNative3dgsTier(tier) {
   if (!tier || typeof tier !== 'object') return false;
@@ -471,7 +472,9 @@ void main() {
 }
 `;
 
-const ENV_FLOOR_Y = Object.freeze({
+export const ENV_FLOOR_Y = Object.freeze({
+  cozy_pink_bedroom: -1.35,
+  seaside_villa_suite: -1.35,
   alpine_terrace: -1.35,
   sky_lounge: -1.35,
   vision_cinema: -1.08,
@@ -479,6 +482,18 @@ const ENV_FLOOR_Y = Object.freeze({
   calib_room: -0.55,
   vision_void: -1.08,
 });
+
+export function resolveBulletEnvFloorY(envId) {
+  const id = normalizeSpatialEnvId(envId);
+  if (Object.prototype.hasOwnProperty.call(ENV_FLOOR_Y, id)) {
+    return ENV_FLOOR_Y[id];
+  }
+  const dyn = getDynamicRoomEntry(id);
+  if (dyn && Number.isFinite(dyn.floorY)) {
+    return dyn.floorY;
+  }
+  return isReal6DofRoomId(id) ? -1.35 : -1.08;
+}
 
 export class BulletTime3dgsController {
   constructor(renderer, opts = {}) {
@@ -1150,7 +1165,8 @@ export class BulletTime3dgsController {
     const winHeightM = Number.isFinite(winMetrics?.heightM) ? winMetrics.heightM : 1.15;
     const winWidthM = Number.isFinite(winMetrics?.widthM) ? winMetrics.widthM : (winHeightM * 0.5625);
     const sub = this.moment.subject || null;
-    const isDaylight = envId === 'alpine_terrace' || envId === 'sky_lounge';
+    const isRealRoom = isReal6DofRoomId(envId);
+    const isDaylight = isRealRoom;
     this._lastDaylightMode = isDaylight ? 1.0 : 0.0;
 
     if (sub && Array.isArray(sub.centroid_gl)) {
@@ -1169,7 +1185,10 @@ export class BulletTime3dgsController {
       const isCloseOrLandscape = (winWidthM > winHeightM * 1.15)
         || (rawD / Math.max(rawH, rawW) < 0.24)
         || (Number(sub.z_core_median_m) > 0 && Number(sub.z_core_median_m) < 0.42);
-      const heightFill = isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84);
+      const groundPortraitInRealRoom = isRealRoom && this.placementMode === 'scene' && isPortraitSubject;
+      const heightFill = groundPortraitInRealRoom
+        ? 0.84
+        : (isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84));
       const widthFill = isCloseOrLandscape ? 0.86 : 0.88;
 
       const cx = Number(sub.centroid_gl[0]) || 0;
@@ -1209,12 +1228,16 @@ export class BulletTime3dgsController {
       const rawHalfH = (0.5 * srcH / fPx) * zCore;
 
       const envNearNudge = envId === 'alpine_terrace' ? -0.02 : 0.0;
-      const floorY = ENV_FLOOR_Y[envId] ?? -1.08;
+      const floorY = resolveBulletEnvFloorY(envId);
       const targetX = this.placementPose.offsetX;
       const targetZ = -(sceneWinDistM + envNearNudge + this.userDistOffsetM) + this.placementPose.offsetZ;
-      const baseAnchorY = isPortraitSubject
-        ? -0.02
-        : (envId === 'alpine_terrace' ? (isCloseOrLandscape ? 0.04 : 0.03) : 0.02);
+      const bottomLocalGlY = -(bMaxCvY - midCvY);
+      const bottomExtentM = Math.max(0.10, -bottomLocalGlY * effScale);
+      const baseAnchorY = groundPortraitInRealRoom
+        ? Math.max(-0.48, Math.min(0.0, floorY + bottomExtentM + 0.04))
+        : (isPortraitSubject
+          ? -0.02
+          : (envId === 'alpine_terrace' ? (isCloseOrLandscape ? 0.04 : 0.03) : 0.02));
       let anchorY = baseAnchorY + this.userYOffsetM + this.placementPose.offsetY;
       const isTilted = Math.abs(this.placementPose.pitchDeg) > 12 || Math.abs(this.placementPose.rollDeg) > 12;
       if (this.placementPose.offsetY < -0.05 || isTilted) {
@@ -1255,7 +1278,6 @@ export class BulletTime3dgsController {
       this._updateFullPortalBounds(effYawDeg, effPitchDeg, 0.0);
 
       if (this.placementMode === 'scene') {
-        const bottomLocalGlY = -(bMaxCvY - midCvY);
         const pedestalY = Math.max(floorY + 0.02, anchorY + bottomLocalGlY * effScale + 0.015);
         const subWidthWorldM = rawW * effScale;
         const plinthScaleX = Math.max(0.90 * this.userScale, (subWidthWorldM * 1.04) / 0.76);
@@ -1302,7 +1324,7 @@ export class BulletTime3dgsController {
       const portalHalfW = (0.5 * srcW / fPx) * zCore * 0.89;
       const portalHalfH = (0.5 * srcH / fPx) * zCore * 0.90;
 
-      const floorY = ENV_FLOOR_Y[envId] ?? -1.08;
+      const floorY = resolveBulletEnvFloorY(envId);
       const targetX = this.placementPose.offsetX;
       const targetZ = -(fullDistM + this.userDistOffsetM) + this.placementPose.offsetZ;
       let anchorY = (isLandscape ? 0.0 : -0.04) + this.userYOffsetM + this.placementPose.offsetY;
@@ -1633,7 +1655,7 @@ export class BulletTime3dgsController {
       portalHalfLocal: [this._portalHalfLocal.x, this._portalHalfLocal.y],
       portalFeatherFrac: 0.092,
       placementMode: this.placementMode,
-      floorY: ENV_FLOOR_Y[this._lastEnvId] ?? -1.08,
+      floorY: resolveBulletEnvFloorY(this._lastEnvId),
       shadowRadiusM: this._lastShadowRadiusM || 0.55,
       macroSharpen: Math.min(0.30, 0.12 + 0.18 * mCl),
     };

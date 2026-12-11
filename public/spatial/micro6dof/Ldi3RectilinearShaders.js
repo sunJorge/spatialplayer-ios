@@ -125,6 +125,7 @@ uniform float uBgPlaneZ;       // Active shot metric L0 background plane (z_bg_m
 uniform float uBgSepBoost;     // >=1.0: isotropic inter-layer depth gap boost when telephoto scaleSz < scaleS (zero 2D flatness!)
 uniform float uViewReliefAtten;// 1.0 inside sweet spot -> 0.0 at unsupported oblique angles (zero affine shear warping!)
 uniform float uInternalReliefAtten; // 1.0 front-on -> 0.0 at moderate side angles (eliminates snake chin / fat shoulder!)
+uniform float uObliqueCos;     // abs(dot(eyeDir, winNormal)): < 0.38 engages oblique anti-stripe relief clamp & gradient discard
 uniform float uPortalPlaneZ;   // Exact LDI-space depth plane sitting at z_local = 0 on the floating Vision window
 uniform float uFgReliefIso;    // >=1.0: restores isotropic sculpted L1 facial/body 3D relief when landscape scaleSz < scaleS
 uniform float uL1MaxDeltaZ;    // Anatomically bounded L1 surface relief around zFg -> zero oblique rubber stretching!
@@ -234,7 +235,10 @@ void main() {
   }
   float zRaw = clamp(uInvDepthScale / invD, 0.08, uMaxDepth);
   float z = zRaw;
-  float intAtten = clamp(uInternalReliefAtten, 0.0, 1.0);
+  // Oblique-angle anti-stripe parallax clamp: when grazing angle cosTheta < 0.38 (e.g. pitch -90° / yaw ±80°),
+  // smoothly damp depth relief so foreground/background depth jumps never stretch into striped ribbons!
+  float obliqueAtten = smoothstep(0.12, 0.38, clamp(uObliqueCos, 0.0, 1.0));
+  float intAtten = clamp(uInternalReliefAtten, 0.0, 1.0) * obliqueAtten;
   if (uOpaqueLayer == 1) {
     float edgeDistBg = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     float bgTaper = smoothstep(0.0, 0.085, edgeDistBg);
@@ -316,9 +320,10 @@ void main() {
 
   // Smooth Apple Vision out-of-cone relief relaxation: in 'flatten' mode both layers settle onto the floating
   // aperture plane; in 'window' mode only L0 relaxes toward just behind the deepest L1 point (uBgFlatZ).
-  float viewAtt = clamp(uOpaqueLayer == 1 ? uViewReliefAttenBg : uViewReliefAtten, 0.0, 1.0);
+  // Also couple obliqueAtten (cosTheta < 0.38) so grazing placements collapse depth jumps cleanly onto the plane.
+  float viewAtt = clamp(uOpaqueLayer == 1 ? uViewReliefAttenBg : uViewReliefAtten, 0.0, 1.0) * obliqueAtten;
   if (viewAtt < 0.9999 && uPortalPlaneZ > 0.05) {
-    float flatTarget = uOpaqueLayer == 1 ? max(uPortalPlaneZ + 0.005, uBgFlatZ) : uPortalPlaneZ;
+    float flatTarget = (uOpaqueLayer == 1 && obliqueAtten > 0.25) ? max(uPortalPlaneZ + 0.005, uBgFlatZ) : uPortalPlaneZ;
     z = mix(flatTarget, z, viewAtt);
   }
 
@@ -471,6 +476,27 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
   return ldi3LinearToSrgb(colSdr * (yOutSdr / yBase));
 }
 #endif
+
+// Skin-tone-safe linear chromatic adaptation harmonizing spatial video with the surrounding 6DoF room
+// (works identically in SDR [0..1] and extended scRGB >1.0; exact no-op when strength <= 0.001).
+vec3 ldi3ApplyRoomAmbientTint(vec3 rgb, vec3 roomTint, float strength) {
+  float s = clamp(strength, 0.0, 0.35);
+  if (s <= 0.001) return rgb;
+  vec3 safeTint = dot(roomTint, roomTint) < 0.01 ? vec3(1.0) : clamp(roomTint, vec3(0.80), vec3(1.25));
+  vec3 sgn = sign(rgb);
+  vec3 a = abs(rgb);
+  vec3 lin = sgn * mix(a / 12.92, pow(max((a + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), a));
+  vec3 adapt = mix(vec3(1.0), safeTint, s);
+  float yBefore = dot(max(lin, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+  vec3 linTint = lin * adapt;
+  float yAfter = dot(max(linTint, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+  if (yBefore > 1e-4 && yAfter > 1e-4) {
+    linTint *= clamp(yBefore / yAfter, 0.94, 1.06);
+  }
+  vec3 sgnOut = sign(linTint);
+  vec3 aOut = abs(linTint);
+  return sgnOut * mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
+}
 `;
 
 export const LDI3_RECT_FRAGMENT_SHADER = `
@@ -508,10 +534,13 @@ uniform int uMobileFastAA;      // 1 = fast 4-tap fringe AA for legacy mobile GP
 uniform float uDaylightMode;    // 1.0 = sunlit terrace/lounge, 0.0 = dark cinema/twilight
 uniform float uPortalEdgePolish;// 1.0 = Apple Vision spatial dimensional mist rim, 0.0 = raw flat cut (glass bezel / capture)
 uniform float uMacroSharpen;    // 0.0..0.40 subtle CAS-lite clarity boost so close-up eyes/skin stay razor sharp
+uniform float uObliqueCos;      // abs(dot(eyeDir, winNormal)): < 0.38 tightens oblique depth-gradient stripe discard
 uniform int uHdrMode;           // 0 = SDR passthrough, 1 = HLG BT.2020 -> EDR, 2 = SDR -> EDR iTMO
 uniform float uHdrEdrPeak;      // 1.0 = SDR display, 2.5..4.0 = Hardware EDR headroom multiplier
 uniform vec2 uHdrSceneRange;    // (sceneHi p96, sceneMid p50) linear luma anchors for scene-adaptive EDR
 uniform vec4 uHdrTuning;        // (brightness, contrast, shadowLift, peakStrength) live user tuning
+uniform vec3 uRoomAmbientTint;  // Room chromaticity tint [1,1,1] for spatial video <-> room color harmony
+uniform float uRoomAmbientStrength; // 0.0 capture/dark, 0.06 framed real room, 0.14 bg-removed real room
 
 in vec2 vUv;
 in float vDepth;
@@ -543,8 +572,28 @@ float sdSquirclePortal(vec2 p, vec2 b, float featherM) {
 }
 
 void main() {
+  // Compute screen-space depth gradient & oblique viewing cosine BEFORE any conditional discard (uniform 2x2 quad lanes!)
+  float dFwAll = fwidth(vDepth);
+  float uvFwAll = max(length(fwidth(vUv)), 1e-5);
+  float stretchSlopeAll = (dFwAll / uvFwAll) / max(vDepth, 0.30);
+  vec3 eyeLPre = uWinInvRot * (uEyeWorldPos - uWinCenterW);
+  vec3 fragLPre = uWinInvRot * (vWorldPos - uWinCenterW);
+  vec3 rayLPre = fragLPre - eyeLPre;
+  float fragCosTheta = abs(rayLPre.z) / max(length(rayLPre), 1e-4);
+  float effCosTheta = min(clamp(uObliqueCos, 0.0, 1.0), fragCosTheta);
+  float obliqueFactor = 1.0 - smoothstep(0.12, 0.38, effCosTheta);
+
   if (uEdgeSkirt == 0 && (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0)) discard;
   if (uPortalOpacity <= 0.002 && uDebugCoverage == 0) discard;
+
+  // Oblique-angle anti-stripe fragment depth-gradient discard (cosTheta < 0.38):
+  // Prevents steep tilted placements (-90° pitch / ±80° yaw) from stretching FG/BG depth transitions into striped ribbons.
+  if (uDebugCoverage == 0 && effCosTheta < 0.38) {
+    float stripeLimit = uOpaqueLayer == 1
+      ? mix(32.0, 6.5, obliqueFactor)
+      : (uSolidOpaquePass == 1 ? mix(24.0, 5.5, obliqueFactor) : mix(22.0, 4.5, obliqueFactor));
+    if (stretchSlopeAll > stripeLimit) discard;
+  }
 
   float fFr = 1.0;
   if (uDebugCoverage == 0 && uFrustumFeather > 0.001 && uVr180Mode == 0) {
@@ -570,9 +619,7 @@ void main() {
     } else {
       // Evaluate screen-space derivatives BEFORE any conditional branch or discard (uniform 2x2 quad lanes on mobile GPUs!)
       float aFw = fwidth(aRaw);
-      float dFw = fwidth(vDepth);
-      float uvFw = max(length(fwidth(vUv)), 1e-5);
-      float stretchSlope = (dFw / uvFw) / max(vDepth, 0.30);
+      float stretchSlope = stretchSlopeAll;
       a = aRaw;
 
       if (uDebugCoverage == 0) {
@@ -664,31 +711,36 @@ void main() {
   float edgeRimFactor = 0.0;
   vec2 portalLocalM = vec2(0.0);
   if (uDebugCoverage == 0 && uPortalFeatherOn == 1) {
-    // Intersect eye -> worldFragment ray with floating Vision aperture plane in rotated window-local space (zL = 0)
-    vec3 eyeL = uWinInvRot * (uEyeWorldPos - uWinCenterW);
-    vec3 fragL = uWinInvRot * (vWorldPos - uWinCenterW);
-    vec3 rayL = fragL - eyeL;
-    float denom = abs(rayL.z) > 1e-5 ? rayL.z : -1e-5;
-    float tHit = -eyeL.z / denom;
-    if (tHit <= 0.0) discard;
-    portalLocalM = eyeL.xy + rayL.xy * tHit;
-    float sdfRect = sdRoundRectPortal(portalLocalM, uWinHalfM, uWinCornerR);
-    // Exact bit-identical squircle portal formula shared with L0_EARLYZ shader (zero L1/L0 border mismatch!)
-    float sdf = uPortalEdgePolish > 0.5
-      ? mix(sdfRect, sdSquirclePortal(portalLocalM, uWinHalfM, uWinFeatherM), 0.65)
-      : sdfRect;
-    if (sdf >= 0.0008) discard;
-    if (uWinFeatherM > 0.001) {
-      float fRaw = clamp(-sdf / uWinFeatherM, 0.0, 1.0);
-      // C3 quintic Apple Vision Pro organic frameless spatial portal dissolve
-      float fC3 = fRaw * fRaw * fRaw * (fRaw * (fRaw * 6.0 - 15.0) + 10.0);
-      winMask = fC3;
-      // Built-in high-experience dimensional atmospheric mist rim right on the feathered shoulder
-      if (uPortalEdgePolish > 0.5) {
-        edgeRimFactor = smoothstep(0.04, 0.42, fRaw) * (1.0 - smoothstep(0.42, 0.96, fRaw));
+    // Intersect eye -> worldFragment ray with floating Vision aperture plane in rotated window-local space (zL = 0).
+    // If the viewer naturally passed through the glass plane (eyeL.z <= 0.02 inside the aperture), skip portal clip so
+    // close-up inspection stays seamless without bouncing or vanishing!
+    vec3 eyeL = eyeLPre;
+    vec3 fragL = fragLPre;
+    vec3 rayL = rayLPre;
+    bool passedThrough = (eyeL.z <= 0.02) && (abs(eyeL.x) <= uWinHalfM.x * 1.18) && (abs(eyeL.y) <= uWinHalfM.y * 1.18);
+    if (!passedThrough) {
+      float denom = abs(rayL.z) > 1e-5 ? rayL.z : -1e-5;
+      float tHit = -eyeL.z / denom;
+      if (tHit <= 0.0) discard;
+      portalLocalM = eyeL.xy + rayL.xy * tHit;
+      float sdfRect = sdRoundRectPortal(portalLocalM, uWinHalfM, uWinCornerR);
+      // Exact bit-identical squircle portal formula shared with L0_EARLYZ shader (zero L1/L0 border mismatch!)
+      float sdf = uPortalEdgePolish > 0.5
+        ? mix(sdfRect, sdSquirclePortal(portalLocalM, uWinHalfM, uWinFeatherM), 0.65)
+        : sdfRect;
+      if (sdf >= 0.0008) discard;
+      if (uWinFeatherM > 0.001) {
+        float fRaw = clamp(-sdf / uWinFeatherM, 0.0, 1.0);
+        // C3 quintic Apple Vision Pro organic frameless spatial portal dissolve
+        float fC3 = fRaw * fRaw * fRaw * (fRaw * (fRaw * 6.0 - 15.0) + 10.0);
+        winMask = fC3;
+        // Built-in high-experience dimensional atmospheric mist rim right on the feathered shoulder
+        if (uPortalEdgePolish > 0.5) {
+          edgeRimFactor = smoothstep(0.04, 0.42, fRaw) * (1.0 - smoothstep(0.42, 0.96, fRaw));
+        }
       }
+      if (winMask <= 0.003) discard;
     }
-    if (winMask <= 0.003) discard;
   } else if (uVr180Mode == 1 && uVr180ZWin > 0.05) {
     float vzNeg = max(-vPosView.z, 1e-4);
     float zwCam = max(uVr180ZWin + uCamPos.z, 0.05);
@@ -745,6 +797,7 @@ void main() {
 #ifdef LDI3_ENABLE_HDR
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
+  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {
@@ -829,10 +882,13 @@ uniform int uMobileFastAA;
 uniform float uDaylightMode;
 uniform float uPortalEdgePolish;
 uniform float uMacroSharpen;
+uniform float uObliqueCos;
 uniform int uHdrMode;
 uniform float uHdrEdrPeak;
 uniform vec2 uHdrSceneRange;
 uniform vec4 uHdrTuning;
+uniform vec3 uRoomAmbientTint;
+uniform float uRoomAmbientStrength;
 
 in vec2 vUv;
 in float vDepth;
@@ -862,6 +918,15 @@ float sdSquirclePortal(vec2 p, vec2 b) {
 }
 
 void main() {
+  float dFwL0 = fwidth(vDepth);
+  float uvFwL0 = max(length(fwidth(vUv)), 1e-5);
+  float stretchSlopeL0 = (dFwL0 / uvFwL0) / max(vDepth, 0.30);
+  vec3 eyeL = uWinInvRot * (uEyeWorldPos - uWinCenterW);
+  vec3 fragL = uWinInvRot * (vWorldPos - uWinCenterW);
+  vec3 rayL = fragL - eyeL;
+  float fragCosTheta = abs(rayL.z) / max(length(rayL), 1e-4);
+  float effCosTheta = min(clamp(uObliqueCos, 0.0, 1.0), fragCosTheta);
+
   if (uDebugCoverage == 1) {
     outColor = vec4(1.0);
     return;
@@ -872,38 +937,48 @@ void main() {
   }
 
   float winMask = 1.0;
-  float edgeRimFactor = 0.0;
-  vec2 portalLocalM = vec2(0.0);
-  if (uPortalFeatherOn == 1) {
-    vec3 eyeL = uWinInvRot * (uEyeWorldPos - uWinCenterW);
-    vec3 fragL = uWinInvRot * (vWorldPos - uWinCenterW);
-    vec3 rayL = fragL - eyeL;
-    float denom = abs(rayL.z) > 1e-5 ? rayL.z : -1e-5;
-    float tHit = -eyeL.z / denom;
-    if (tHit <= 0.0) {
-      outColor = vec4(0.0);
-      return;
-    }
-    portalLocalM = eyeL.xy + rayL.xy * tHit;
-    float sdfRect = sdRoundRectPortal(portalLocalM, uWinHalfM, uWinCornerR);
-    float sdf = uPortalEdgePolish > 0.5
-      ? mix(sdfRect, sdSquirclePortal(portalLocalM, uWinHalfM), 0.65)
-      : sdfRect;
-    if (sdf >= 0.0008) {
-      outColor = vec4(0.0);
-      return;
-    }
-    if (uWinFeatherM > 0.001) {
-      float fRaw = clamp(-sdf / uWinFeatherM, 0.0, 1.0);
-      float fC3 = fRaw * fRaw * fRaw * (fRaw * (fRaw * 6.0 - 15.0) + 10.0);
-      winMask = fC3;
-      if (uPortalEdgePolish > 0.5) {
-        edgeRimFactor = smoothstep(0.04, 0.42, fRaw) * (1.0 - smoothstep(0.42, 0.96, fRaw));
-      }
-    }
+  if (effCosTheta < 0.38) {
+    float obliqueFactor = 1.0 - smoothstep(0.12, 0.38, effCosTheta);
+    float slopeHi = mix(32.0, 6.5, obliqueFactor);
+    float slopeLo = slopeHi * 0.65;
+    winMask *= 1.0 - smoothstep(slopeLo, slopeHi, stretchSlopeL0);
     if (winMask <= 0.003) {
       outColor = vec4(0.0);
       return;
+    }
+  }
+  float edgeRimFactor = 0.0;
+  vec2 portalLocalM = vec2(0.0);
+  if (uPortalFeatherOn == 1) {
+    bool passedThrough = (eyeL.z <= 0.02) && (abs(eyeL.x) <= uWinHalfM.x * 1.18) && (abs(eyeL.y) <= uWinHalfM.y * 1.18);
+    if (!passedThrough) {
+      float denom = abs(rayL.z) > 1e-5 ? rayL.z : -1e-5;
+      float tHit = -eyeL.z / denom;
+      if (tHit <= 0.0) {
+        outColor = vec4(0.0);
+        return;
+      }
+      portalLocalM = eyeL.xy + rayL.xy * tHit;
+      float sdfRect = sdRoundRectPortal(portalLocalM, uWinHalfM, uWinCornerR);
+      float sdf = uPortalEdgePolish > 0.5
+        ? mix(sdfRect, sdSquirclePortal(portalLocalM, uWinHalfM), 0.65)
+        : sdfRect;
+      if (sdf >= 0.0008) {
+        outColor = vec4(0.0);
+        return;
+      }
+      if (uWinFeatherM > 0.001) {
+        float fRaw = clamp(-sdf / uWinFeatherM, 0.0, 1.0);
+        float fC3 = fRaw * fRaw * fRaw * (fRaw * (fRaw * 6.0 - 15.0) + 10.0);
+        winMask *= fC3;
+        if (uPortalEdgePolish > 0.5) {
+          edgeRimFactor = smoothstep(0.04, 0.42, fRaw) * (1.0 - smoothstep(0.42, 0.96, fRaw));
+        }
+      }
+      if (winMask <= 0.003) {
+        outColor = vec4(0.0);
+        return;
+      }
     }
   } else if (uVr180Mode == 1 && uVr180ZWin > 0.05) {
     float vzNeg = max(-vPosView.z, 1e-4);
@@ -946,6 +1021,7 @@ void main() {
 #ifdef LDI3_ENABLE_HDR
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
+  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {

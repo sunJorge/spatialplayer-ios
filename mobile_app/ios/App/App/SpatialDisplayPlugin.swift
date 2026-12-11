@@ -35,6 +35,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "configureNativePlayer", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setPlaybackState", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setViewConfig", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setVrOverlayQuads", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "resetTracking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "captureEvalFrame", returnType: CAPPluginReturnPromise)
     ]
@@ -67,6 +68,40 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         metalView.onGazeAction = { [weak self] action in
             self?.notifyListeners("nativeGazeAction", data: action)
+        }
+        let proxySt = remoteProxy.currentStatus()
+        if proxySt.configured {
+            metalView.setRemoteAssetBaseUrls([proxySt.proxyBaseUrl, proxySt.remoteOrigin])
+        }
+    }
+
+    private func syncRemoteAssetBaseUrlsOnMain(metalView: SpatialHdrMetalView, extraMediaUrls: [String] = []) {
+        var bases: [String] = []
+        let proxySt = remoteProxy.currentStatus()
+        if proxySt.configured {
+            if !proxySt.proxyBaseUrl.isEmpty { bases.append(proxySt.proxyBaseUrl) }
+            if !proxySt.remoteOrigin.isEmpty { bases.append(proxySt.remoteOrigin) }
+        }
+        for raw in extraMediaUrls {
+            guard !raw.isEmpty,
+                  let comps = URLComponents(string: raw),
+                  let scheme = comps.scheme?.lowercased(),
+                  (scheme == "http" || scheme == "https"),
+                  let host = comps.host, !host.isEmpty else { continue }
+            let hostPart = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+            let portPart = comps.port.map { ":\($0)" } ?? ""
+            bases.append("\(scheme)://\(hostPart)\(portPart)")
+        }
+        if let wvUrl = bridge?.webView?.url,
+           let scheme = wvUrl.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           let host = wvUrl.host, !host.isEmpty {
+            let hostPart = (host.contains(":") && !host.hasPrefix("[")) ? "[\(host)]" : host
+            let portPart = wvUrl.port.map { ":\($0)" } ?? ""
+            bases.append("\(scheme)://\(hostPart)\(portPart)")
+        }
+        if !bases.isEmpty {
+            metalView.setRemoteAssetBaseUrls(bases)
         }
     }
 
@@ -639,6 +674,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let seekSec = call.getDouble("seekSec")
         let muted = call.getBool("muted")
         let volume = call.getFloat("volume")
+        let playbackRate = call.getFloat("playbackRate")
 
         DispatchQueue.main.async { [weak self] in
             guard let vc = self?.bridge?.viewController as? SpatialBridgeViewController,
@@ -649,8 +685,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             if let st = stateObj {
                 metalView.updateFrameState(st)
             }
-            if playing != nil || seekSec != nil || muted != nil || volume != nil {
-                metalView.updatePlayback(playing: playing, seekSec: seekSec, muted: muted, volume: volume)
+            if playing != nil || seekSec != nil || muted != nil || volume != nil || playbackRate != nil {
+                metalView.updatePlayback(playing: playing, seekSec: seekSec, muted: muted, volume: volume, playbackRate: playbackRate)
             }
             call.resolve(["ok": true])
         }
@@ -713,7 +749,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "supportsNative3dgs": metalReady,
                 "supportsNativeSbs": metalReady,
                 "supportsNative6dof": ARWorldTrackingConfiguration.isSupported,
-                "supportsFrameCapture": metalReady
+                "supportsFrameCapture": metalReady,
+                "supportsNativeVrOverlay": metalReady
             ])
         }
     }
@@ -784,6 +821,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let muted = call.getBool("muted", false)
         let rawVolume = call.getFloat("volume", 1.0)
         let volume = rawVolume.isFinite ? min(max(rawVolume, 0.0), 1.0) : 1.0
+        let playbackRate = call.getFloat("playbackRate")
+        let videoBgRemoved = call.getBool("videoBgRemoved")
         let trackingEnabled = call.getBool("trackingEnabled", true)
 
         DispatchQueue.main.async { [weak self] in
@@ -801,6 +840,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.boundMetalView = metalView
                 }
             }
+            self.syncRemoteAssetBaseUrlsOnMain(metalView: metalView, extraMediaUrls: [videoUrl, hdrVideoUrl, spzUrl])
 
             self.splatLoadGeneration &+= 1
             let myGen = self.splatLoadGeneration
@@ -860,7 +900,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     playing: playing,
                     currentTimeSec: startSec,
                     muted: muted,
-                    volume: volume
+                    volume: volume,
+                    playbackRate: playbackRate,
+                    videoBgRemoved: videoBgRemoved
                 )
                 call.resolve([
                     "ok": true,
@@ -868,6 +910,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     "activeBackend": metalView.activeBackendName(),
                     "usingNativeRenderer": metalView.isActiveNow(),
                     "playing": playing,
+                    "playbackRate": Double(metalView.currentPlaybackRate()),
                     "currentTimeSec": effectiveTime,
                     "duration": metalView.currentDurationSec()
                 ])
@@ -1007,6 +1050,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let loop = call.getBool("loop")
         let muted = call.getBool("muted")
         let volume = call.getFloat("volume")
+        let playbackRate = call.getFloat("playbackRate")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1020,9 +1064,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 seekSec: seekSec,
                 loop: loop,
                 muted: muted,
-                volume: volume
+                volume: volume,
+                playbackRate: playbackRate
             )
-            call.resolve(["ok": true])
+            call.resolve([
+                "ok": true,
+                "playbackRate": Double(metalView.currentPlaybackRate())
+            ])
         }
     }
 
@@ -1044,6 +1092,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let fovDeg = call.getFloat("fovDeg")
         let lockHalfScreen = call.getBool("lockHalfScreen")
         let immersiveTheater = call.getBool("immersiveTheater")
+        let videoBgRemoved = call.getBool("videoBgRemoved")
         let manualHeadPose = call.getObject("manualHeadPose")
         let manualOffset = call.getObject("manualOffset")
         let replayPoseSample = call.getObject("replayPoseSample")
@@ -1092,11 +1141,37 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 bulletYawDeg: bulletYawDeg,
                 bulletScale: bulletScale,
                 bulletYOffsetM: bulletYOffsetM,
-                bulletOrbitActive: bulletOrbitActive
+                bulletOrbitActive: bulletOrbitActive,
+                videoBgRemoved: videoBgRemoved
             )
             call.resolve([
                 "ok": true,
                 "poseState": metalView.currentPoseStateSnapshot()
+            ])
+        }
+    }
+
+    @objc func setVrOverlayQuads(_ call: CAPPluginCall) {
+        let enabled: Bool
+        if let e = call.getBool("enabled") {
+            enabled = e
+        } else {
+            enabled = call.getBool("active", false)
+        }
+        let rawSurfaces = call.getArray("surfaces") ?? call.getArray("quads") ?? []
+        let surfaces = rawSurfaces.compactMap { $0 as? [String: Any] }
+        let reticle = call.getObject("reticle")
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false, "active": false])
+                return
+            }
+            metalView.updateVrOverlayQuads(enabled: enabled, surfaces: surfaces, reticle: reticle)
+            call.resolve([
+                "ok": true,
+                "active": enabled
             ])
         }
     }
@@ -1252,22 +1327,28 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
 
+            let proxyBaseUrl = "http://127.0.0.1:\(port)"
             let payload: [String: Any] = [
                 "ok": true,
-                "proxyBaseUrl": "http://127.0.0.1:\(port)",
+                "proxyBaseUrl": proxyBaseUrl,
                 "proxyPort": Int(port),
                 "remoteOrigin": remoteOrigin,
                 "hasToken": !token.isEmpty,
                 "isRemote": isRemote
             ]
 
-            guard let cookie = authCookie else {
-                call.resolve(payload)
-                return
-            }
-
-            DispatchQueue.main.async {
-                WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) {
+            DispatchQueue.main.async { [weak self] in
+                if let self = self {
+                    let vc = self.bridge?.viewController as? SpatialBridgeViewController
+                    if let metalView = vc?.hdrMetalView ?? self.boundMetalView {
+                        metalView.setRemoteAssetBaseUrls([proxyBaseUrl, remoteOrigin])
+                    }
+                }
+                if let cookie = authCookie {
+                    WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie) {
+                        call.resolve(payload)
+                    }
+                } else {
                     call.resolve(payload)
                 }
             }

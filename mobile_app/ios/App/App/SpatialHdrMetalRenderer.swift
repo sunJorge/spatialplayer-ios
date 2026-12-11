@@ -800,7 +800,41 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var viewAttenParams: SIMD4<Float>// (viewReliefAtten, viewReliefAttenBg, internalReliefAtten, portalPlaneZ)
         var bgExpandParams: SIMD4<Float> // (bgDepthExpand, bgSepBoost, bgFlatZ, depthAnchorZ)
         var portalFlags: SIMD4<Float>    // (usePortalStencil, portalEdgePolish, frustumFeather, portalOpacity)
-        var extraFlags: SIMD4<Float>     // (isFullRange, isBgra8Out, renderDither, 0)
+        var extraFlags: SIMD4<Float>     // (isFullRange, isBgra8Out, renderDither, v2TightPortal)
+        var obliqueParams: SIMD4<Float>  // (absCosTheta, videoBgRemoved, 0, 0)
+        var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
+    }
+
+    private struct RoomShellUniforms {
+        var viewProj: simd_float4x4
+        var winInvMat: simd_float4x4
+        var portalParams: SIMD4<Float>     // (winHalfW, winHalfH, winCornerR, winFeatherM)
+        var eyeWorldAndFloor: SIMD4<Float> // (eyeW.x, eyeW.y, eyeW.z, floorY)
+        var modeFlags: SIMD4<Float>        // (daylightMode, envKind, hasPanoTex, isBgra8Out)
+        var panoParams: SIMD4<Float>       // (exposure, drawRim, boxFrameBoost, 0)
+        var hdrHarmony0: SIMD4<Float>      // (roomHdrPeak, hdrActive, videoLuma, userBright)
+        var hdrHarmony1: SIMD4<Float>      // (videoTint.x, videoTint.y, videoTint.z, 0)
+        var winCenterAndBounce: SIMD4<Float> // (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
+    }
+
+    private struct RoomMeshUniforms {
+        var mvp: simd_float4x4
+        var modelMat: simd_float4x4
+        var camPosAndMaxMip: SIMD4<Float>   // (eyeW.x, eyeW.y, eyeW.z, maxMip)
+        var lightParams: SIMD4<Float>       // (exposure, sdrWhite, isBgra8Out, envCenterOffset)
+        var pbrFlags: SIMD4<Float>          // (hasAlbedo, hasNormal, hasOrm, hasEnv)
+        var keyDirAndUnused: SIMD4<Float>   // (keyDir.x, keyDir.y, keyDir.z, 0)
+        var keyColorAndUnused: SIMD4<Float> // (keyColor.r, keyColor.g, keyColor.b, 0)
+        var hdrHarmony0: SIMD4<Float>       // (roomHdrPeak, hdrActive, videoLuma, userBright)
+        var hdrHarmony1: SIMD4<Float>       // (videoTint.x, videoTint.y, videoTint.z, 0)
+        var winCenterAndBounce: SIMD4<Float>// (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
+    }
+
+    private struct WorldQuadUniforms {
+        var viewProj: simd_float4x4
+        var modelMat: simd_float4x4
+        var params0: SIMD4<Float>          // Prop: (exposure, alpha, isBgra8Out, 0) | Shadow: (shadowAlpha, ringAlpha, daylight, isBgra8Out) | VrQuad: (alpha, isBgra8Out, 0, 0) | Reticle: (alpha, progress, warn, isBgra8Out)
+        var params1: SIMD4<Float>          // Reserved / extra params
     }
 
     private struct DistortUniforms {
@@ -814,7 +848,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var portalParams: SIMD4<Float>   // (winHalfW, winHalfH, winCornerR, winFeatherM)
         var modeFlags: SIMD4<Float>      // (daylightMode, envKind, hasPanoTex, isBgra8Out)
         var eyeWorldAndFloor: SIMD4<Float> // (eyeW.x, eyeW.y, eyeW.z, floorY)
-        var panoParams: SIMD4<Float>     // (uCenterOffset, exposure, drawRim, 0)
+        var panoParams: SIMD4<Float>     // (uCenterOffset, exposure, drawRim, boxFrameBoost)
+        var hdrHarmony0: SIMD4<Float>    // (roomHdrPeak, hdrActive, videoLuma, userBright)
+        var hdrHarmony1: SIMD4<Float>    // (videoTint.x, videoTint.y, videoTint.z, 0)
+        var winCenterAndBounce: SIMD4<Float> // (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
     }
 
     private struct GazeHudUniforms {
@@ -881,6 +918,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var anchorAndShadow: SIMD4<Float>  // (anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
         var panoParams: SIMD4<Float>     // (uCenterOffset, exposure, isBgra8Out, portalFeatherFrac)
         var portalBounds: SIMD4<Float>   // (portalCenterX, portalCenterY, portalHalfW, portalHalfH) in anchor local space
+        var extraFlags: SIMD4<Float>     // (externalBackdrop, 0, 0, 0)
+        var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
     }
 
     private struct FrustumWallUniforms {
@@ -921,6 +960,72 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 bgExpandParams;
         float4 portalFlags;
         float4 extraFlags;
+        float4 obliqueParams;
+        float4 roomAmbientTint;
+    };
+
+    struct RoomShellVertex {
+        float4 pos;
+        float4 uvPad;
+    };
+
+    struct RoomShellUniforms {
+        float4x4 viewProj;
+        float4x4 winInvMat;
+        float4 portalParams;
+        float4 eyeWorldAndFloor;
+        float4 modeFlags;
+        float4 panoParams;
+        float4 hdrHarmony0;
+        float4 hdrHarmony1;
+        float4 winCenterAndBounce;
+    };
+
+    struct WorldQuadUniforms {
+        float4x4 viewProj;
+        float4x4 modelMat;
+        float4 params0;
+        float4 params1;
+    };
+
+    struct RoomShellVsOut {
+        float4 position [[position]];
+        float2 uv;
+        float3 worldPos;
+    };
+
+    struct RoomMeshVertex {
+        packed_float3 pos;
+        packed_float3 normal;
+        packed_float2 uv;
+        packed_float4 tangent;
+    };
+
+    struct RoomMeshUniforms {
+        float4x4 mvp;
+        float4x4 modelMat;
+        float4 camPosAndMaxMip;
+        float4 lightParams;
+        float4 pbrFlags;
+        float4 keyDirAndUnused;
+        float4 keyColorAndUnused;
+        float4 hdrHarmony0;
+        float4 hdrHarmony1;
+        float4 winCenterAndBounce;
+    };
+
+    struct RoomMeshVsOut {
+        float4 position [[position]];
+        float3 worldPos;
+        float3 worldNormal;
+        float3 worldTangent;
+        float tangentW;
+        float2 uv;
+    };
+
+    struct WorldQuadVsOut {
+        float4 position [[position]];
+        float2 uv;
     };
 
     struct DistortUniforms {
@@ -935,6 +1040,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 modeFlags;
         float4 eyeWorldAndFloor;
         float4 panoParams;
+        float4 hdrHarmony0;
+        float4 hdrHarmony1;
+        float4 winCenterAndBounce;
     };
 
     struct GazeHudUniforms {
@@ -1348,9 +1456,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         float viewAtt = isOpaque ? viewReliefAttenBg : viewReliefAtten;
-        if (viewAtt < 0.9999f && portalPlaneZ > 0.05f) {
+        float absCos = clamp(u.obliqueParams.x, 0.05f, 1.0f);
+        if (portalPlaneZ > 0.05f) {
             float flatTarget = isOpaque ? max(portalPlaneZ + 0.005f, bgFlatZ) : portalPlaneZ;
-            z = mix(flatTarget, z, viewAtt);
+            // Oblique grazing depth-cliff guard: damp sharp depth discontinuities & bound relief excursion
+            // at steep tilt/yaw angles (pitch=-90 deg, yaw=+-65 deg) so triangles never smear into long stripes.
+            float obliqueFactor = 1.0f - smoothstep(0.18f, 0.72f, absCos);
+            if (obliqueFactor > 0.001f) {
+                float grazingCliff = smoothstep(0.0055f, 0.024f, dSlope) * obliqueFactor;
+                z = mix(z, flatTarget, grazingCliff * 0.88f);
+            }
+            if (viewAtt < 0.9999f) {
+                z = mix(flatTarget, z, viewAtt);
+            }
+            if (obliqueFactor > 0.001f) {
+                float maxObliqueDz = isOpaque
+                    ? mix(0.018f, max(l0MaxDeltaZ, 0.45f), viewAtt)
+                    : mix(0.016f, max(l1MaxDeltaZ, 0.24f), viewAtt);
+                z = clamp(z, max(0.16f, flatTarget - maxObliqueDz), min(maxDepth, flatTarget + maxObliqueDz));
+            }
         }
 
         // Exact pinhole unprojection matching Ldi3RectilinearShaders.js
@@ -1502,8 +1626,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float edrPeak,
         float sceneHiIn,
         float sceneMidIn,
-        float4 hdrTuning
+        float4 hdrTuning,
+        float4 roomAmbientTint
     ) {
+        float roomStrength = clamp(roomAmbientTint.w, 0.0f, 0.25f);
+        float3 roomTint = (roomStrength > 0.001f)
+            ? mix(float3(1.0f), clamp(roomAmbientTint.xyz, float3(0.90f), float3(1.10f)), roomStrength)
+            : float3(1.0f);
         float3 linP3;
         if (isHlgBt2020) {
             float3 c = clamp(rgb, 0.0f, 1.0f);
@@ -1524,8 +1653,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 -0.06529745f * lin2020.r + 1.07578792f * lin2020.g - 0.01049047f * lin2020.b,
                  0.00282179f * lin2020.r - 0.01959849f * lin2020.g + 1.01677671f * lin2020.b
             ));
+            linP3 *= roomTint;
         } else {
-            float3 lin7 = srgbToLinear(rgb);
+            float3 lin7 = srgbToLinear(rgb) * roomTint;
             linP3 = linearRec709ToDisplayP3(lin7);
         }
         return gradeLinearDisplayP3Edr(linP3, edrPeak, sceneHiIn, sceneMidIn, hdrTuning, isHlgBt2020);
@@ -1579,9 +1709,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float2 aUvGl = clamp(u.alphaRect.xy + uv01 * u.alphaRect.zw, aMinGl, aMaxGl);
         float aRaw = (layerPass >= 1) ? decodeLimitedLuma(yTex.sample(linSamp, glToMetalUv(aUvGl)).r, is10Bit, isFullRange) : 1.0f;
         float aFw = (layerPass == 2) ? fwidth(aRaw) : 0.0f;
-        float dFw = (layerPass == 2) ? fwidth(in.depth) : 0.0f;
-        float uvFw = (layerPass == 2) ? max(length(fwidth(in.uv)), 1e-5f) : 1.0f;
-        float stretchSlope = (layerPass == 2) ? ((dFw / uvFw) / max(in.depth, 0.30f)) : 0.0f;
+        float dFw = fwidth(in.depth);
+        float uvFw = max(length(fwidth(in.uv)), 1e-5f);
+        float absCos = clamp(u.obliqueParams.x, 0.05f, 1.0f);
+        bool videoBgRemoved = u.obliqueParams.y > 0.5f;
+        float obliqueInvCos = 1.0f / max(absCos, 0.22f);
+        float stretchSlope = (dFw / uvFw) / max(in.depth, 0.30f);
+        float obliqueDepthJump = (dFw * obliqueInvCos) / max(in.depth, 0.30f);
 
         if (u.portalFlags.w <= 0.002f) {
             discard_fragment();
@@ -1642,9 +1776,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float alpha = 1.0f;
         float2 fringeTang = float2(0.0f);
         float fringeRgbAaW = 0.0f;
+        float2 inwardGrad = float2(0.0f);
+        float inwardDecontamW = 0.0f;
         if (layerPass == 1) {
             // L1_solid pass: alpha >= 0.965 writes depth FIRST so protruding face/hand occludes far regions
             if (aRaw < 0.965f || fFr < 0.965f) {
+                discard_fragment();
+            }
+            if (absCos < 0.72f && obliqueDepthJump > 0.24f && stretchSlope > 20.0f) {
                 discard_fragment();
             }
             alpha = 1.0f;
@@ -1654,7 +1793,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 discard_fragment();
             }
             float a = aRaw;
-            if (aRaw < 0.97f && (aRaw < 0.18f || aFw > 0.0005f)) {
+            if (aRaw < 0.97f && (aRaw < 0.18f || aFw > 0.0005f || videoBgRemoved)) {
                 float aL = sampleAlphaGl(yTex, linSamp, aUvGl + float2(-texStep.x,  0.0f),      aMinGl, aMaxGl, is10Bit, isFullRange);
                 float aR = sampleAlphaGl(yTex, linSamp, aUvGl + float2( texStep.x,  0.0f),      aMinGl, aMaxGl, is10Bit, isFullRange);
                 float aU = sampleAlphaGl(yTex, linSamp, aUvGl + float2( 0.0f,       texStep.y), aMinGl, aMaxGl, is10Bit, isFullRange);
@@ -1679,7 +1818,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
 
                 a = aClean;
-                if (aRaw > 0.08f && aFw > 0.0005f) {
+                if ((aRaw > 0.08f && aFw > 0.0005f) || (videoBgRemoved && aRaw > 0.020f && aRaw < 0.92f)) {
                     float aaZone = smoothstep(0.08f, 0.16f, aRaw);
                     float aTL = sampleAlphaGl(yTex, linSamp, aUvGl + float2(-texStep.x,  texStep.y), aMinGl, aMaxGl, is10Bit, isFullRange);
                     float aTR = sampleAlphaGl(yTex, linSamp, aUvGl + float2( texStep.x,  texStep.y), aMinGl, aMaxGl, is10Bit, isFullRange);
@@ -1699,15 +1838,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         a = mix(a, isoMix, aaW);
                         fringeTang = tang;
                         fringeRgbAaW = smoothstep(0.24f, 1.10f, gLen) * aaZone * (1.0f - smoothstep(0.86f, 0.96f, aRaw)) * 0.24f;
+                        if (videoBgRemoved) {
+                            inwardGrad = float2(gx, gy) / gLen;
+                            inwardDecontamW = smoothstep(0.88f, 0.14f, aRaw) * smoothstep(0.15f, 0.65f, gLen) * 0.72f;
+                        }
                     } else {
                         a = mix(a, avg9, aaW * 0.6f);
                     }
                 }
             }
-            if (stretchSlope > 26.0f) {
-                a *= 1.0f - smoothstep(26.0f, 68.0f, stretchSlope) * (1.0f - smoothstep(0.65f, 0.94f, aRaw));
+            float effStretch = stretchSlope * mix(1.0f, obliqueInvCos, 1.0f - smoothstep(0.22f, 0.72f, absCos));
+            if (effStretch > 22.0f) {
+                a *= 1.0f - smoothstep(22.0f, 58.0f, effStretch) * (1.0f - smoothstep(0.65f, 0.94f, aRaw));
             }
-            if (a <= 0.012f || (aRaw >= 0.965f && fFr >= 0.965f)) {
+            if (absCos < 0.72f && obliqueDepthJump > 0.18f) {
+                a *= 1.0f - smoothstep(0.18f, 0.42f, obliqueDepthJump);
+            }
+            float minKeepA = videoBgRemoved ? 0.020f : 0.012f;
+            if (a <= minKeepA || (aRaw >= 0.965f && fFr >= 0.965f)) {
                 discard_fragment();
             }
             alpha = a * fFr;
@@ -1718,6 +1866,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float2 rgbUvGl = clamp(u.rgbRect.xy + uv01 * u.rgbRect.zw, rMinGl, rMaxGl);
         bool isHlg = u.layerFlags.y > 0.5f;
         float3 rgb = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(rgbUvGl), isHlg, is10Bit, isFullRange);
+        if (inwardDecontamW > 0.005f) {
+            float2 inUv = clamp(rgbUvGl + inwardGrad * texStep * 1.55f, rMinGl, rMaxGl);
+            float3 rgbIn = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(inUv), isHlg, is10Bit, isFullRange);
+            rgb = mix(rgb, rgbIn, inwardDecontamW);
+        }
         if (fringeRgbAaW > 0.005f) {
             float2 rtUvA = clamp(rgbUvGl + fringeTang * texStep * 1.15f, rMinGl, rMaxGl);
             float2 rtUvB = clamp(rgbUvGl - fringeTang * texStep * 1.15f, rMinGl, rMaxGl);
@@ -1725,7 +1878,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float3 rtB = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(rtUvB), isHlg, is10Bit, isFullRange);
             rgb = mix(rgb, 0.5f * (rtA + rtB), fringeRgbAaW);
         }
-        float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning);
+        float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning, u.roomAmbientTint);
         float3 encodedP3 = encodeMetalOutputColor(linP3Edr, in.position.xy, u.extraFlags.y);
         float outA = alpha * winMask * clamp(u.portalFlags.w, 0.0f, 1.0f);
         return float4(encodedP3 * outA, outA);
@@ -1875,27 +2028,62 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 rayDirW = normalize(farW - nearW);
 
         float daylight = clamp(u.modeFlags.x, 0.0f, 1.0f);
-        int envKind = int(u.modeFlags.y + 0.5f); // 0=alpine, 1=sky_lounge, 2=cinema, 3=void
+        int envKind = int(u.modeFlags.y + 0.5f); // 0=alpine, 1=sky_lounge, 2=cinema, 3=void, 4=pink_bedroom/custom, 5=seaside_villa
         bool hasPanoTex = u.modeFlags.z > 0.5f;
         float isBgra8Out = u.modeFlags.w;
+        float exposure = max(u.panoParams.y, 0.1f);
+        float roomHdrPeak = max(u.hdrHarmony0.x, 1.0f);
+        float hdrActive = u.hdrHarmony0.y;
+        float videoLuma = clamp(u.hdrHarmony0.z, 0.04f, 1.0f);
+        float userBright = clamp(u.hdrHarmony0.w, -0.35f, 0.35f);
+        float3 videoTint = clamp(u.hdrHarmony1.xyz, float3(0.75f), float3(1.25f));
+        float3 winCenterW = u.winCenterAndBounce.xyz;
+        float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
+        float expAdapt = (hdrActive > 0.5f)
+            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            : exposure;
+        float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
+
+        float3 eyeW = u.eyeWorldAndFloor.xyz;
+        float floorY = u.eyeWorldAndFloor.w;
 
         float3 backdropP3 = float3(0.003f, 0.004f, 0.007f);
-        if (envKind == 0 || envKind == 1) {
+        if (envKind == 0 || envKind == 1 || envKind == 4 || envKind == 5) {
+            float3 lin;
             if (hasPanoTex) {
                 float panoU = fract(atan2(rayDirW.z, rayDirW.x) / (2.0f * M_PI_F) + 0.25f + u.panoParams.x);
                 float panoV = clamp(acos(clamp(rayDirW.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
-                float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb * u.panoParams.y, 0.0f, 1.0f);
-                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(panoSrgb));
+                float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb, 0.0f, 1.0f);
+                lin = srgbToLinear(panoSrgb);
             } else {
                 float h = clamp(rayDirW.y, -1.0f, 1.0f);
-                float3 zenith  = (envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f);
-                float3 horizon = (envKind == 0) ? float3(0.76f, 0.86f, 0.96f) : float3(0.86f, 0.85f, 0.82f);
-                float3 ground  = (envKind == 0) ? float3(0.30f, 0.40f, 0.24f) : float3(0.26f, 0.34f, 0.42f);
+                float3 zenith  = (envKind == 4) ? float3(0.86f, 0.72f, 0.78f) : ((envKind == 5) ? float3(0.26f, 0.56f, 0.86f) : ((envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f)));
+                float3 horizon = (envKind == 4) ? float3(0.95f, 0.86f, 0.88f) : ((envKind == 5) ? float3(0.80f, 0.90f, 0.96f) : ((envKind == 0) ? float3(0.76f, 0.86f, 0.96f) : float3(0.86f, 0.85f, 0.82f)));
+                float3 ground  = (envKind == 4) ? float3(0.56f, 0.44f, 0.46f) : ((envKind == 5) ? float3(0.62f, 0.56f, 0.48f) : ((envKind == 0) ? float3(0.30f, 0.40f, 0.24f) : float3(0.26f, 0.34f, 0.42f)));
                 float3 fbSrgb = (h >= 0.0f)
                     ? mix(horizon, zenith, smoothstep(0.0f, 0.70f, h))
                     : mix(horizon * 0.75f, ground, smoothstep(0.0f, -0.25f, h));
-                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(fbSrgb));
+                lin = srgbToLinear(clamp(fbSrgb, 0.0f, 1.0f));
             }
+            lin = lin * expAdapt * wbTint;
+            if (bounceStrength > 0.001f) {
+                float approxT = 3.8f;
+                if (rayDirW.y < -1e-4f) {
+                    float tF = (floorY - eyeW.y) / rayDirW.y;
+                    if (tF > 0.0f && tF < 12.0f) {
+                        approxT = min(approxT, tF);
+                    }
+                }
+                float3 approxWorld = eyeW + rayDirW * approxT;
+                float dist = length(approxWorld - winCenterW);
+                lin += videoTint * videoLuma * 0.14f * exp(-(dist * dist) / 3.2f) * bounceStrength;
+            }
+            if (roomHdrPeak > 1.02f) {
+                float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+                float hiT = smoothstep(0.58f, 1.0f, y);
+                lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
+            }
+            backdropP3 = linearRec709ToDisplayP3(lin);
         } else if (envKind == 2) {
             float h = clamp(rayDirW.y, -1.0f, 1.0f);
             float up = clamp(h, 0.0f, 1.0f);
@@ -1917,8 +2105,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         // Cinema floor reflection & spatial window subtle frosted glass rim
-        float3 eyeW = u.eyeWorldAndFloor.xyz;
-        float floorY = u.eyeWorldAndFloor.w;
         if (rayDirW.y < -1e-4f && envKind == 2) {
             float tFloor = (floorY - eyeW.y) / rayDirW.y;
             if (tFloor > 0.0f && tFloor < 30.0f) {
@@ -1926,7 +2112,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float radial = length(hitW.xz);
                 float distFade = 1.0f - smoothstep(4.5f, 16.5f, radial);
                 float3 stageSrgb = mix(float3(0.015f, 0.018f, 0.028f), float3(0.022f, 0.028f, 0.044f), clamp(distFade + 0.15f, 0.0f, 1.0f));
-                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(stageSrgb));
+                float3 stageLin = srgbToLinear(stageSrgb);
+                if (bounceStrength > 0.001f) {
+                    float dist = length(hitW - winCenterW);
+                    stageLin += videoTint * videoLuma * 0.14f * exp(-(dist * dist) / 3.2f) * bounceStrength;
+                }
+                backdropP3 = linearRec709ToDisplayP3(stageLin);
             }
         }
 
@@ -2043,6 +2234,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 anchorAndShadow;    // (anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
         float4 panoParams;         // (uCenterOffset, exposure, isBgra8Out, portalFeatherFrac)
         float4 portalBounds;       // (portalCenterX, portalCenterY, portalHalfW, portalHalfH)
+        float4 extraFlags;         // (externalBackdrop, 0, 0, 0)
+        float4 roomAmbientTint;    // (tintR, tintG, tintB, strength)
     };
 
     struct SplatVsOut {
@@ -2262,78 +2455,81 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float macroSharpen = u.texelAndSharp.z;
         bool holeFill = u.texelAndSharp.w > 0.5f;
         bool isFullMode = u.modeFlags.x > 0.5f;
+        bool externalBackdrop = u.extraFlags.x > 0.5f;
 
-        // Compute 360 spatial environment backdrop FIRST for BOTH `full` ("融入") and `scene` ("主体置入") modes
+        // Compute 360 spatial environment backdrop FIRST when not pre-rendered by 6DoF 3D room shell
         float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
-        float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
-        float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
-        float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
-        float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
-        float3 rayDirW = normalize(farW - nearW);
-
         float daylight = clamp(u.modeFlags.y, 0.0f, 1.0f);
-        int envKind = int(u.modeFlags.z + 0.5f); // 0=alpine, 1=sky_lounge, 2=cinema, 3=void
-        bool hasPanoTex = u.modeFlags.w > 0.5f;
-
         float3 backdropP3 = float3(0.003f, 0.004f, 0.007f);
-        if (envKind == 0 || envKind == 1) {
-            if (hasPanoTex) {
-                float panoU = fract(atan2(rayDirW.z, rayDirW.x) / (2.0f * M_PI_F) + 0.25f + u.panoParams.x);
-                float panoV = clamp(acos(clamp(rayDirW.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
-                float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb * u.panoParams.y, 0.0f, 1.0f);
-                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(panoSrgb));
-            } else {
-                float h = clamp(rayDirW.y, -1.0f, 1.0f);
-                float3 zenith  = (envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f);
-                float3 horizon = (envKind == 0) ? float3(0.76f, 0.86f, 0.96f) : float3(0.86f, 0.85f, 0.82f);
-                float3 ground  = (envKind == 0) ? float3(0.30f, 0.40f, 0.24f) : float3(0.26f, 0.34f, 0.42f);
-                float3 fbSrgb = (h >= 0.0f)
-                    ? mix(horizon, zenith, smoothstep(0.0f, 0.70f, h))
-                    : mix(horizon * 0.75f, ground, smoothstep(0.0f, -0.25f, h));
-                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(fbSrgb));
-            }
-        } else if (envKind == 2) {
-            float h = clamp(rayDirW.y, -1.0f, 1.0f);
-            float up = clamp(h, 0.0f, 1.0f);
-            float3 zenith = float3(0.014f, 0.018f, 0.032f);
-            float3 midSky = float3(0.026f, 0.036f, 0.062f);
-            float3 horizon = float3(0.052f, 0.072f, 0.118f);
-            float3 skySrgb = mix(horizon, midSky, smoothstep(0.0f, 0.24f, up));
-            skySrgb = mix(skySrgb, zenith, smoothstep(0.18f, 0.78f, up));
-            if (h > 0.04f) {
-                float az = atan2(rayDirW.x, -rayDirW.z);
-                float ribbon = sin(az * 2.5f + 0.6f) * 0.08f + cos(az * 4.0f - 0.4f) * 0.04f;
-                float ad = (h - 0.28f - ribbon) * 8.5f;
-                float auroraBand = exp(-ad * ad) * smoothstep(0.05f, 0.30f, up);
-                skySrgb += float3(0.035f, 0.085f, 0.135f) * auroraBand * 0.55f;
-            } else if (h < 0.0f) {
-                skySrgb = mix(horizon * 0.40f, float3(0.012f, 0.014f, 0.022f), smoothstep(0.0f, -0.30f, h));
-            }
-            backdropP3 = linearRec709ToDisplayP3(srgbToLinear(clamp(skySrgb, 0.0f, 1.0f)));
-        }
+        if (!externalBackdrop) {
+            float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
+            float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
+            float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
+            float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
+            float3 rayDirW = normalize(farW - nearW);
 
-        // Grounded floor plane intersection: cinema stage floor in both modes; contact AO shadow + ring in scene mode only
-        float3 eyeW = u.eyeWorldAndFloor.xyz;
-        float floorY = u.eyeWorldAndFloor.w;
-        if (rayDirW.y < -1e-4f) {
-            float tFloor = (floorY - eyeW.y) / rayDirW.y;
-            if (tFloor > 0.0f && tFloor < 30.0f) {
-                float3 hitW = eyeW + rayDirW * tFloor;
-                if (envKind == 2) {
-                    float radial = length(hitW.xz);
-                    float distFade = 1.0f - smoothstep(4.5f, 16.5f, radial);
-                    float3 stageSrgb = mix(float3(0.015f, 0.018f, 0.028f), float3(0.022f, 0.028f, 0.044f), clamp(distFade + 0.15f, 0.0f, 1.0f));
-                    backdropP3 = linearRec709ToDisplayP3(srgbToLinear(stageSrgb));
+            int envKind = int(u.modeFlags.z + 0.5f); // 0=alpine, 1=sky_lounge, 2=cinema, 3=void, 4=pink_bedroom, 5=seaside_villa
+            bool hasPanoTex = u.modeFlags.w > 0.5f;
+
+            if (envKind == 0 || envKind == 1 || envKind == 4 || envKind == 5) {
+                if (hasPanoTex) {
+                    float panoU = fract(atan2(rayDirW.z, rayDirW.x) / (2.0f * M_PI_F) + 0.25f + u.panoParams.x);
+                    float panoV = clamp(acos(clamp(rayDirW.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
+                    float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb * u.panoParams.y, 0.0f, 1.0f);
+                    backdropP3 = linearRec709ToDisplayP3(srgbToLinear(panoSrgb));
+                } else {
+                    float h = clamp(rayDirW.y, -1.0f, 1.0f);
+                    float3 zenith  = (envKind == 4) ? float3(0.86f, 0.72f, 0.78f) : ((envKind == 5) ? float3(0.26f, 0.56f, 0.86f) : ((envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f)));
+                    float3 horizon = (envKind == 4) ? float3(0.95f, 0.86f, 0.88f) : ((envKind == 5) ? float3(0.80f, 0.90f, 0.96f) : ((envKind == 0) ? float3(0.76f, 0.86f, 0.96f) : float3(0.86f, 0.85f, 0.82f)));
+                    float3 ground  = (envKind == 4) ? float3(0.56f, 0.44f, 0.46f) : ((envKind == 5) ? float3(0.62f, 0.56f, 0.48f) : ((envKind == 0) ? float3(0.30f, 0.40f, 0.24f) : float3(0.26f, 0.34f, 0.42f)));
+                    float3 fbSrgb = (h >= 0.0f)
+                        ? mix(horizon, zenith, smoothstep(0.0f, 0.70f, h))
+                        : mix(horizon * 0.75f, ground, smoothstep(0.0f, -0.25f, h));
+                    backdropP3 = linearRec709ToDisplayP3(srgbToLinear(fbSrgb));
                 }
-                if (!isFullMode) {
-                    float shadowR = max(u.anchorAndShadow.w, 0.25f);
-                    float r = length(hitW.xz - u.anchorAndShadow.xz) / shadowR;
-                    if (r < 1.8f) {
-                        float aoShadow = exp(-r * r * 3.6f) * mix(0.28f, 0.34f, daylight);
-                        float rd = (r - 0.72f) / 0.06f;
-                        float ring = exp(-(rd * rd)) * (1.0f - daylight) * 0.09f;
-                        backdropP3 *= (1.0f - clamp(aoShadow, 0.0f, 0.60f));
-                        backdropP3 += linearRec709ToDisplayP3(float3(0.145f, 0.505f, 0.945f)) * ring;
+            } else if (envKind == 2) {
+                float h = clamp(rayDirW.y, -1.0f, 1.0f);
+                float up = clamp(h, 0.0f, 1.0f);
+                float3 zenith = float3(0.014f, 0.018f, 0.032f);
+                float3 midSky = float3(0.026f, 0.036f, 0.062f);
+                float3 horizon = float3(0.052f, 0.072f, 0.118f);
+                float3 skySrgb = mix(horizon, midSky, smoothstep(0.0f, 0.24f, up));
+                skySrgb = mix(skySrgb, zenith, smoothstep(0.18f, 0.78f, up));
+                if (h > 0.04f) {
+                    float az = atan2(rayDirW.x, -rayDirW.z);
+                    float ribbon = sin(az * 2.5f + 0.6f) * 0.08f + cos(az * 4.0f - 0.4f) * 0.04f;
+                    float ad = (h - 0.28f - ribbon) * 8.5f;
+                    float auroraBand = exp(-ad * ad) * smoothstep(0.05f, 0.30f, up);
+                    skySrgb += float3(0.035f, 0.085f, 0.135f) * auroraBand * 0.55f;
+                } else if (h < 0.0f) {
+                    skySrgb = mix(horizon * 0.40f, float3(0.012f, 0.014f, 0.022f), smoothstep(0.0f, -0.30f, h));
+                }
+                backdropP3 = linearRec709ToDisplayP3(srgbToLinear(clamp(skySrgb, 0.0f, 1.0f)));
+            }
+
+            // Grounded floor plane intersection: cinema stage floor in both modes; contact AO shadow + ring in scene mode only
+            float3 eyeW = u.eyeWorldAndFloor.xyz;
+            float floorY = u.eyeWorldAndFloor.w;
+            if (rayDirW.y < -1e-4f) {
+                float tFloor = (floorY - eyeW.y) / rayDirW.y;
+                if (tFloor > 0.0f && tFloor < 30.0f) {
+                    float3 hitW = eyeW + rayDirW * tFloor;
+                    if (envKind == 2) {
+                        float radial = length(hitW.xz);
+                        float distFade = 1.0f - smoothstep(4.5f, 16.5f, radial);
+                        float3 stageSrgb = mix(float3(0.015f, 0.018f, 0.028f), float3(0.022f, 0.028f, 0.044f), clamp(distFade + 0.15f, 0.0f, 1.0f));
+                        backdropP3 = linearRec709ToDisplayP3(srgbToLinear(stageSrgb));
+                    }
+                    if (!isFullMode) {
+                        float shadowR = max(u.anchorAndShadow.w, 0.25f);
+                        float r = length(hitW.xz - u.anchorAndShadow.xz) / shadowR;
+                        if (r < 1.8f) {
+                            float aoShadow = exp(-r * r * 3.6f) * mix(0.28f, 0.34f, daylight);
+                            float rd = (r - 0.72f) / 0.06f;
+                            float ring = exp(-(rd * rd)) * (1.0f - daylight) * 0.09f;
+                            backdropP3 *= (1.0f - clamp(aoShadow, 0.0f, 0.60f));
+                            backdropP3 += linearRec709ToDisplayP3(float3(0.145f, 0.505f, 0.945f)) * ring;
+                        }
                     }
                 }
             }
@@ -2342,7 +2538,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 c = tapSplatRt(splatTex, linSamp, uv, u.uvClamp);
 
         if (isFullMode) {
-            // True 3D World-Space VisionOS n=8 squircle portal clip & C3 quintic dissolve into the 360 spatial backdrop
+            // True 3D World-Space VisionOS n=8 squircle portal clip & C3 quintic dissolve into the 6DoF room / backdrop
             float outerMask = 1.0f;
             float rimGlow = 0.0f;
             float topFactor = 0.5f;
@@ -2357,6 +2553,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float denom = abs(rdL.z) > 1e-5f ? rdL.z : -1e-5f;
                 float tHit = -roL.z / denom;
                 if (tHit <= 0.0f) {
+                    if (externalBackdrop) { discard_fragment(); }
                     return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
                 }
                 float2 hitLocal = roL.xy + rdL.xy * tHit - u.portalBounds.xy;
@@ -2368,12 +2565,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float2 n8 = n4 * n4;
                 float sqR = sqrt(sqrt(sqrt(max(n8.x + n8.y, 1e-12f))));
                 if (sqR >= 1.0f) {
+                    if (externalBackdrop) { discard_fragment(); }
                     return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
                 }
                 if (holeFill && c.a < 0.36f) {
                     c = fillFullHoleMtl(splatTex, linSamp, uv, texel, u.uvClamp, c);
                 }
                 if (c.a <= 0.002f) {
+                    if (externalBackdrop) { discard_fragment(); }
                     return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
                 }
                 float fSpan = clamp(u.panoParams.w, 0.06f, 0.22f);
@@ -2382,6 +2581,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float densityGuard = mix(smoothstep(0.18f, 0.72f, c.a), 1.0f, smoothstep(0.28f, 0.78f, fRaw));
                 outerMask = fC3 * densityGuard;
                 if (outerMask <= 0.003f) {
+                    if (externalBackdrop) { discard_fragment(); }
                     return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
                 }
                 rimGlow = smoothstep(0.05f, 0.44f, fRaw) * (1.0f - smoothstep(0.44f, 0.96f, fRaw));
@@ -2390,6 +2590,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     c = fillFullHoleMtl(splatTex, linSamp, uv, texel, u.uvClamp, c);
                 }
                 if (c.a <= 0.002f) {
+                    if (externalBackdrop) { discard_fragment(); }
                     return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
                 }
             }
@@ -2401,6 +2602,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float4 cU = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f, -texel.y), u.uvClamp);
                 float4 cD = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f,  texel.y), u.uvClamp);
                 lin0 = applyBulletCasMtl(lin0, cL, cR, cU, cD, macroSharpen);
+            }
+            float fullRoomStrength = clamp(u.roomAmbientTint.w, 0.0f, 0.25f);
+            if (fullRoomStrength > 0.001f) {
+                lin0 *= mix(float3(1.0f), clamp(u.roomAmbientTint.xyz, float3(0.90f), float3(1.10f)), fullRoomStrength);
             }
             float3 edrP3 = gradeLinearRec709ToDisplayP3Edr(
                 lin0,
@@ -2417,6 +2622,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 edrP3 = mix(edrP3, max(edrP3, mistP3), mistAmt);
             }
             float compA = clamp(c.a * outerMask * clamp(u.edrParams.w, 0.0f, 1.0f), 0.0f, 1.0f);
+            if (externalBackdrop) {
+                if (compA <= 0.003f) { discard_fragment(); }
+                float3 encP3 = encodeMetalOutputColor(edrP3, in.pos.xy, u.panoParams.z);
+                return float4(encP3 * compA, compA);
+            }
             float3 outP3 = mix(backdropP3, edrP3, compA);
             return float4(encodeMetalOutputColor(outP3, in.pos.xy, u.panoParams.z), 1.0f);
         }
@@ -2460,12 +2670,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         float compA = clamp(c.a * clamp(u.edrParams.w, 0.0f, 1.0f), 0.0f, 1.0f);
         if (compA <= 0.004f) {
+            if (externalBackdrop) { discard_fragment(); }
             return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
         }
 
         float3 lin0 = clamp(c.rgb / max(c.a, 1e-4f), 0.0f, 1.0f);
         if (macroSharpen > 0.01f && c.a >= 0.85f) {
             lin0 = applyBulletCasMtl(lin0, nL, nR, nU, nD, macroSharpen);
+        }
+        float sceneRoomStrength = clamp(u.roomAmbientTint.w, 0.0f, 0.25f);
+        if (sceneRoomStrength > 0.001f) {
+            lin0 *= mix(float3(1.0f), clamp(u.roomAmbientTint.xyz, float3(0.90f), float3(1.10f)), sceneRoomStrength);
         }
         float3 edrSubject = gradeLinearRec709ToDisplayP3Edr(
             lin0,
@@ -2474,8 +2689,503 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             u.edrParams.z,
             u.hdrTuning
         );
+        if (externalBackdrop) {
+            float3 encSub = encodeMetalOutputColor(edrSubject, in.pos.xy, u.panoParams.z);
+            return float4(encSub * compA, compA);
+        }
         float3 finalP3 = mix(backdropP3, edrSubject, compA);
         return float4(encodeMetalOutputColor(finalP3, in.pos.xy, u.panoParams.z), 1.0f);
+    }
+
+    // MARK: - True 6DoF Depth-Displaced 3D Room Shell, Layered Props, Contact Shadows & Native VR UI Shaders
+
+    vertex RoomShellVsOut roomShellVertexMain(
+        const device RoomShellVertex* verts [[buffer(0)]],
+        constant RoomShellUniforms& u [[buffer(1)]],
+        uint vid [[vertex_id]]
+    ) {
+        RoomShellVertex v = verts[vid];
+        float4 worldPos4 = float4(v.pos.xyz, 1.0f);
+        float4 clipPos = u.viewProj * worldPos4;
+        clipPos.z = (clipPos.z + clipPos.w) * 0.5f;
+        RoomShellVsOut out;
+        out.position = clipPos;
+        out.uv = v.uvPad.xy;
+        out.worldPos = v.pos.xyz;
+        return out;
+    }
+
+    fragment float4 roomShellFragmentMain(
+        RoomShellVsOut in [[stage_in]],
+        constant RoomShellUniforms& u [[buffer(0)]],
+        texture2d<float> panoTex [[texture(0)]]
+    ) {
+        constexpr sampler panoSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        float daylight = clamp(u.modeFlags.x, 0.0f, 1.0f);
+        int envKind = int(u.modeFlags.y + 0.5f);
+        bool hasPanoTex = u.modeFlags.z > 0.5f;
+        float isBgra8Out = u.modeFlags.w;
+        float exposure = max(u.panoParams.x, 0.1f);
+        float roomHdrPeak = max(u.hdrHarmony0.x, 1.0f);
+        float hdrActive = u.hdrHarmony0.y;
+        float videoLuma = clamp(u.hdrHarmony0.z, 0.04f, 1.0f);
+        float userBright = clamp(u.hdrHarmony0.w, -0.35f, 0.35f);
+        float3 videoTint = clamp(u.hdrHarmony1.xyz, float3(0.75f), float3(1.25f));
+        float3 winCenterW = u.winCenterAndBounce.xyz;
+        float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
+
+        float3 lin;
+        if (hasPanoTex) {
+            float2 uvSample = float2(in.uv.x, clamp(in.uv.y, 0.001f, 0.999f));
+            float3 srgb = clamp(panoTex.sample(panoSamp, uvSample, level(0.0f)).rgb, 0.0f, 1.0f);
+            lin = srgbToLinear(srgb);
+        } else {
+            float3 dirN = normalize(in.worldPos);
+            float h = clamp(dirN.y, -1.0f, 1.0f);
+            float3 zenith  = (envKind == 4) ? float3(0.86f, 0.72f, 0.78f) : ((envKind == 5) ? float3(0.26f, 0.56f, 0.86f) : ((envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f)));
+            float3 horizon = (envKind == 4) ? float3(0.95f, 0.86f, 0.88f) : ((envKind == 5) ? float3(0.80f, 0.90f, 0.96f) : ((envKind == 0) ? float3(0.76f, 0.86f, 0.96f) : float3(0.86f, 0.85f, 0.82f)));
+            float3 ground  = (envKind == 4) ? float3(0.56f, 0.44f, 0.46f) : ((envKind == 5) ? float3(0.62f, 0.56f, 0.48f) : ((envKind == 0) ? float3(0.30f, 0.40f, 0.24f) : float3(0.26f, 0.34f, 0.42f)));
+            float3 fbSrgb = (h >= 0.0f)
+                ? mix(horizon, zenith, smoothstep(0.0f, 0.70f, h))
+                : mix(horizon * 0.75f, ground, smoothstep(0.0f, -0.25f, h));
+            lin = srgbToLinear(clamp(fbSrgb, 0.0f, 1.0f));
+        }
+
+        // HDR Unified Room <-> Video Exposure Adaptation, White-Balance Harmony, Video Bounce & XDR EDR Highlights
+        float expAdapt = (hdrActive > 0.5f)
+            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            : exposure;
+        float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
+        lin = lin * expAdapt * wbTint;
+
+        if (bounceStrength > 0.001f) {
+            float dist = length(in.worldPos - winCenterW);
+            lin += videoTint * videoLuma * 0.14f * exp(-(dist * dist) / 3.2f) * bounceStrength;
+        }
+        if (roomHdrPeak > 1.02f) {
+            float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+            float hiT = smoothstep(0.58f, 1.0f, y);
+            lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
+        }
+        float3 roomP3 = linearRec709ToDisplayP3(lin);
+
+        // Optional subtle Apple Vision frosted glass rim when portal bezel is active
+        if (u.panoParams.y > 0.5f) {
+            float3 eyeW = u.eyeWorldAndFloor.xyz;
+            float3 rayDirW = normalize(in.worldPos - eyeW);
+            float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
+            float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
+            if (rayOrigin.z > 0.002f && rayDirL.z < -1e-4f) {
+                float tHit = -rayOrigin.z / rayDirL.z;
+                if (tHit > 0.0f && tHit < 32.0f) {
+                    float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
+                    float boxBoost = clamp(u.panoParams.z, 0.0f, 1.0f);
+                    float sd = sdRoundedBox(winPlaneXy, u.portalParams.xy + float2(0.014f), u.portalParams.z + 0.014f);
+                    float rimBand = exp(-pow(sd / 0.012f, 2.0f)) * mix(0.20f, 0.14f, daylight) * (1.0f + boxBoost * 2.4f);
+                    float outerGlow = exp(-pow(max(sd, 0.0f) / 0.055f, 2.0f)) * (0.06f + boxBoost * 0.14f);
+                    float bezelEdge = exp(-pow(abs(sd) / 0.0045f, 2.0f)) * (0.36f * boxBoost);
+                    roomP3 += linearRec709ToDisplayP3(float3(0.75f, 0.85f, 1.0f)) * (rimBand + outerGlow + bezelEdge);
+                }
+            }
+        }
+
+        float3 outCol = encodeMetalOutputColor(roomP3, in.position.xy, isBgra8Out);
+        return float4(outCol, 1.0f);
+    }
+
+    inline float2 dirToErpUv(float3 d, float envCenterOffset) {
+        float phi = atan2(d.x, -d.z);
+        float theta = acos(clamp(d.y, -1.0f, 1.0f));
+        // Metal CGImage ERP textures have row 0 at top (v=0 zenith, v=1 nadir), matching roomShell directly
+        return float2(fract(phi / (2.0f * M_PI_F) + envCenterOffset), clamp(theta / M_PI_F, 0.002f, 0.998f));
+    }
+
+    inline float3 sampleEnvLinear(
+        texture2d<float> envErpTex,
+        sampler envSamp,
+        float3 d,
+        float lod,
+        float hasEnv,
+        float maxMip,
+        float envCenterOffset,
+        float roomHdrPeak
+    ) {
+        float3 envLin;
+        if (hasEnv < 0.5f) {
+            float h = 0.5f + 0.5f * clamp(d.y, -1.0f, 1.0f);
+            envLin = mix(float3(0.28f, 0.25f, 0.22f), float3(0.85f, 0.88f, 0.92f), h);
+        } else {
+            float dLen = length(d);
+            float3 dn = (dLen > 1e-5f) ? (d / dLen) : float3(0.0f, 1.0f, 0.0f);
+            float3 c = envErpTex.sample(envSamp, dirToErpUv(dn, envCenterOffset), level(clamp(lod, 0.0f, maxMip))).rgb;
+            envLin = pow(max(c, float3(1e-6f)), float3(2.2f));
+        }
+        if (roomHdrPeak > 1.02f) {
+            float y = dot(envLin, float3(0.2126f, 0.7152f, 0.0722f));
+            float hiT = smoothstep(0.55f, 1.0f, y);
+            envLin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 1.10f;
+        }
+        return envLin;
+    }
+
+    inline float D_GGX(float NdotH, float r) {
+        float a = r * r;
+        float a2 = a * a;
+        float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+        return a2 / max(M_PI_F * denom * denom, 1e-6f);
+    }
+
+    inline float G_SchlickGGX(float NdotX, float r) {
+        float k = r + 1.0f;
+        k = (k * k) * 0.125f;
+        return NdotX / max(NdotX * (1.0f - k) + k, 1e-6f);
+    }
+
+    inline float3 F_Schlick(float cosTheta, float3 F0) {
+        float f = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+        float f2 = f * f;
+        return F0 + (1.0f - F0) * (f2 * f2 * f);
+    }
+
+    inline float3 F_SchlickRoughness(float cosTheta, float3 F0, float r) {
+        float f = clamp(1.0f - cosTheta, 0.0f, 1.0f);
+        float f2 = f * f;
+        return F0 + (max(float3(1.0f - r), F0) - F0) * (f2 * f2 * f);
+    }
+
+    inline float3 acesToneMap(float3 x) {
+        const float a = 2.51f;
+        const float b = 0.03f;
+        const float c = 2.43f;
+        const float d = 0.59f;
+        const float e = 0.14f;
+        return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
+    }
+
+    inline float3 acesToneMapHdr(float3 x, float peak) {
+        float3 sdr = acesToneMap(x);
+        if (peak <= 1.02f) {
+            return sdr;
+        }
+        float3 hdr = acesToneMap(x / peak) * peak;
+        float y = dot(max(x, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+        float hiBlend = smoothstep(0.35f, 1.25f, y) * smoothstep(1.02f, 1.08f, peak);
+        return mix(sdr, hdr, hiBlend);
+    }
+
+    vertex RoomMeshVsOut roomMeshVertexMain(
+        const device RoomMeshVertex* verts [[buffer(0)]],
+        constant RoomMeshUniforms& u [[buffer(1)]],
+        uint vid [[vertex_id]]
+    ) {
+        RoomMeshVertex v = verts[vid];
+        float3 localPos = float3(v.pos);
+        float3 localNormal = float3(v.normal);
+        float4 localTangent = float4(v.tangent);
+        float4 worldPos4 = u.modelMat * float4(localPos, 1.0f);
+        float4 clipPos = u.mvp * float4(localPos, 1.0f);
+        clipPos.z = (clipPos.z + clipPos.w) * 0.5f;
+        float3 wn = (u.modelMat * float4(localNormal, 0.0f)).xyz;
+        float wnLen = length(wn);
+        float3 wt = (u.modelMat * float4(localTangent.xyz, 0.0f)).xyz;
+        float wtLen = length(wt);
+        RoomMeshVsOut out;
+        out.position = clipPos;
+        out.worldPos = worldPos4.xyz;
+        out.worldNormal = (wnLen > 1e-5f) ? (wn / wnLen) : float3(0.0f, 1.0f, 0.0f);
+        out.worldTangent = (wtLen > 1e-5f) ? (wt / wtLen) : float3(1.0f, 0.0f, 0.0f);
+        out.tangentW = (abs(localTangent.w) > 0.5f) ? ((localTangent.w >= 0.0f) ? 1.0f : -1.0f) : 1.0f;
+        out.uv = float2(v.uv);
+        return out;
+    }
+
+    fragment float4 roomMeshFragmentMain(
+        RoomMeshVsOut in [[stage_in]],
+        bool isFrontFacing [[front_facing]],
+        constant RoomMeshUniforms& u [[buffer(0)]],
+        texture2d<float> albedoTex [[texture(0)]],
+        texture2d<float> normalTex [[texture(1)]],
+        texture2d<float> ormTex [[texture(2)]],
+        texture2d<float> envErpTex [[texture(3)]]
+    ) {
+        constexpr sampler samp(mag_filter::linear, min_filter::linear, mip_filter::linear, address::clamp_to_edge);
+        constexpr sampler envSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        float exposure = max(u.lightParams.x, 0.1f);
+        float sdrWhite = max(u.lightParams.y, 0.1f);
+        float isBgra8Out = u.lightParams.z;
+        float envCenterOffset = u.lightParams.w;
+
+        float roomHdrPeak = max(u.hdrHarmony0.x, 1.0f);
+        float hdrActive = u.hdrHarmony0.y;
+        float videoLuma = clamp(u.hdrHarmony0.z, 0.04f, 1.0f);
+        float userBright = clamp(u.hdrHarmony0.w, -0.35f, 0.35f);
+        float3 videoTint = clamp(u.hdrHarmony1.xyz, float3(0.75f), float3(1.25f));
+        float3 winCenterW = u.winCenterAndBounce.xyz;
+        float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
+        float expAdapt = (hdrActive > 0.5f)
+            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            : exposure;
+        float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
+
+        float3 albedoSrgb = (u.pbrFlags.x > 0.5f)
+            ? albedoTex.sample(samp, in.uv).rgb
+            : float3(0.82f, 0.78f, 0.74f);
+        float nLen = length(in.worldNormal);
+        float3 N = (nLen > 1e-5f) ? (in.worldNormal / nLen) : float3(0.0f, 1.0f, 0.0f);
+        if (!isFrontFacing) {
+            N = -N;
+        }
+
+        // 2nd soft area fill light from spatial window onto 3D furniture
+        float3 toWin = winCenterW - in.worldPos;
+        float winDist = length(toWin);
+        float3 L2 = (winDist > 1e-4f) ? (toWin / winDist) : float3(0.0f, 0.0f, 1.0f);
+        float atten2 = 1.0f / (1.0f + 0.45f * winDist * winDist);
+        float3 videoLightCol = videoTint * videoLuma * 0.38f * atten2 * bounceStrength;
+
+        // Backward-compatible v1 diffuse path for meshes without PBR normal/ORM maps (HDR-harmonized!)
+        if (u.pbrFlags.y < 0.5f && u.pbrFlags.z < 0.5f) {
+            float hemi = 0.5f + 0.5f * N.y;
+            float keyDot = max(dot(N, normalize(float3(0.25f, 0.72f, 0.65f))), 0.0f);
+            float rimDot = max(dot(N, normalize(float3(-0.35f, 0.35f, -0.86f))), 0.0f);
+            float shade = 0.78f + 0.14f * hemi + 0.14f * keyDot + 0.06f * rimDot;
+            float3 albedoLin = srgbToLinear(clamp(albedoSrgb, 0.0f, 1.0f));
+            float wrapNdotL2 = clamp((dot(N, L2) + 0.25f) / 1.25f, 0.0f, 1.0f);
+            float3 lin = srgbToLinear(clamp(albedoSrgb * shade, 0.0f, 1.0f)) * expAdapt * wbTint
+                       + albedoLin * videoLightCol * wrapNdotL2;
+            if (roomHdrPeak > 1.02f) {
+                float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+                float hiT = smoothstep(0.58f, 1.0f, y);
+                lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
+            }
+            float3 linP3 = linearRec709ToDisplayP3(lin) * sdrWhite;
+            float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
+            return float4(outCol, 1.0f);
+        }
+
+        // Full Cook-Torrance GGX PBR + 4K Room Panorama IBL in Real Apple XDR EDR
+        float3 albedo = pow(max(albedoSrgb, float3(1e-6f)), float3(2.2f));
+        if (u.pbrFlags.y > 0.5f) {
+            float3 T = in.worldTangent - N * dot(N, in.worldTangent);
+            float tLen = length(T);
+            if (tLen > 1e-4f) {
+                T /= tLen;
+                float3 B = cross(N, T) * in.tangentW;
+                float3 nTex = normalTex.sample(samp, in.uv).xyz * 2.0f - 1.0f;
+                float3 pertN = T * nTex.x + B * nTex.y + N * nTex.z;
+                float pLen = length(pertN);
+                if (pLen > 1e-5f) {
+                    N = pertN / pLen;
+                }
+            }
+        }
+
+        float ao = 1.0f;
+        float roughness = 0.68f;
+        float metallic = 0.02f;
+        if (u.pbrFlags.z > 0.5f) {
+            float3 orm = ormTex.sample(samp, in.uv).rgb;
+            ao = clamp(orm.r, 0.08f, 1.0f);
+            roughness = clamp(orm.g, 0.06f, 1.0f);
+            metallic = clamp(orm.b, 0.0f, 1.0f);
+        }
+
+        float3 toCam = u.camPosAndMaxMip.xyz - in.worldPos;
+        float vLen = length(toCam);
+        float3 V = (vLen > 1e-5f) ? (toCam / vLen) : float3(0.0f, 0.0f, 1.0f);
+        float NdotV = max(dot(N, V), 0.001f);
+        float3 F0 = mix(float3(0.04f), albedo, metallic);
+
+        float3 keyDirRaw = u.keyDirAndUnused.xyz;
+        float kLen = length(keyDirRaw);
+        float3 L = (kLen > 1e-5f) ? (keyDirRaw / kLen) : normalize(float3(0.20f, 0.65f, -0.73f));
+        float3 keyColor = u.keyColorAndUnused.xyz;
+        float3 H = normalize(V + L);
+        float NdotL = max(dot(N, L), 0.0f);
+        float NdotH = max(dot(N, H), 0.0f);
+        float HdotV = max(dot(H, V), 0.0f);
+
+        float3 direct = float3(0.0f);
+        if (NdotL > 0.0f) {
+            float D = D_GGX(NdotH, roughness);
+            float G = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
+            float3 F = F_Schlick(HdotV, F0);
+            float3 spec = (D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f);
+            float3 kD = (float3(1.0f) - F) * (1.0f - metallic);
+            direct = (kD * albedo / M_PI_F + spec) * keyColor * NdotL;
+        }
+
+        float3 videoFill = float3(0.0f);
+        if (bounceStrength > 0.001f) {
+            float rawNdotL2 = dot(N, L2);
+            float wrapNdotL2 = clamp((rawNdotL2 + 0.25f) / 1.25f, 0.0f, 1.0f);
+            float3 diff2 = (1.0f - metallic) * (albedo / M_PI_F) * wrapNdotL2;
+            float3 spec2 = float3(0.0f);
+            if (rawNdotL2 > 0.0f) {
+                float3 H2 = normalize(V + L2);
+                float NdotH2 = max(dot(N, H2), 0.0f);
+                float HdotV2 = max(dot(H2, V), 0.0f);
+                float roughArea = clamp(roughness + 0.14f, 0.18f, 1.0f);
+                float D2 = D_GGX(NdotH2, roughArea);
+                float G2 = G_SchlickGGX(NdotV, roughArea) * G_SchlickGGX(rawNdotL2, roughArea);
+                float3 F2 = F_Schlick(HdotV2, F0);
+                spec2 = (D2 * G2 * F2) / max(4.0f * NdotV * rawNdotL2, 1e-4f) * rawNdotL2;
+            }
+            videoFill = (diff2 + spec2) * videoLightCol * mix(0.55f, 1.0f, ao);
+        }
+
+        float maxMip = max(u.camPosAndMaxMip.w, 1.0f);
+        float hasEnv = u.pbrFlags.w;
+
+        float3 kS_env = F_SchlickRoughness(NdotV, F0, roughness);
+        float3 kD_env = (float3(1.0f) - kS_env) * (1.0f - metallic);
+        float diffLod = max(maxMip - 0.5f, 0.0f);
+        float3 irr = sampleEnvLinear(envErpTex, envSamp, N, diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.65f
+                   + sampleEnvLinear(envErpTex, envSamp, N + float3(0.0f, 0.5f, 0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.25f
+                   + sampleEnvLinear(envErpTex, envSamp, float3(0.0f, -1.0f, 0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.10f;
+        float3 diffuseIBL = kD_env * albedo * irr * ao * 0.94f;
+
+        float3 R = reflect(-V, N);
+        float specLod = roughness * max(maxMip - 0.35f, 0.0f);
+        float3 envSpec = sampleEnvLinear(envErpTex, envSamp, R, specLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+        float envBrdf = mix(0.88f, 0.32f, roughness * roughness);
+        float specAO = clamp(pow(max(NdotV + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao, 0.0f, 1.0f);
+        float3 specularIBL = envSpec * kS_env * envBrdf * specAO * 1.12f;
+
+        float3 color = (direct * mix(0.45f, 1.0f, ao) + diffuseIBL + specularIBL) * wbTint + videoFill;
+        float3 mapped709 = acesToneMapHdr(color * expAdapt * 0.96f, roomHdrPeak);
+        float3 linP3 = linearRec709ToDisplayP3(mapped709) * sdrWhite;
+        float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
+        return float4(outCol, 1.0f);
+    }
+
+    vertex WorldQuadVsOut worldQuadVertexMain(
+        constant WorldQuadUniforms& u [[buffer(0)]],
+        uint vid [[vertex_id]]
+    ) {
+        float2 corners[4] = {
+            float2(-0.5f, -0.5f),
+            float2( 0.5f, -0.5f),
+            float2(-0.5f,  0.5f),
+            float2( 0.5f,  0.5f)
+        };
+        float2 uvs[4] = {
+            float2(0.0f, 1.0f),
+            float2(1.0f, 1.0f),
+            float2(0.0f, 0.0f),
+            float2(1.0f, 0.0f)
+        };
+        uint idx = vid & 3u;
+        float4 worldPos4 = u.modelMat * float4(corners[idx], 0.0f, 1.0f);
+        float4 clipPos = u.viewProj * worldPos4;
+        clipPos.z = (clipPos.z + clipPos.w) * 0.5f;
+        WorldQuadVsOut out;
+        out.position = clipPos;
+        out.uv = uvs[idx];
+        return out;
+    }
+
+    fragment float4 roomPropFragmentMain(
+        WorldQuadVsOut in [[stage_in]],
+        constant WorldQuadUniforms& u [[buffer(0)]],
+        texture2d<float> propTex [[texture(0)]]
+    ) {
+        constexpr sampler propSamp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float4 tex = propTex.sample(propSamp, in.uv);
+        float rawA = tex.a;
+        if (rawA <= 0.008f) {
+            discard_fragment();
+        }
+        float outA = clamp(rawA * u.params0.y, 0.0f, 1.0f);
+        if (outA <= 0.005f) {
+            discard_fragment();
+        }
+        float3 srgbStraight = clamp((tex.rgb / max(rawA, 1e-4f)) * max(u.params0.x, 0.1f), 0.0f, 1.0f);
+        float3 linP3 = linearRec709ToDisplayP3(srgbToLinear(srgbStraight));
+        float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, u.params0.z);
+        return float4(outCol, outA);
+    }
+
+    fragment float4 floorShadowFragmentMain(
+        WorldQuadVsOut in [[stage_in]],
+        constant WorldQuadUniforms& u [[buffer(0)]]
+    ) {
+        float2 p = in.uv * 2.0f - 1.0f;
+        float r2 = dot(p, p);
+        if (r2 >= 1.0f) {
+            discard_fragment();
+        }
+        float r = sqrt(r2);
+        float edgeFade = 1.0f - smoothstep(0.62f, 1.0f, r);
+        float shadowA = exp(-r2 * 3.6f) * edgeFade * clamp(u.params0.x, 0.0f, 0.72f);
+        float ringAmt = 0.0f;
+        if (u.params0.y > 0.001f) {
+            float rd = (r - 0.62f) / 0.055f;
+            ringAmt = exp(-(rd * rd)) * u.params0.y;
+        }
+        float outA = clamp(max(shadowA, ringAmt), 0.0f, 0.80f);
+        if (outA <= 0.003f) {
+            discard_fragment();
+        }
+        if (ringAmt > 0.002f) {
+            float3 ringP3 = linearRec709ToDisplayP3(float3(0.145f, 0.505f, 0.945f)) * ringAmt;
+            float3 outCol = encodeMetalOutputColor(ringP3, in.position.xy, u.params0.w);
+            return float4(outCol, outA);
+        }
+        return float4(0.0f, 0.0f, 0.0f, outA);
+    }
+
+    fragment float4 vrOverlayQuadFragmentMain(
+        WorldQuadVsOut in [[stage_in]],
+        constant WorldQuadUniforms& u [[buffer(0)]],
+        texture2d<float> uiTex [[texture(0)]]
+    ) {
+        constexpr sampler uiSamp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float4 tex = uiTex.sample(uiSamp, in.uv);
+        float rawA = tex.a;
+        float outA = clamp(rawA * u.params0.x, 0.0f, 1.0f);
+        if (outA <= 0.004f) {
+            discard_fragment();
+        }
+        // Un-premultiply CGContext sRGB -> linear Display-P3 at SDR reference white (1.0) so VR UI never overblows in EDR
+        float3 srgbStraight = clamp(tex.rgb / max(rawA, 1e-4f), 0.0f, 1.0f);
+        float3 linP3 = linearRec709ToDisplayP3(srgbToLinear(srgbStraight));
+        float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, u.params0.y);
+        return float4(outCol * outA, outA);
+    }
+
+    fragment float4 vrReticleFragmentMain(
+        WorldQuadVsOut in [[stage_in]],
+        constant WorldQuadUniforms& u [[buffer(0)]]
+    ) {
+        float2 p = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
+        float r = length(p);
+        float aa = max(fwidth(r), 0.02f);
+        if (r > 1.0f) {
+            discard_fragment();
+        }
+        float dotMask = 1.0f - smoothstep(0.16f - aa, 0.16f + aa, r);
+        float darkHalo = (1.0f - smoothstep(0.28f - aa, 0.28f + aa, r)) * (1.0f - dotMask) * 0.45f;
+        float baseRing = (1.0f - smoothstep(0.055f, 0.055f + aa * 1.4f, abs(r - 0.72f))) * 0.44f;
+        float progress = clamp(u.params0.y, 0.0f, 1.0f);
+        float progMask = 0.0f;
+        if (progress > 0.002f) {
+            float ang = atan2(p.x, p.y);
+            float normAng = ang < 0.0f ? (ang + 2.0f * M_PI_F) / (2.0f * M_PI_F) : ang / (2.0f * M_PI_F);
+            progMask = (1.0f - smoothstep(0.085f, 0.085f + aa * 1.4f, abs(r - 0.72f)))
+                     * (1.0f - smoothstep(progress - 0.015f, progress + 0.015f, normAng));
+        }
+        float brightA = clamp(dotMask + baseRing + progMask, 0.0f, 1.0f);
+        float outA = clamp(max(brightA, darkHalo), 0.0f, 1.0f) * clamp(u.params0.x, 0.0f, 1.0f);
+        if (outA <= 0.004f) {
+            discard_fragment();
+        }
+        float3 activeSrgb = mix(float3(0.45f, 0.84f, 1.0f), float3(1.0f, 0.78f, 0.22f), clamp(u.params0.z, 0.0f, 1.0f));
+        float3 fgSrgb = mix(float3(1.0f), activeSrgb, clamp(progMask, 0.0f, 1.0f));
+        float fgShare = clamp(brightA / max(max(brightA, darkHalo), 1e-4f), 0.0f, 1.0f);
+        float3 linP3 = linearRec709ToDisplayP3(srgbToLinear(fgSrgb)) * fgShare;
+        float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, u.params0.w);
+        return float4(outCol * outA, outA);
     }
     """
 
@@ -2494,16 +3204,31 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatPipeline: MTLRenderPipelineState?
     private var splatResolvePipeline: MTLRenderPipelineState?
     private var roomBackdropPipeline: MTLRenderPipelineState?
+    private var roomShellPipeline: MTLRenderPipelineState?
+    private var roomMeshPipeline: MTLRenderPipelineState?
+    private var roomPropPipeline: MTLRenderPipelineState?
+    private var floorShadowPipeline: MTLRenderPipelineState?
+    private var vrOverlayQuadPipeline: MTLRenderPipelineState?
+    private var vrReticlePipeline: MTLRenderPipelineState?
     private var ldiBlendFloat16Pipeline: MTLRenderPipelineState?
     private var frustumWallFloat16Pipeline: MTLRenderPipelineState?
     private var splatResolveFloat16Pipeline: MTLRenderPipelineState?
     private var roomBackdropFloat16Pipeline: MTLRenderPipelineState?
+    private var roomShellFloat16Pipeline: MTLRenderPipelineState?
+    private var roomMeshFloat16Pipeline: MTLRenderPipelineState?
+    private var roomMeshDepthPipeline: MTLRenderPipelineState?
+    private var roomPropFloat16Pipeline: MTLRenderPipelineState?
+    private var floorShadowFloat16Pipeline: MTLRenderPipelineState?
+    private var vrOverlayQuadFloat16Pipeline: MTLRenderPipelineState?
+    private var vrReticleFloat16Pipeline: MTLRenderPipelineState?
     private var gazeHudPipeline: MTLRenderPipelineState?
     private var evalCopyPipeline: MTLRenderPipelineState?
     private var depthStateWrite: MTLDepthStencilState?
     private var depthStateReadOnly: MTLDepthStencilState?
+    private var depthStateAlways: MTLDepthStencilState?
     private var textureCache: CVMetalTextureCache?
     private var dummyPanoTex: MTLTexture?
+    private var dummyWhiteTex: MTLTexture?
 
     private var evalCaptureTex: MTLTexture?
     private var evalCaptureW: Int = 0
@@ -2537,11 +3262,121 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private var renderMode: RenderMode = .idle
     private var splatRtTex: MTLTexture?
+    private var splatRtDepthTex: MTLTexture?
     private var splatRtW: Int = 0
     private var splatRtH: Int = 0
     private var activePanoTex: MTLTexture?
     private var activePanoKey: String = ""
     private var loadingPanoKey: String = ""
+
+    // True 6DoF Depth-Displaced 3D Room Shell, Real 3D Volumetric Furniture Meshes & Legacy Layered Props
+    private struct LoadedRoomProp {
+        let spec: RoomPropSpec
+        let texture: MTLTexture
+    }
+    private struct CachedRoomMeshAsset {
+        let meshPath: String
+        let texturePath: String
+        let normalPath: String
+        let ormPath: String
+        let cacheRev: String
+        let vertexBuffer: MTLBuffer
+        let indexBuffer: MTLBuffer
+        let indexCount: Int
+        let albedoTexture: MTLTexture
+        let hasAlbedo: Bool
+        let normalTexture: MTLTexture?
+        let ormTexture: MTLTexture?
+        let bboxMin: SIMD3<Float>
+        let bboxMax: SIMD3<Float>
+    }
+    private struct LoadedRoomMesh {
+        let spec: RoomMeshSpec
+        let vertexBuffer: MTLBuffer
+        let indexBuffer: MTLBuffer
+        let indexCount: Int
+        let albedoTexture: MTLTexture
+        let hasAlbedo: Bool
+        let normalTexture: MTLTexture?
+        let ormTexture: MTLTexture?
+        let bboxMin: SIMD3<Float>
+        let bboxMax: SIMD3<Float>
+    }
+    private var roomShellVertBuf: MTLBuffer?
+    private var roomShellIdxBuf: MTLBuffer?
+    private var roomShellIdxCount: Int = 0
+    private var activeRoomShellEnvId: String = ""
+    private var activeRoomHasDepthMesh: Bool = false
+    private var activeRoomProps: [LoadedRoomProp] = []
+    private var activeRoomMeshes: [LoadedRoomMesh] = []
+    private var activeRoomMeshesEnvId: String = ""
+    private var activeRoomMeshesAllLoaded: Bool = false
+    private var activeRoomLoadSettledEnvId: String = ""
+    private var roomMeshCache: [String: CachedRoomMeshAsset] = [:] // keyed by "\(envId)|\(meshId)", guarded by roomAssetLock
+    private var activeRoomFloorY: Float = -1.35
+    private var activeRoomExposure: Float = 0.98
+    private var activeRoomUCenterOffset: Float = 0.50
+    private var roomLoadGeneration: UInt64 = 0
+    private let roomLoadQueue = DispatchQueue(label: "com.antigravity.spatialplayer.room.load", qos: .userInitiated)
+    private let roomAssetLock = NSLock()
+    private var remoteAssetBaseUrls: [String] = []
+    private var parsedRoomManifest: [String: RoomManifestEntry] = [:]
+    private var activeRoomManifestRev: String = ""
+    private var attemptedUnknownCustomRoomIds: Set<String> = []
+    private var loadedManifestBaseSig: String = ""
+    private let roomAssetSessionDelegate = RoomAssetTrustDelegate()
+    private var roomAssetSession: URLSession? = nil
+
+    private func resolveEnvSpec(_ rawId: String) -> SplatEnvSpec {
+        roomAssetLock.lock()
+        let manifestSnap = parsedRoomManifest
+        roomAssetLock.unlock()
+        return SpzCodec.normalizeEnvSpec(rawId, manifest: manifestSnap)
+    }
+
+    private func getRoomAssetSession() -> URLSession {
+        roomAssetLock.lock()
+        if let existing = roomAssetSession {
+            roomAssetLock.unlock()
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 12.0
+        cfg.timeoutIntervalForResource = 30.0
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.urlCache = nil
+        let created = URLSession(configuration: cfg, delegate: roomAssetSessionDelegate, delegateQueue: nil)
+        roomAssetSession = created
+        roomAssetLock.unlock()
+        return created
+    }
+
+    // Native Metal Zero-Lag VR Overlay Quads & 60fps Gaze Reticle State
+    private struct VrOverlaySurfaceState {
+        var id: String
+        var visible: Bool
+        var pos: SIMD3<Float>
+        var quat: simd_quatf
+        var halfW: Float
+        var halfH: Float
+        var alpha: Float
+    }
+    private struct VrOverlayReticleState {
+        var visible: Bool = false
+        var progress: Float = 0.0
+        var warn: Bool = false
+        var sizeM: Float = 0.024
+        var alpha: Float = 1.0
+    }
+    private let vrOverlayLock = NSLock()
+    private let vrOverlayDecodeQueue = DispatchQueue(label: "com.antigravity.spatialplayer.vroverlay.decode", qos: .userInitiated)
+    private var vrOverlayEnabled: Bool = false
+    private var vrOverlaySurfaces: [String: VrOverlaySurfaceState] = [:]
+    private var vrOverlayTextures: [String: MTLTexture] = [:]
+    private var vrOverlayTexGen: [String: UInt64] = [:]
+    private var vrOverlayReticle: VrOverlayReticleState = VrOverlayReticleState()
 
     private var currentSplatUrl: String = ""
     private var activeSplatPlacementMode: String = "full"
@@ -2550,6 +3385,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatCount: Int = 0
     private var splatSceneHi: Float = 0.95
     private var splatSceneMid: Float = 0.22
+    private var splatAvgTint: SIMD3<Float> = SIMD3<Float>(1.0, 1.0, 1.0)
     private var splatBoundsMin: SIMD3<Float> = .zero
     private var splatBoundsMax: SIMD3<Float> = .zero
     private var splatHasBounds: Bool = false
@@ -2661,6 +3497,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var sceneMeterInitialized: Bool = false
     private var sceneMeterFrameTick: Int = 0
     private var sceneLumaScratch: [Float] = []
+    private var liveVideoTint: SIMD3<Float> = SIMD3<Float>(1.0, 1.0, 1.0)
+    private var liveVideoLuma: Float = 0.32
+    private var videoLightProbeInitialized: Bool = false
     private var lastEffectiveEdrCap: Float = 2.15
 
     private let stateLock = NSLock()
@@ -2671,7 +3510,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeClipId: String = ""
     private var activeHardwareTierPolicy: String = "auto"
     private var loopPlayback: Bool = true
+    private var desiredPlaybackRate: Float = 1.0
     private var hdrOutputEnabled: Bool = true
+    private var v2VideoBgRemoved: Bool = false
     private var v2ViewMode: String = "mono"
     private var v2BulletMode: String = "full"
     private var v2EnvId: String = "alpine_terrace"
@@ -2732,7 +3573,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         snap["nativeGazeHud"] = v2NativeGazeHudEnabled
         snap["immersiveTheater"] = v2ImmersiveTheater
         snap["environmentId"] = v2EnvId
+        snap["videoBgRemoved"] = v2VideoBgRemoved
+        snap["playbackRate"] = Double(desiredPlaybackRate)
         return snap
+    }
+
+    public func currentPlaybackRate() -> Float {
+        return desiredPlaybackRate
     }
 
     public func currentActiveClipId() -> String {
@@ -2742,6 +3589,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var lastEmittedPlaying: Bool = false
     private var lastEmittedReadyState: Int = -1
     private var lastEmittedFailed: Bool = false
+    private var lastEmittedPlaybackRate: Float = 1.0
+    private var lastEmittedVideoBgRemoved: Bool = false
 
     public private(set) var isMetalReady: Bool = false
 
@@ -2756,6 +3605,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     deinit {
+        roomAssetSession?.invalidateAndCancel()
         stop()
     }
 
@@ -2797,7 +3647,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 return
             }
 
-            // 3DGS Pass 1: premultiplied linear Rec.709 into .rgba16Float splat RT (back-to-front, depth disabled)
+            // 3DGS Pass 1: premultiplied linear Rec.709 into .rgba16Float splat RT (back-to-front, depth-tested against 3D room furniture)
             let splatDesc = MTLRenderPipelineDescriptor()
             splatDesc.vertexFunction = splatVs
             splatDesc.fragmentFunction = splatFs
@@ -2809,12 +3659,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             splatDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
             splatDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
             splatDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            splatDesc.depthAttachmentPixelFormat = .depth32Float
             self.splatPipeline = try dev.makeRenderPipelineState(descriptor: splatDesc)
+
+            if let meshVs = lib.makeFunction(name: "roomMeshVertexMain") {
+                let meshDepthDesc = MTLRenderPipelineDescriptor()
+                meshDepthDesc.vertexFunction = meshVs
+                meshDepthDesc.fragmentFunction = nil
+                meshDepthDesc.colorAttachments[0].pixelFormat = .rgba16Float
+                meshDepthDesc.colorAttachments[0].writeMask = []
+                meshDepthDesc.depthAttachmentPixelFormat = .depth32Float
+                self.roomMeshDepthPipeline = try dev.makeRenderPipelineState(descriptor: meshDepthDesc)
+            }
 
             try buildLayerPipelines(device: dev, lib: lib, layerPixelFormat: self.activeLayerPixelFormat)
             try buildOffscreenFloat16Pipelines(device: dev, lib: lib)
 
-            // 1x1 dummy texture so fragment texture(1) is always bound when no panorama is active
+            // 1x1 dummy textures so fragment texture bindings are always valid
             let dummyDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false)
             dummyDesc.usage = .shaderRead
             dummyDesc.storageMode = .shared
@@ -2822,6 +3683,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 var zeroPx: [UInt8] = [0, 0, 0, 255]
                 dTex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroPx, bytesPerRow: 4)
                 self.dummyPanoTex = dTex
+            }
+            if let wTex = dev.makeTexture(descriptor: dummyDesc) {
+                var warmWhitePx: [UInt8] = [235, 230, 224, 255]
+                wTex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &warmWhitePx, bytesPerRow: 4)
+                self.dummyWhiteTex = wTex
             }
 
             let dsWrite = MTLDepthStencilDescriptor()
@@ -2833,6 +3699,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             dsRead.depthCompareFunction = .lessEqual
             dsRead.isDepthWriteEnabled = false
             self.depthStateReadOnly = dev.makeDepthStencilState(descriptor: dsRead)
+
+            let dsAlways = MTLDepthStencilDescriptor()
+            dsAlways.depthCompareFunction = .always
+            dsAlways.isDepthWriteEnabled = false
+            self.depthStateAlways = dev.makeDepthStencilState(descriptor: dsAlways)
 
             ensureGridGeometry(device: dev, srcW: 1080, srcH: 1920)
             self.isMetalReady = true
@@ -2874,6 +3745,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
               let distFs = lib.makeFunction(name: "sbsDistortFragmentMain"),
               let splatResFs = lib.makeFunction(name: "splatResolveFragmentMain"),
               let roomFs = lib.makeFunction(name: "spatialRoomBackdropFragmentMain"),
+              let shellVs = lib.makeFunction(name: "roomShellVertexMain"),
+              let shellFs = lib.makeFunction(name: "roomShellFragmentMain"),
+              let meshVs = lib.makeFunction(name: "roomMeshVertexMain"),
+              let meshFs = lib.makeFunction(name: "roomMeshFragmentMain"),
+              let wQuadVs = lib.makeFunction(name: "worldQuadVertexMain"),
+              let propFs = lib.makeFunction(name: "roomPropFragmentMain"),
+              let shadowFs = lib.makeFunction(name: "floorShadowFragmentMain"),
+              let vrQuadFs = lib.makeFunction(name: "vrOverlayQuadFragmentMain"),
+              let vrRetFs = lib.makeFunction(name: "vrReticleFragmentMain"),
               let hudFs = lib.makeFunction(name: "gazeHudFragmentMain"),
               let copyFs = lib.makeFunction(name: "evalCopyFragmentMain") else {
             throw SpzError.metalUnavailable
@@ -2917,6 +3797,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatResDesc.vertexFunction = quadVs
         splatResDesc.fragmentFunction = splatResFs
         splatResDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        splatResDesc.colorAttachments[0].isBlendingEnabled = true
+        splatResDesc.colorAttachments[0].rgbBlendOperation = .add
+        splatResDesc.colorAttachments[0].alphaBlendOperation = .add
+        splatResDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        splatResDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        splatResDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        splatResDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        splatResDesc.depthAttachmentPixelFormat = .depth32Float
         self.splatResolvePipeline = try dev.makeRenderPipelineState(descriptor: splatResDesc)
 
         let roomDesc = MTLRenderPipelineDescriptor()
@@ -2925,6 +3813,77 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomDesc.colorAttachments[0].pixelFormat = layerPixelFormat
         roomDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomBackdropPipeline = try dev.makeRenderPipelineState(descriptor: roomDesc)
+
+        let shellDesc = MTLRenderPipelineDescriptor()
+        shellDesc.vertexFunction = shellVs
+        shellDesc.fragmentFunction = shellFs
+        shellDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        shellDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomShellPipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
+
+        let meshDesc = MTLRenderPipelineDescriptor()
+        meshDesc.vertexFunction = meshVs
+        meshDesc.fragmentFunction = meshFs
+        meshDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        meshDesc.colorAttachments[0].isBlendingEnabled = false
+        meshDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomMeshPipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
+
+        let propDesc = MTLRenderPipelineDescriptor()
+        propDesc.vertexFunction = wQuadVs
+        propDesc.fragmentFunction = propFs
+        propDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        propDesc.colorAttachments[0].isBlendingEnabled = true
+        propDesc.colorAttachments[0].rgbBlendOperation = .add
+        propDesc.colorAttachments[0].alphaBlendOperation = .add
+        propDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        propDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        propDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        propDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        propDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomPropPipeline = try dev.makeRenderPipelineState(descriptor: propDesc)
+
+        let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.vertexFunction = wQuadVs
+        shadowDesc.fragmentFunction = shadowFs
+        shadowDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        shadowDesc.colorAttachments[0].isBlendingEnabled = true
+        shadowDesc.colorAttachments[0].rgbBlendOperation = .add
+        shadowDesc.colorAttachments[0].alphaBlendOperation = .add
+        shadowDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.depthAttachmentPixelFormat = .depth32Float
+        self.floorShadowPipeline = try dev.makeRenderPipelineState(descriptor: shadowDesc)
+
+        let vrQuadDesc = MTLRenderPipelineDescriptor()
+        vrQuadDesc.vertexFunction = wQuadVs
+        vrQuadDesc.fragmentFunction = vrQuadFs
+        vrQuadDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        vrQuadDesc.colorAttachments[0].isBlendingEnabled = true
+        vrQuadDesc.colorAttachments[0].rgbBlendOperation = .add
+        vrQuadDesc.colorAttachments[0].alphaBlendOperation = .add
+        vrQuadDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        vrQuadDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        vrQuadDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        vrQuadDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        vrQuadDesc.depthAttachmentPixelFormat = .depth32Float
+        self.vrOverlayQuadPipeline = try dev.makeRenderPipelineState(descriptor: vrQuadDesc)
+
+        let vrRetDesc = MTLRenderPipelineDescriptor()
+        vrRetDesc.vertexFunction = wQuadVs
+        vrRetDesc.fragmentFunction = vrRetFs
+        vrRetDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        vrRetDesc.colorAttachments[0].isBlendingEnabled = true
+        vrRetDesc.colorAttachments[0].rgbBlendOperation = .add
+        vrRetDesc.colorAttachments[0].alphaBlendOperation = .add
+        vrRetDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        vrRetDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        vrRetDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        vrRetDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        vrRetDesc.depthAttachmentPixelFormat = .depth32Float
+        self.vrReticlePipeline = try dev.makeRenderPipelineState(descriptor: vrRetDesc)
 
         let hudDesc = MTLRenderPipelineDescriptor()
         hudDesc.vertexFunction = quadVs
@@ -2955,7 +3914,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
               let wallFs = lib.makeFunction(name: "frustumWallFragmentMain"),
               let quadVs = lib.makeFunction(name: "quadVertexMain"),
               let splatResFs = lib.makeFunction(name: "splatResolveFragmentMain"),
-              let roomFs = lib.makeFunction(name: "spatialRoomBackdropFragmentMain") else {
+              let roomFs = lib.makeFunction(name: "spatialRoomBackdropFragmentMain"),
+              let shellVs = lib.makeFunction(name: "roomShellVertexMain"),
+              let shellFs = lib.makeFunction(name: "roomShellFragmentMain"),
+              let meshVs = lib.makeFunction(name: "roomMeshVertexMain"),
+              let meshFs = lib.makeFunction(name: "roomMeshFragmentMain"),
+              let wQuadVs = lib.makeFunction(name: "worldQuadVertexMain"),
+              let propFs = lib.makeFunction(name: "roomPropFragmentMain"),
+              let shadowFs = lib.makeFunction(name: "floorShadowFragmentMain"),
+              let vrQuadFs = lib.makeFunction(name: "vrOverlayQuadFragmentMain"),
+              let vrRetFs = lib.makeFunction(name: "vrReticleFragmentMain") else {
             throw SpzError.metalUnavailable
         }
 
@@ -2991,6 +3959,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatResDesc.vertexFunction = quadVs
         splatResDesc.fragmentFunction = splatResFs
         splatResDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        splatResDesc.colorAttachments[0].isBlendingEnabled = true
+        splatResDesc.colorAttachments[0].rgbBlendOperation = .add
+        splatResDesc.colorAttachments[0].alphaBlendOperation = .add
+        splatResDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        splatResDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        splatResDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        splatResDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        splatResDesc.depthAttachmentPixelFormat = .depth32Float
         self.splatResolveFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: splatResDesc)
 
         let roomDesc = MTLRenderPipelineDescriptor()
@@ -2999,6 +3975,77 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomDesc.colorAttachments[0].pixelFormat = .rgba16Float
         roomDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomBackdropFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: roomDesc)
+
+        let shellDesc = MTLRenderPipelineDescriptor()
+        shellDesc.vertexFunction = shellVs
+        shellDesc.fragmentFunction = shellFs
+        shellDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        shellDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomShellFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
+
+        let meshDesc = MTLRenderPipelineDescriptor()
+        meshDesc.vertexFunction = meshVs
+        meshDesc.fragmentFunction = meshFs
+        meshDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        meshDesc.colorAttachments[0].isBlendingEnabled = false
+        meshDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomMeshFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
+
+        let propDesc = MTLRenderPipelineDescriptor()
+        propDesc.vertexFunction = wQuadVs
+        propDesc.fragmentFunction = propFs
+        propDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        propDesc.colorAttachments[0].isBlendingEnabled = true
+        propDesc.colorAttachments[0].rgbBlendOperation = .add
+        propDesc.colorAttachments[0].alphaBlendOperation = .add
+        propDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        propDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        propDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        propDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        propDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomPropFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: propDesc)
+
+        let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.vertexFunction = wQuadVs
+        shadowDesc.fragmentFunction = shadowFs
+        shadowDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        shadowDesc.colorAttachments[0].isBlendingEnabled = true
+        shadowDesc.colorAttachments[0].rgbBlendOperation = .add
+        shadowDesc.colorAttachments[0].alphaBlendOperation = .add
+        shadowDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        shadowDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        shadowDesc.depthAttachmentPixelFormat = .depth32Float
+        self.floorShadowFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shadowDesc)
+
+        let vrQuadDesc = MTLRenderPipelineDescriptor()
+        vrQuadDesc.vertexFunction = wQuadVs
+        vrQuadDesc.fragmentFunction = vrQuadFs
+        vrQuadDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        vrQuadDesc.colorAttachments[0].isBlendingEnabled = true
+        vrQuadDesc.colorAttachments[0].rgbBlendOperation = .add
+        vrQuadDesc.colorAttachments[0].alphaBlendOperation = .add
+        vrQuadDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        vrQuadDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        vrQuadDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        vrQuadDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        vrQuadDesc.depthAttachmentPixelFormat = .depth32Float
+        self.vrOverlayQuadFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: vrQuadDesc)
+
+        let vrRetDesc = MTLRenderPipelineDescriptor()
+        vrRetDesc.vertexFunction = wQuadVs
+        vrRetDesc.fragmentFunction = vrRetFs
+        vrRetDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        vrRetDesc.colorAttachments[0].isBlendingEnabled = true
+        vrRetDesc.colorAttachments[0].rgbBlendOperation = .add
+        vrRetDesc.colorAttachments[0].alphaBlendOperation = .add
+        vrRetDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+        vrRetDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        vrRetDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        vrRetDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        vrRetDesc.depthAttachmentPixelFormat = .depth32Float
+        self.vrReticleFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: vrRetDesc)
     }
 
     private func ensureGridGeometry(device: MTLDevice, srcW: Float, srcH: Float) {
@@ -3129,6 +4176,59 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     // MARK: - Public Lifecycle & Frame Control
 
+    public func setRemoteAssetBaseUrls(_ urls: [String]) {
+        var cleaned: [String] = []
+        for raw in urls {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") else { continue }
+            let norm = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !norm.isEmpty && !cleaned.contains(norm) {
+                cleaned.append(norm)
+            }
+        }
+        guard !cleaned.isEmpty else { return }
+        roomAssetLock.lock()
+        let changed = (cleaned != remoteAssetBaseUrls)
+        remoteAssetBaseUrls = cleaned
+        if changed {
+            // Invalidate in-memory manifest so the latest online rooms_manifest.json is immediately fetched & applied
+            parsedRoomManifest.removeAll()
+            activeRoomManifestRev = ""
+            attemptedUnknownCustomRoomIds.removeAll()
+            loadedManifestBaseSig = ""
+        }
+        roomAssetLock.unlock()
+        if changed {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.activeRoomLoadSettledEnvId = ""
+                if self.isActive && !self.v2EnvId.isEmpty {
+                    let spec = self.resolveEnvSpec(self.v2EnvId)
+                    let isCustomCandidate = (SpzCodec.canonicalBuiltinEnvId(self.v2EnvId) == nil)
+                    if spec.isRoomShellEnv || isCustomCandidate {
+                        self.ensurePanoTextureForEnv(self.v2EnvId, forceReload: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func currentRemoteAssetBaseUrls() -> [String] {
+        roomAssetLock.lock()
+        let copy = remoteAssetBaseUrls
+        roomAssetLock.unlock()
+        return copy
+    }
+
+    private func clampedPlaybackRate(_ rate: Float) -> Float {
+        return rate.isFinite ? min(max(rate, 0.25), 4.0) : 1.0
+    }
+
+    private func applyPlayWithDesiredRate(_ p: AVPlayer) {
+        // CRITICAL iOS AVPlayer behavior: `p.play()` resets rate to 1.0; always assign `p.rate = desiredPlaybackRate`.
+        p.rate = desiredPlaybackRate
+    }
+
     public func configure(
         enabled: Bool,
         url: String?,
@@ -3150,7 +4250,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         } else if let p = player {
             p.isMuted = muted
             p.volume = volume
-            if playing { p.play() } else { p.pause() }
+            if playing { applyPlayWithDesiredRate(p) } else { p.pause() }
         }
         isActive = true
         isHidden = false
@@ -3223,8 +4323,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let capturedInitCamLocal = initCamLocal
         let capturedUsedRealCam = usedRealCamLocal
-        let needPanoName: String? = SpzCodec.normalizeEnvSpec(envId).panoName
+        let envSpecInit = resolveEnvSpec(envId)
+        let needPanoName: String? = envSpecInit.panoName
+        let needPanoKey: String = envSpecInit.canonicalId
         let existingPanoKey = (activePanoTex != nil) ? activePanoKey : ""
+        let remoteBasesSnap = currentRemoteAssetBaseUrls()
+        let assetSession = getRoomAssetSession()
+        roomAssetLock.lock()
+        let initManifestRev = parsedRoomManifest[needPanoKey]?.version.isEmpty == false
+            ? parsedRoomManifest[needPanoKey]!.version
+            : activeRoomManifestRev
+        roomAssetLock.unlock()
 
         splatLoadQueue.async { [weak self] in
             do {
@@ -3255,8 +4364,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 )
 
                 var loadedPano: MTLTexture? = nil
-                if let pName = needPanoName, pName != existingPanoKey {
-                    loadedPano = SpzCodec.loadPanoTextureSync(device: dev, resourceName: pName)
+                if let pName = needPanoName, needPanoKey != existingPanoKey {
+                    loadedPano = SpzCodec.loadPanoTextureSync(
+                        device: dev,
+                        resourceName: pName,
+                        remoteBaseUrls: remoteBasesSnap,
+                        session: assetSession,
+                        cacheRev: initManifestRev
+                    )
                 }
 
                 let loadMs = (CACurrentMediaTime() - tStart) * 1000.0
@@ -3282,6 +4397,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     self.splatCount = unpacked.numPoints
                     self.splatSceneHi = unpacked.sceneHi
                     self.splatSceneMid = unpacked.sceneMid
+                    self.splatAvgTint = unpacked.avgTint
                     self.splatBoundsMin = unpacked.boundsMin
                     self.splatBoundsMax = unpacked.boundsMax
                     self.splatHasBounds = unpacked.hasBounds
@@ -3295,11 +4411,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         buf1: idxBuf1,
                         initialCamLocal: capturedUsedRealCam ? capturedInitCamLocal : SIMD3<Float>(.nan, .nan, .nan)
                     )
-                    if let pName = needPanoName, let pTex = finalLoadedPano {
+                    if needPanoName != nil, let pTex = finalLoadedPano {
                         self.activePanoTex = pTex
-                        self.activePanoKey = pName
+                        self.activePanoKey = needPanoKey
                         self.loadingPanoKey = ""
                     }
+                    self.ensurePanoTextureForEnv(envId)
                     self.renderMode = .splat3dgs
                     self.isActive = true
                     self.isHidden = false
@@ -3329,12 +4446,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         currentSplatUrl = ""
         splatFrameRendered = false
         splatRtTex = nil
+        splatRtDepthTex = nil
         splatRtW = 0
         splatRtH = 0
         if !keepVideoActive {
+            roomLoadGeneration &+= 1
             activePanoTex = nil
             activePanoKey = ""
             loadingPanoKey = ""
+            roomShellVertBuf = nil
+            roomShellIdxBuf = nil
+            roomShellIdxCount = 0
+            activeRoomShellEnvId = ""
+            activeRoomHasDepthMesh = false
+            activeRoomProps.removeAll()
+            activeRoomMeshes.removeAll()
+            activeRoomMeshesEnvId = ""
+            activeRoomMeshesAllLoaded = false
+            activeRoomLoadSettledEnvId = ""
         }
         sortShared.reset()
         let scratch = sorterScratch
@@ -3350,7 +4479,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
-    public func updatePlayback(playing: Bool?, seekSec: Double?, muted: Bool?, volume: Float?) {
+    public func updatePlayback(
+        playing: Bool?,
+        seekSec: Double?,
+        muted: Bool?,
+        volume: Float?,
+        playbackRate: Float? = nil
+    ) {
+        if let r = playbackRate, r.isFinite {
+            desiredPlaybackRate = clampedPlaybackRate(r)
+        }
         guard let p = player else { return }
         if let m = muted { p.isMuted = m }
         if let v = volume { p.volume = v }
@@ -3359,7 +4497,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             p.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if let pl = playing {
-            if pl { p.play() } else { p.pause() }
+            if pl {
+                applyPlayWithDesiredRate(p)
+            } else {
+                p.pause()
+            }
+        } else if playbackRate != nil {
+            // CRITICAL: Only update `p.rate` if already playing; setting `p.rate` while paused would unpause!
+            if p.rate > 0.01 {
+                p.rate = desiredPlaybackRate
+            }
         }
     }
 
@@ -3520,7 +4667,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         playing: Bool = true,
         currentTimeSec: Double = 0.0,
         muted: Bool = false,
-        volume: Float = 1.0
+        volume: Float = 1.0,
+        playbackRate: Float? = nil,
+        videoBgRemoved: Bool? = nil
     ) -> Double {
         guard isMetalReady else { return 0.0 }
         stateLock.lock()
@@ -3535,6 +4684,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         v2ViewMode = (viewMode == "sbs") ? "sbs" : "mono"
         v2EnvId = environmentId.isEmpty ? "alpine_terrace" : environmentId
         v2SpatialMeta = spatialMeta
+        if let pr = playbackRate, pr.isFinite {
+            desiredPlaybackRate = clampedPlaybackRate(pr)
+        }
+        if let vbr = videoBgRemoved {
+            v2VideoBgRemoved = vbr
+        }
         if clipChanged {
             v2WindowDistOverride = nil
             v2WindowScaleOverride = nil
@@ -3572,7 +4727,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else {
                 effectiveTime = curSec
             }
-            if playing { p.play() } else { p.pause() }
+            if playing { applyPlayWithDesiredRate(p) } else { p.pause() }
         } else {
             effectiveTime = clampedSec
         }
@@ -3698,7 +4853,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         bulletYawDeg: Float? = nil,
         bulletScale: Float? = nil,
         bulletYOffsetM: Float? = nil,
-        bulletOrbitActive: Bool? = nil
+        bulletOrbitActive: Bool? = nil,
+        videoBgRemoved: Bool? = nil
     ) {
         if let vm = viewMode {
             v2ViewMode = (vm == "sbs") ? "sbs" : "mono"
@@ -3786,6 +4942,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let im = immersiveTheater {
             v2ImmersiveTheater = im
+        }
+        if let vbr = videoBgRemoved {
+            v2VideoBgRemoved = vbr
         }
         if let pp = placementPose {
             let pPitch = min(max(floatParam(pp, "pitchDeg", v2PlacementPitchDeg), -95.0), 95.0)
@@ -3934,14 +5093,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         seekSec: Double?,
         loop: Bool?,
         muted: Bool?,
-        volume: Float?
+        volume: Float?,
+        playbackRate: Float? = nil
     ) {
         if let l = loop {
             loopPlayback = l
         }
         // Only seek on explicit `seekSec`; never treat periodic `currentTimeSec` status snapshots as seeks.
         let validSeek: Double? = (seekSec != nil && seekSec!.isFinite && seekSec! >= 0.0) ? seekSec : nil
-        updatePlayback(playing: playing, seekSec: validSeek, muted: muted, volume: volume)
+        updatePlayback(playing: playing, seekSec: validSeek, muted: muted, volume: volume, playbackRate: playbackRate)
         emitPlayerStateIfNeeded(force: true)
     }
 
@@ -3997,6 +5157,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         stateLock.lock()
         latestFrameState = nil
         stateLock.unlock()
+        vrOverlayLock.lock()
+        vrOverlayEnabled = false
+        vrOverlaySurfaces.removeAll()
+        vrOverlayTextures.removeAll()
+        vrOverlayTexGen.removeAll()
+        vrOverlayReticle = VrOverlayReticleState()
+        vrOverlayLock.unlock()
         let drained = pendingCaptureCompletions
         pendingCaptureCompletions.removeAll()
         if !drained.isEmpty {
@@ -4004,6 +5171,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             for (_, cb) in drained { cb(.failure(err)) }
         }
         stop3dgs(keepVideoActive: false)
+        roomAssetLock.lock()
+        roomMeshCache.removeAll()
+        roomAssetLock.unlock()
         renderMode = .idle
         isActive = false
         isHidden = true
@@ -4022,6 +5192,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         sceneMidSmooth = 0.22
         sceneMeterInitialized = false
         sceneMeterFrameTick = 0
+        liveVideoTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        liveVideoLuma = 0.32
+        videoLightProbeInitialized = false
+        splatAvgTint = SIMD3<Float>(1.0, 1.0, 1.0)
         emitPlayerStateIfNeeded(force: true)
     }
 
@@ -4034,12 +5208,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         lastPixelBuffer = nil
         var seedHi: Float = 0.95
         var seedMid: Float = 0.22
+        var seedProbeLuma: Float = 0.32
         if let hdrStats = v2SpatialMeta["hdr_stats"] as? [String: Any] {
             if let v = SpatialHdrMetalView.numericFloat(hdrStats["p96_lin"]) {
                 seedHi = min(max(v, 0.25), 1.80)
             }
             if let v = SpatialHdrMetalView.numericFloat(hdrStats["p50_lin"]) {
                 seedMid = min(max(v, 0.03), 0.55)
+                seedProbeLuma = min(max(v, 0.06), 0.85)
             }
         }
         if seedHi < seedMid {
@@ -4049,6 +5225,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         sceneMidSmooth = seedMid
         sceneMeterInitialized = false
         sceneMeterFrameTick = 0
+        liveVideoTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        liveVideoLuma = seedProbeLuma
+        videoLightProbeInitialized = false
 
         guard let url = URL(string: urlString) else { return }
         currentVideoUrl = urlString
@@ -4061,6 +5240,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
+        item.audioTimePitchAlgorithm = .timeDomain
 
         let requestedPixFmt: OSType = isHlgStream
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -4084,9 +5264,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             object: item,
             queue: .main
         ) { [weak self, weak p] _ in
-            guard let self = self, self.loopPlayback else { return }
-            p?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
-            p?.play()
+            guard let self = self, self.loopPlayback, let playerRef = p else { return }
+            playerRef.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            if self.renderMode == .videoPortal {
+                playerRef.rate = self.desiredPlaybackRate
+            }
         }
 
         if seekSec > 0.05 {
@@ -4094,7 +5276,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             p.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if playing {
-            p.play()
+            applyPlayWithDesiredRate(p)
         }
     }
 
@@ -4124,7 +5306,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let modeStr = currentRenderModeName()
         let playingNow = (renderMode == .videoPortal) && ((player?.rate ?? 0) > 0.01)
         let failedNow = isPlayerFailed()
-        let changed = force || (ready != lastEmittedReadyState) || (modeStr != lastEmittedMode) || (playingNow != lastEmittedPlaying) || (failedNow != lastEmittedFailed)
+        let rateNow = desiredPlaybackRate
+        let bgRemNow = v2VideoBgRemoved
+        let changed = force || (ready != lastEmittedReadyState) || (modeStr != lastEmittedMode) || (playingNow != lastEmittedPlaying) || (failedNow != lastEmittedFailed) || (abs(rateNow - lastEmittedPlaybackRate) > 1e-4) || (bgRemNow != lastEmittedVideoBgRemoved)
         if !changed && (now - lastStateEmitSec) < 0.095 {
             return
         }
@@ -4133,6 +5317,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         lastEmittedMode = modeStr
         lastEmittedPlaying = playingNow
         lastEmittedFailed = failedNow
+        lastEmittedPlaybackRate = rateNow
+        lastEmittedVideoBgRemoved = bgRemNow
         var headroom = 1.0
         var scrBright = 0.62
         if let screen = window?.screen ?? UIApplication.shared.connectedScenes.compactMap({ ($0 as? UIWindowScene)?.screen }).first {
@@ -4148,6 +5334,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "duration": dur,
             "readyState": ready,
             "playing": playingNow,
+            "playbackRate": Double(rateNow),
+            "videoBgRemoved": bgRemNow,
             "playerFailed": failedNow,
             "fps": measuredFps,
             "activeBackend": activeBackendName(),
@@ -4261,35 +5449,173 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return t * t * (3.0 - 2.0 * t)
     }
 
+    private static func distanceToBoundedWindowQuad(
+        headPos: SIMD3<Float>,
+        winCenterW: SIMD3<Float>,
+        winRightW: SIMD3<Float>,
+        winUpW: SIMD3<Float>,
+        winNormalW: SIMD3<Float>,
+        halfW: Float,
+        halfH: Float
+    ) -> Float {
+        let rel = headPos - winCenterW
+        let lx = simd_dot(rel, winRightW)
+        let ly = simd_dot(rel, winUpW)
+        let lz = simd_dot(rel, winNormalW)
+        let cx = min(max(lx, -halfW), halfW)
+        let cy = min(max(ly, -halfH), halfH)
+        let dx = lx - cx
+        let dy = ly - cy
+        let distM = sqrtf(dx * dx + dy * dy + lz * lz)
+        return distM.isFinite ? distM : 1.40
+    }
+
     private static func computeNearFieldCushion(
-        rawDistM: Float,
+        distToWindowM: Float,
         isSbs: Bool,
         isBulletScene: Bool
-    ) -> (effDistM: Float, closeFrac: Float, zNearM: Float) {
-        let dKnee: Float = isSbs ? 0.52 : (isBulletScene ? 0.36 : 0.42)
-        let dMin: Float = isSbs ? 0.34 : (isBulletScene ? 0.20 : 0.24)
-        let raw = rawDistM.isFinite ? rawDistM : dKnee
-        let span = max(0.02, dKnee - dMin)
-        let effDistM: Float = (raw >= dKnee)
-            ? raw
-            : (dMin + span * expf(-(dKnee - raw) / span))
-        let closeFrac = cubicSmoothstep01(edge0: dKnee + 0.18, edge1: dMin + 0.04, x: effDistM)
-        let zNearM = min(max(effDistM * 0.15, 0.008), 0.045)
-        return (effDistM, closeFrac, zNearM)
+    ) -> (effDistM: Float, closeFrac: Float, zNearM: Float, macroZoom: Float) {
+        // Unlocked true close-up walk-in & natural pass-through:
+        // No early 0.42m/0.52m air wall — head moves freely all the way to 0.04m and naturally through the plane.
+        let dPhys = distToWindowM.isFinite ? distToWindowM : 1.40
+        let effDistM = max(0.0, dPhys)
+        let closeFrac = cubicSmoothstep01(edge0: 0.45, edge1: 0.08, x: effDistM)
+        let zNearM: Float
+        if effDistM < 0.14 {
+            let t = cubicSmoothstep01(edge0: 0.02, edge1: 0.14, x: effDistM)
+            zNearM = 0.005 + (0.018 - 0.005) * t
+        } else {
+            zNearM = min(max(effDistM * 0.12, 0.018), 0.045)
+        }
+        return (effDistM, closeFrac, zNearM, 1.0)
     }
 
     private static func computePercivalComfortIpd(ipdMm: Float, effDistM: Float) -> Float {
         let baseIpd = (ipdMm.isFinite && ipdMm > 0.0) ? ipdMm : 63.0
-        let dVacKnee: Float = 0.72
-        if !effDistM.isFinite || effDistM >= dVacKnee {
+        // Preserve 100% physical IPD down to 0.30m; soft ramp down to 0.45 * ipd at 0.08m.
+        if !effDistM.isFinite || effDistM >= 0.30 {
             return baseIpd
         }
-        let dVergMin: Float = 0.586
-        let rMin: Float = 0.42
-        let smooth = cubicSmoothstep01(edge0: 0.28, edge1: dVacKnee, x: effDistM)
-        let vergRatio = min(1.0, max(0.0, effDistM) / dVergMin)
-        let r = min(max(rMin + (1.0 - rMin) * smooth * vergRatio, rMin), 1.0)
+        let rMin: Float = 0.45
+        let t = cubicSmoothstep01(edge0: 0.08, edge1: 0.30, x: max(0.0, effDistM))
+        let r = rMin + (1.0 - rMin) * t
         return baseIpd * r
+    }
+
+    private struct RealRoomScaleAdjust {
+        let applied: Bool
+        let targetDistM: Float
+        let targetLongDeg: Float
+        let baseYOffsetM: Float
+    }
+
+    private static func extractRawFocalLengths(spatialMeta: [String: Any]) -> (fx: Float, fy: Float) {
+        let camDict = spatialMeta["camera"] as? [String: Any] ?? [:]
+        if let arr = spatialMeta["intrinsics"] as? [NSNumber], arr.count >= 2 {
+            let fx = arr[0].floatValue
+            let fy = arr[1].floatValue
+            return (fx.isFinite ? fx : 0.0, fy.isFinite ? fy : 0.0)
+        }
+        if let arr = spatialMeta["intrinsics"] as? [Any], arr.count >= 2,
+           let fx = SpatialHdrMetalView.numericFloat(arr[0]),
+           let fy = SpatialHdrMetalView.numericFloat(arr[1]) {
+            return (fx, fy)
+        }
+        let intrDict = spatialMeta["intrinsics"] as? [String: Any] ?? [:]
+        let fx = SpatialHdrMetalView.numericFloat(intrDict["fx"])
+            ?? SpatialHdrMetalView.numericFloat(camDict["fx"])
+            ?? SpatialHdrMetalView.numericFloat(spatialMeta["fx"])
+            ?? 0.0
+        let fy = SpatialHdrMetalView.numericFloat(intrDict["fy"])
+            ?? SpatialHdrMetalView.numericFloat(camDict["fy"])
+            ?? SpatialHdrMetalView.numericFloat(spatialMeta["fy"])
+            ?? 0.0
+        return (fx, fy)
+    }
+
+    private static func computeRealRoomScaleAdjust(
+        winPxW: Float,
+        winPxH: Float,
+        fx: Float,
+        fy: Float,
+        isRealRoom: Bool,
+        immersiveTheater: Bool,
+        winDistOverride: Float?,
+        winScaleOverride: Float?,
+        roomFloorY: Float,
+        videoBgRemoved: Bool,
+        placementPitchDeg: Float,
+        placementRollDeg: Float
+    ) -> RealRoomScaleAdjust {
+        let userCustomDist = (winDistOverride != nil) && (abs(winDistOverride! - 1.40) > 0.015)
+        let userCustomScale = (winScaleOverride != nil) && (abs(winScaleOverride! - 1.00) > 0.015)
+        guard isRealRoom && !immersiveTheater && !userCustomDist && !userCustomScale else {
+            return RealRoomScaleAdjust(applied: false, targetDistM: 1.40, targetLongDeg: 42.0, baseYOffsetM: 0.0)
+        }
+        let safeW = max(winPxW, 1.0)
+        let safeH = max(winPxH, 1.0)
+        let aspect = min(max(safeW / safeH, 0.25), 4.0)
+        let rad2Deg: Float = 180.0 / Float.pi
+        let deg2Rad: Float = Float.pi / 180.0
+
+        let srcFovYDeg: Float = (fy.isFinite && fy > 10.0)
+            ? (2.0 * atanf((0.5 * safeH) / fy) * rad2Deg)
+            : (aspect < 1.0 ? 58.0 : 44.0)
+        let srcFovXDeg: Float = (fx.isFinite && fx > 10.0)
+            ? (2.0 * atanf((0.5 * safeW) / fx) * rad2Deg)
+            : (2.0 * atanf(tanf(srcFovYDeg * 0.5 * deg2Rad) * aspect) * rad2Deg)
+
+        let targetDistM: Float
+        let targetLongDeg: Float
+        if aspect < 1.0 {
+            targetDistM = 1.58
+            targetLongDeg = min(max(srcFovYDeg * 0.88, 48.0), 56.0)
+        } else {
+            targetDistM = 1.62
+            let minLongForVert34 = 2.0 * atanf(tanf(17.0 * deg2Rad) * aspect) * rad2Deg
+            let rawLong = max(min(max(srcFovXDeg * 0.86, 52.0), 62.0), minLongForVert34)
+            targetLongDeg = min(max(rawLong, 52.0), 64.0)
+        }
+
+        let longEdgeM = 2.0 * targetDistM * tanf(targetLongDeg * 0.5 * deg2Rad)
+        let winH = (aspect >= 1.0) ? (longEdgeM / aspect) : longEdgeM
+        let halfH = winH * 0.5
+        let isUpright = abs(placementPitchDeg) <= 12.0 && abs(placementRollDeg) <= 12.0
+
+        let baseYOffsetM: Float
+        if videoBgRemoved && isUpright {
+            baseYOffsetM = min(max(roomFloorY + halfH + 0.06, -0.52), -0.05)
+        } else if !videoBgRemoved {
+            baseYOffsetM = (aspect < 0.85) ? -0.08 : 0.0
+        } else {
+            baseYOffsetM = 0.0
+        }
+
+        return RealRoomScaleAdjust(
+            applied: true,
+            targetDistM: targetDistM,
+            targetLongDeg: targetLongDeg,
+            baseYOffsetM: baseYOffsetM
+        )
+    }
+
+    private static func roomAmbientTintForEnv(_ envSpec: SplatEnvSpec, isCutout: Bool) -> SIMD4<Float> {
+        guard envSpec.isRoomShellEnv else {
+            return SIMD4<Float>(1.0, 1.0, 1.0, 0.0)
+        }
+        let strength: Float = isCutout ? 0.14 : 0.06
+        switch envSpec.canonicalId {
+        case "cozy_pink_bedroom":
+            return SIMD4<Float>(1.03, 0.985, 0.975, strength)
+        case "seaside_villa_suite":
+            return SIMD4<Float>(0.995, 1.005, 1.02, strength)
+        case "alpine_terrace":
+            return SIMD4<Float>(0.98, 1.00, 1.03, strength)
+        case "sky_lounge":
+            return SIMD4<Float>(1.02, 0.995, 0.96, strength)
+        default:
+            return SIMD4<Float>(1.0, 1.0, 1.0, strength)
+        }
     }
 
     private static func computeWindowWorldMetrics(
@@ -4298,8 +5624,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         winDistOverride: Float?,
         winScaleOverride: Float?,
         immersiveTheater: Bool,
-        spatialMeta: [String: Any]
-    ) -> (winDistM: Float, winW: Float, winH: Float, winHalfW: Float, winHalfH: Float) {
+        spatialMeta: [String: Any],
+        isRealRoom: Bool = false,
+        roomFloorY: Float = -1.35,
+        videoBgRemoved: Bool = false,
+        placementPitchDeg: Float = 0.0,
+        placementRollDeg: Float = 0.0
+    ) -> (winDistM: Float, winW: Float, winH: Float, winHalfW: Float, winHalfH: Float, baseYOffsetM: Float) {
         let winDict = spatialMeta["window"] as? [String: Any] ?? [:]
         let vwDict = spatialMeta["vision_window"] as? [String: Any] ?? [:]
         let cropX0 = (winDict["crop_x0"] as? NSNumber)?.floatValue ?? 0.0
@@ -4314,39 +5645,73 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effH = (winPxHRaw.isFinite && winPxHRaw > 0.0) ? winPxHRaw : max(cropH, 1.0)
         let aspect = min(max(effW / max(effH, 1.0), 0.25), 4.0)
 
-        let rsoDict = spatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
-        let metaWinDistRaw = SpatialHdrMetalView.numericFloat(vwDict["window_dist_m"]) ?? 0.0
-        let rsoWinDistRaw = SpatialHdrMetalView.numericFloat(rsoDict["recommended_window_dist_m"]) ?? 0.0
-        let rsoWinDist: Float? = (rsoWinDistRaw.isFinite && rsoWinDistRaw > 0.0) ? min(max(rsoWinDistRaw, 1.05), 2.00) : nil
-        let baseDist: Float = rsoWinDist ?? ((metaWinDistRaw.isFinite && metaWinDistRaw > 0.0) ? metaWinDistRaw : 1.40)
-        let rawDist = winDistOverride ?? baseDist
-        let winDistM = min(max((rawDist.isFinite && rawDist > 0.0) ? rawDist : 1.40, 0.65), 2.50)
+        let (rawFx, rawFy) = SpatialHdrMetalView.extractRawFocalLengths(spatialMeta: spatialMeta)
+        let roomAdj = SpatialHdrMetalView.computeRealRoomScaleAdjust(
+            winPxW: effW,
+            winPxH: effH,
+            fx: rawFx,
+            fy: rawFy,
+            isRealRoom: isRealRoom,
+            immersiveTheater: immersiveTheater,
+            winDistOverride: winDistOverride,
+            winScaleOverride: winScaleOverride,
+            roomFloorY: roomFloorY,
+            videoBgRemoved: videoBgRemoved,
+            placementPitchDeg: placementPitchDeg,
+            placementRollDeg: placementRollDeg
+        )
 
-        let metaScaleRaw = SpatialHdrMetalView.numericFloat(vwDict["window_scale"])
-            ?? SpatialHdrMetalView.numericFloat(winDict["window_scale"])
-            ?? 1.0
-        let rsoScaleRaw = SpatialHdrMetalView.numericFloat(rsoDict["recommended_window_scale"]) ?? 0.0
-        let rsoScale: Float? = (rsoScaleRaw.isFinite && rsoScaleRaw > 0.0) ? min(max(rsoScaleRaw, 0.72), 1.25) : nil
-        let baseScale: Float = rsoScale ?? ((metaScaleRaw.isFinite && metaScaleRaw > 0.0) ? metaScaleRaw : 1.00)
-        let rawScale = winScaleOverride ?? baseScale
-        let scale = min(max((rawScale.isFinite && rawScale > 0.0) ? rawScale : 1.00, 0.60), 2.00)
+        let winDistM: Float
+        let scale: Float
+        let longEdgeDeg: Float
+        let baseYOffsetM: Float
 
-        let metaLongDegRaw = SpatialHdrMetalView.numericFloat(vwDict["long_edge_deg"])
-            ?? SpatialHdrMetalView.numericFloat(winDict["long_edge_deg"])
-        let rawLongDeg: Float
-        if immersiveTheater {
-            rawLongDeg = (aspect >= 1.2) ? 62.0 : 52.0
-        } else if let metaDeg = metaLongDegRaw, metaDeg > 0.0 {
-            rawLongDeg = metaDeg
+        if roomAdj.applied {
+            winDistM = roomAdj.targetDistM
+            scale = 1.0
+            longEdgeDeg = roomAdj.targetLongDeg
+            baseYOffsetM = roomAdj.baseYOffsetM
         } else {
-            rawLongDeg = 42.0
+            let rsoDict = spatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
+            let metaWinDistRaw = SpatialHdrMetalView.numericFloat(vwDict["window_dist_m"]) ?? 0.0
+            let rsoWinDistRaw = SpatialHdrMetalView.numericFloat(rsoDict["recommended_window_dist_m"]) ?? 0.0
+            let rsoWinDist: Float? = (rsoWinDistRaw.isFinite && rsoWinDistRaw > 0.0) ? min(max(rsoWinDistRaw, 1.05), 2.00) : nil
+            let inRealRoomImmersive = isRealRoom && immersiveTheater && winDistOverride == nil && winScaleOverride == nil
+            let baseDist: Float = rsoWinDist ?? ((metaWinDistRaw.isFinite && metaWinDistRaw > 0.0) ? metaWinDistRaw : 1.40)
+            let rawDist = winDistOverride ?? (inRealRoomImmersive ? max(baseDist, 1.88) : baseDist)
+            winDistM = min(max((rawDist.isFinite && rawDist > 0.0) ? rawDist : 1.40, 0.65), 2.50)
+
+            let metaScaleRaw = SpatialHdrMetalView.numericFloat(vwDict["window_scale"])
+                ?? SpatialHdrMetalView.numericFloat(winDict["window_scale"])
+                ?? 1.0
+            let rsoScaleRaw = SpatialHdrMetalView.numericFloat(rsoDict["recommended_window_scale"]) ?? 0.0
+            let rsoScale: Float? = (rsoScaleRaw.isFinite && rsoScaleRaw > 0.0) ? min(max(rsoScaleRaw, 0.72), 1.25) : nil
+            let baseScale: Float = rsoScale ?? ((metaScaleRaw.isFinite && metaScaleRaw > 0.0) ? metaScaleRaw : 1.00)
+            let rawScale = winScaleOverride ?? baseScale
+            scale = min(max((rawScale.isFinite && rawScale > 0.0) ? rawScale : 1.00, 0.60), 2.00)
+
+            let metaLongDegRaw = SpatialHdrMetalView.numericFloat(vwDict["long_edge_deg"])
+                ?? SpatialHdrMetalView.numericFloat(winDict["long_edge_deg"])
+            let rawLongDeg: Float
+            if immersiveTheater {
+                if inRealRoomImmersive {
+                    rawLongDeg = (aspect >= 1.2) ? 74.0 : 64.0
+                } else {
+                    rawLongDeg = (aspect >= 1.2) ? 62.0 : 52.0
+                }
+            } else if let metaDeg = metaLongDegRaw, metaDeg > 0.0 {
+                rawLongDeg = metaDeg
+            } else {
+                rawLongDeg = 42.0
+            }
+            longEdgeDeg = min(max(rawLongDeg, 20.0), 88.0)
+            baseYOffsetM = 0.0
         }
-        let longEdgeDeg = min(max(rawLongDeg, 20.0), 88.0)
 
         let longEdgeM = 2.0 * winDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
         let winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
         let winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
-        return (winDistM, winW, winH, winW * 0.5, winH * 0.5)
+        return (winDistM, winW, winH, winW * 0.5, winH * 0.5, baseYOffsetM)
     }
 
     private static func computeMonoWideFovTanY(
@@ -4505,19 +5870,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let maxDepth = posFloat(v2SpatialMeta, "max_depth_m", posFloat(v2SpatialMeta, "maxDepth", 50.0))
         let decode12Bit = boolParam(v2SpatialMeta, "decode_12bit", boolParam(v2SpatialMeta, "decode12Bit", true))
 
+        let envSpec = resolveEnvSpec(v2EnvId)
+        let effectiveRoomFloorY: Float = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
+        let videoBgRemovedEarly = (!is3dgs) && v2VideoBgRemoved
         let winMetrics = SpatialHdrMetalView.computeWindowWorldMetrics(
             srcW: srcW,
             srcH: srcH,
             winDistOverride: v2WindowDistOverride,
             winScaleOverride: v2WindowScaleOverride,
             immersiveTheater: v2ImmersiveTheater,
-            spatialMeta: v2SpatialMeta
+            spatialMeta: v2SpatialMeta,
+            isRealRoom: envSpec.isRoomShellEnv,
+            roomFloorY: effectiveRoomFloorY,
+            videoBgRemoved: videoBgRemovedEarly,
+            placementPitchDeg: v2PlacementPitchDeg,
+            placementRollDeg: v2PlacementRollDeg
         )
         let winDistM = winMetrics.winDistM
         let winHalfW = winMetrics.winHalfW
         let winHalfH = winMetrics.winHalfH
 
-        let envSpecEarly = SpzCodec.normalizeEnvSpec(v2EnvId)
         let qPlace = NativePoseFusionEngine.eulerYxzDegToQuat(
             yawDeg: v2PlacementYawDeg,
             pitchDeg: v2PlacementPitchDeg,
@@ -4525,10 +5897,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
         let winUpW = simd_normalize(qPlace.act(SIMD3<Float>(0, 1, 0)))
         let winRightW = simd_normalize(qPlace.act(SIMD3<Float>(1, 0, 0)))
-        var winCenterY = v2PlacementOffset.y
+        var winCenterY = winMetrics.baseYOffsetM + v2PlacementOffset.y
         if winCenterY < -0.05 || abs(v2PlacementPitchDeg) > 12.0 || abs(v2PlacementRollDeg) > 12.0 {
             let winWorldHalfY = abs(winUpW.y) * winHalfH + abs(winRightW.y) * winHalfW
-            winCenterY = max(envSpecEarly.defaultFloorY + winWorldHalfY + 0.04, winCenterY)
+            winCenterY = max(effectiveRoomFloorY + winWorldHalfY + 0.04, winCenterY)
         }
         let winCenterW = SIMD3<Float>(
             v2PlacementOffset.x,
@@ -4539,20 +5911,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         winWorld.columns.3 = SIMD4<Float>(winCenterW.x, winCenterW.y, winCenterW.z, 1.0)
         let winNormalW = simd_normalize(qPlace.act(SIMD3<Float>(0, 0, 1)))
 
-        var subjectOffsetZ: Float = is3dgs ? 0.0 : 0.16
-        if !is3dgs,
-           let rso = v2SpatialMeta["real_scale_optics"] as? [String: Any],
-           let rawOff = SpatialHdrMetalView.numericFloat(rso["subject_front_offset_m"]) {
-            subjectOffsetZ = min(max(rawOff, 0.04), 0.55)
-        }
-        let rawDistM = simd_dot(pose.headPos - winCenterW, winNormalW) + subjectOffsetZ
+        let distToWindowM = SpatialHdrMetalView.distanceToBoundedWindowQuad(
+            headPos: pose.headPos,
+            winCenterW: winCenterW,
+            winRightW: winRightW,
+            winUpW: winUpW,
+            winNormalW: winNormalW,
+            halfW: winHalfW,
+            halfH: winHalfH
+        )
         let cushion = SpatialHdrMetalView.computeNearFieldCushion(
-            rawDistM: rawDistM,
+            distToWindowM: distToWindowM,
             isSbs: isSbs,
             isBulletScene: is3dgs && (v2BulletMode == "scene")
         )
-        let pushN = cushion.effDistM - rawDistM
-        let effHeadPos = pose.headPos + winNormalW * pushN
+        let effHeadPos = pose.headPos
         let zNearM = cushion.zNearM
 
         let effIpdMm = isSbs ? SpatialHdrMetalView.computePercivalComfortIpd(ipdMm: v2IpdMm, effDistM: cushion.effDistM) : 0.0
@@ -4634,8 +6007,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "rightProjMat": rightProjArr,
             "effIpdMm": Double(effIpdMm),
             "dPhysM": Double(cushion.effDistM),
+            "macroZoom": Double(cushion.macroZoom),
             "monoFovYDeg": monoFovYDeg,
             "winDistM": Double(winDistM),
+            "winWidthM": Double(winMetrics.winW),
+            "winHeightM": Double(winMetrics.winH),
+            "baseYOffsetM": Double(winMetrics.baseYOffsetM),
             "zNearM": Double(zNearM),
             "headPos": [Double(effHeadPos.x), Double(effHeadPos.y), Double(effHeadPos.z)],
             "headQuat": [Double(pose.headQuat.imag.x), Double(pose.headQuat.imag.y), Double(pose.headQuat.imag.z), Double(pose.headQuat.real)],
@@ -4670,8 +6047,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let featherRatio = min(max(rawFeatherRatio, 0.0), 0.25)
         let winCornerR = floatParam(v2SpatialMeta, "winCornerR", max(0.035, minHalf * max(cornerRatio * 2.0, 0.12)))
         let winFeatherM = floatParam(v2SpatialMeta, "winFeatherM", min(max(minHalf * 2.0 * featherRatio, 0.020), 0.074))
-        let envSpec = SpzCodec.normalizeEnvSpec(v2EnvId)
-        let daylightMode = floatParam(v2SpatialMeta, "daylightMode", envSpec.defaultDaylight)
+        let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(v2SpatialMeta, "daylightMode", envSpec.defaultDaylight)
 
         // Exact LDI3 rigid portal pivot transform matching visionWindowRenderer.js (_buildNativeHdrFrameState)
         // so placementPose (pitch/yaw/roll/offset) transforms BOTH window portal AND 3D LDI3 room coherently.
@@ -4704,11 +6080,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         ))
         let ldiModelMat = winWorld * pivotMat
 
-        let usePortalStencil = !v2ImmersiveTheater
+        let videoBgRemovedEff = (!is3dgs) && v2VideoBgRemoved
+        let usePortalStencil = (!v2ImmersiveTheater) && (!videoBgRemovedEff)
         let frustumFeatherVal: Float = v2ImmersiveTheater ? 0.085 : 0.0
-        let glassDissolveVal: Float = v2ImmersiveTheater ? 1.0 : 0.0
+        let glassDissolveVal: Float = (v2ImmersiveTheater || videoBgRemovedEff) ? 1.0 : 0.0
         let apertureExpandVal: Float = v2ImmersiveTheater ? 1.08 : 1.0
         let showBoxFrameEff = usePortalStencil && v2ShowBoxFrame
+
+        // Real oblique viewing cosine & anti-stripe relief attenuation (eliminates "条状画面" on tilted/yawed placement!)
+        let eyeToWinVec = effHeadPos - winCenterW
+        let eyeToWinLen = simd_length(eyeToWinVec)
+        let absCosTheta: Float = (eyeToWinLen > 1e-4)
+            ? min(max(abs(simd_dot(eyeToWinVec / eyeToWinLen, winNormalW)), 0.0), 1.0)
+            : 1.0
+        let viewReliefAtten = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.16, edge1: 0.68, x: absCosTheta)
+        let viewReliefAttenBg = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.22, edge1: 0.74, x: absCosTheta)
+        let internalReliefAtten = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
+        let jambsActive = (!videoBgRemovedEff) && showBoxFrameEff && (absCosTheta < 0.94)
 
         var out: [String: Any] = [
             "mode": is3dgs ? "splat3dgs" : "videoPortal",
@@ -4724,6 +6112,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "leftEyeWorld": [NSNumber(value: leftEyeW.x), NSNumber(value: leftEyeW.y), NSNumber(value: leftEyeW.z)],
             "rightEyeWorld": [NSNumber(value: rightEyeW.x), NSNumber(value: rightEyeW.y), NSNumber(value: rightEyeW.z)],
             "headWorld": [NSNumber(value: effHeadPos.x), NSNumber(value: effHeadPos.y), NSNumber(value: effHeadPos.z)],
+            "poseHeadQuat": [
+                NSNumber(value: pose.headQuat.imag.x),
+                NSNumber(value: pose.headQuat.imag.y),
+                NSNumber(value: pose.headQuat.imag.z),
+                NSNumber(value: pose.headQuat.real)
+            ],
             "modelMat": matArr(ldiModelMat),
             "winWorldMat": matArr(winWorld),
             "srcWidth": NSNumber(value: srcW),
@@ -4738,6 +6132,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "portalPlaneZ": NSNumber(value: zFgRef),
             "depthAnchorZ": NSNumber(value: zFgRef),
             "depthRelief": NSNumber(value: v2ReliefScale),
+            "absCosTheta": NSNumber(value: absCosTheta),
+            "viewReliefAtten": NSNumber(value: viewReliefAtten),
+            "viewReliefAttenBg": NSNumber(value: viewReliefAttenBg),
+            "internalReliefAtten": NSNumber(value: internalReliefAtten),
+            "jambsActive": jambsActive,
+            "videoBgRemoved": videoBgRemovedEff,
             "winHalfW": NSNumber(value: winHalfW * apertureExpandVal),
             "winHalfH": NSNumber(value: winHalfH * apertureExpandVal),
             "winCornerR": NSNumber(value: winCornerR),
@@ -4795,7 +6195,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             winDistOverride: v2WindowDistOverride,
             winScaleOverride: v2WindowScaleOverride,
             immersiveTheater: false,
-            spatialMeta: v2SpatialMeta
+            spatialMeta: v2SpatialMeta,
+            isRealRoom: envSpec.isRoomShellEnv,
+            roomFloorY: effectiveRoomFloorY,
+            videoBgRemoved: (v2BulletMode == "scene"),
+            placementPitchDeg: v2PlacementPitchDeg,
+            placementRollDeg: v2PlacementRollDeg
         )
         let sceneWinDistM = min(max(humanMetrics.winDistM, 0.90), 1.80)
         let sceneWinW = humanMetrics.winW
@@ -4878,9 +6283,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             splatLocalMat.columns.1.y = -1.0
             splatLocalMat.columns.2.z = -1.0
             splatLocalMat.columns.3 = SIMD4<Float>(-cx, -cy, -cz, 1.0)
-            baseAnchorY = isPortraitSubject
-                ? -0.02
-                : ((v2EnvId == "alpine_terrace") ? (isCloseOrLandscape ? 0.04 : 0.03) : 0.02)
+            if envSpec.isRoomShellEnv && v2BulletMode == "scene" && abs(v2PlacementPitchDeg) <= 12.0 && abs(v2PlacementRollDeg) <= 12.0 {
+                let subHalfH = 0.5 * rawH * effScale
+                baseAnchorY = min(max(effectiveRoomFloorY + subHalfH + 0.06, -0.52), -0.05)
+            } else {
+                baseAnchorY = isPortraitSubject
+                    ? -0.02
+                    : (envSpec.isRoomShellEnv ? (isCloseOrLandscape ? 0.04 : 0.03) : 0.02)
+            }
             clearHx = max(0.08, rawW * 0.48 * effScale)
             clearHy = max(0.10, rawH * 0.48 * effScale)
             clearHz = max(0.08, rawD * 0.45 * effScale)
@@ -4911,7 +6321,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 splatLocalMat.columns.2.z = -1.0
             }
             splatLocalMat.columns.3 = SIMD4<Float>(-cxGl, -cyGl, -czGl, 1.0)
-            baseAnchorY = isLandscapeWin ? 0.0 : -0.04
+            if envSpec.isRoomShellEnv && v2BulletMode == "scene" && abs(v2PlacementPitchDeg) <= 12.0 && abs(v2PlacementRollDeg) <= 12.0 {
+                baseAnchorY = humanMetrics.baseYOffsetM
+            } else {
+                baseAnchorY = isLandscapeWin ? 0.0 : -0.04
+            }
             clearHx = max(0.08, min(1.20, sceneWinW * 0.45 * bScale))
             clearHy = max(0.10, min(1.20, sceneWinH * 0.45 * bScale))
             clearHz = max(0.08, min(0.60, zCore * 0.40 * effScale))
@@ -4937,12 +6351,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let envNearNudge: Float = (v2EnvId == "alpine_terrace") ? -0.02 : 0.0
         var anchorY = baseAnchorY + bYOff + v2PlacementOffset.y
-        if v2PlacementOffset.y < -0.05 || abs(v2PlacementPitchDeg) > 12.0 || abs(v2PlacementRollDeg) > 12.0 {
+        if anchorY < -0.05 || v2PlacementOffset.y < -0.05 || abs(v2PlacementPitchDeg) > 12.0 || abs(v2PlacementRollDeg) > 12.0 {
             let rxS = qSplat.act(SIMD3<Float>(1, 0, 0))
             let ryS = qSplat.act(SIMD3<Float>(0, 1, 0))
             let rzS = qSplat.act(SIMD3<Float>(0, 0, 1))
             let backClearM = abs(rxS.y) * clearHx + abs(ryS.y) * clearHy + abs(rzS.y) * clearHz + 0.04
-            anchorY = max(envSpec.defaultFloorY + backClearM, anchorY)
+            anchorY = max(effectiveRoomFloorY + backClearM, anchorY)
         }
         let splatAnchorPos = SIMD3<Float>(
             v2PlacementOffset.x,
@@ -4987,6 +6401,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         out["portalFeatherFrac"] = NSNumber(value: Float(0.092))
         out["splatAnchorPos"] = [NSNumber(value: splatAnchorPos.x), NSNumber(value: splatAnchorPos.y), NSNumber(value: splatAnchorPos.z)]
         out["splatShadowRadiusM"] = NSNumber(value: shadowRadiusM)
+        out["splatFloorY"] = NSNumber(value: effectiveRoomFloorY)
 
         let skipMetaKeys: Set<String> = [
             "intrinsics", "mode", "layer_rects", "box", "camera", "window",
@@ -5182,13 +6597,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let depthAnchorZ = floatParam(state, "depthAnchorZ", zFgRef)
         let usePortalStencil = boolParam(state, "usePortalStencil", true)
         let showBoxFrame = boolParam(state, "showBoxFrame", v2ShowBoxFrame)
-        let boxFrameBoost: Float = (usePortalStencil && showBoxFrame) ? 1.0 : 0.0
         let portalEdgePolish = floatParam(state, "portalEdgePolish", 0.0)
         let frustumFeather = floatParam(state, "frustumFeather", 0.0)
         let portalOpacity = floatParam(state, "portalOpacity", 1.0)
         let jambsActive = boolParam(state, "jambsActive", false)
         let wallFade = floatParam(state, "wallFade", 1.0)
-        let daylightMode = floatParam(state, "daylightMode", 1.0)
+        let rawDaylightMode = floatParam(state, "daylightMode", 1.0)
 
         let winHalfW = floatParam(state, "winHalfW", 0.40)
         let winHalfH = floatParam(state, "winHalfH", 0.65)
@@ -5221,25 +6635,76 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
         let envStr = (state["envId"] as? String) ?? (state["spatialEnvId"] as? String) ?? v2EnvId
-        let envSpec = SpzCodec.normalizeEnvSpec(envStr)
+        let envSpec = resolveEnvSpec(envStr)
+        let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : rawDaylightMode
         let renderRoomBackdrop = nativeV2Configured || boolParam(state, "renderRoomBackdrop", false)
         if renderRoomBackdrop {
             ensurePanoTextureForEnv(envStr)
         }
-        let hasPano = renderRoomBackdrop && (envSpec.panoName != nil) && (activePanoKey == envSpec.panoName) && (activePanoTex != nil)
+        let videoBgRemoved = boolParam(state, "videoBgRemoved", v2VideoBgRemoved)
+        let usePortalStencilEff = usePortalStencil && !videoBgRemoved
+        let boxFrameBoostEff: Float = (usePortalStencilEff && showBoxFrame) ? 1.0 : 0.0
+        let jambsActiveEff = (!videoBgRemoved) && jambsActive
+
+        // Fallback oblique cosine calculation if state came from legacy JS without absCosTheta
+        let headWorldMid = parseVec3(state["headWorld"]) ?? (0.5 * (leftEyeW + rightEyeW))
+        let winCenterWorld = SIMD3<Float>(winWorld.columns.3.x, winWorld.columns.3.y, winWorld.columns.3.z)
+        let winNormalWorld = simd_normalize(SIMD3<Float>(winWorld.columns.2.x, winWorld.columns.2.y, winWorld.columns.2.z))
+        let relHeadWin = headWorldMid - winCenterWorld
+        let relHeadLen = simd_length(relHeadWin)
+        let computedAbsCos: Float = (relHeadLen > 1e-4)
+            ? min(max(abs(simd_dot(relHeadWin / relHeadLen, winNormalWorld)), 0.0), 1.0)
+            : 1.0
+        let absCosTheta = floatParam(state, "absCosTheta", computedAbsCos)
+        let effViewReliefAtten = state["viewReliefAtten"] != nil
+            ? viewReliefAtten
+            : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.16, edge1: 0.68, x: absCosTheta)
+        let effViewReliefAttenBg = state["viewReliefAttenBg"] != nil
+            ? viewReliefAttenBg
+            : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.22, edge1: 0.74, x: absCosTheta)
+        let effInternalReliefAtten = state["internalReliefAtten"] != nil
+            ? internalReliefAtten
+            : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
+        let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, 0.0, 0.0)
+        let roomAmbientTintVec = SpatialHdrMetalView.roomAmbientTintForEnv(envSpec, isCutout: videoBgRemoved)
+
+        // HDR Unified Room <-> Video Lighting, Dynamic Range & Color Harmony (Native Apple XDR EDR)
+        let hdrActiveNow = isHdrActiveNow()
+        let roomHdrPeak: Float = hdrActiveNow ? min(max(1.0 + (liveHeadroom - 1.0) * 0.62, 1.0), 1.85) : 1.0
+        let bounceStrengthEff: Float = envSpec.isRoomShellEnv ? 1.0 : ((envSpec.envKind == 2) ? 0.85 : 0.0)
+        let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, liveVideoLuma, hdrTuningVec.x)
+        let roomHdrHarmony1 = SIMD4<Float>(liveVideoTint.x, liveVideoTint.y, liveVideoTint.z, 0.0)
+        let roomWinCenterAndBounce = SIMD4<Float>(winCenterWorld.x, winCenterWorld.y, winCenterWorld.z, bounceStrengthEff)
+
+        let headQuatFrame: simd_quatf
+        if let hq = parseVec4(state["poseHeadQuat"]) {
+            let q = simd_quatf(ix: hq.x, iy: hq.y, iz: hq.z, r: hq.w)
+            headQuatFrame = (simd_length(q.vector) > 1e-4) ? simd_normalize(q) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        } else {
+            headQuatFrame = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock).headQuat
+        }
+        let vrOverlaySnap = snapshotVrOverlayForFrame(headPos: headWorldMid, headQuat: headQuatFrame, allowOverlay: isSbs && (captures.isEmpty || captures.contains(where: { $0.0 })))
+
+        let hasPano = renderRoomBackdrop && (envSpec.panoName != nil) && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPanoTex) : dummyPanoTex
+        let use3dRoomShell = renderRoomBackdrop && envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
+        let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
+        let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
+        let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let bgraOutFlag: Float = (activeLayerPixelFormat == .bgra8Unorm) ? 1.0 : 0.0
         let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
         let preDistortBgraFlag: Float = renderingToStereoTex ? 0.0 : bgraOutFlag
-        let activeLdiPipe: MTLRenderPipelineState = (renderingToStereoTex && activeLayerPixelFormat != .rgba16Float)
-            ? (ldiBlendFloat16Pipeline ?? blPipe)
-            : blPipe
-        let activeWallPipe: MTLRenderPipelineState? = (renderingToStereoTex && activeLayerPixelFormat != .rgba16Float)
-            ? (frustumWallFloat16Pipeline ?? frustumWallPipeline)
-            : frustumWallPipeline
-        let activeRoomPipe: MTLRenderPipelineState? = (renderingToStereoTex && activeLayerPixelFormat != .rgba16Float)
-            ? (roomBackdropFloat16Pipeline ?? roomBackdropPipeline)
-            : roomBackdropPipeline
+        let useFloat16Pipes = renderingToStereoTex && (activeLayerPixelFormat != .rgba16Float)
+        let activeLdiPipe: MTLRenderPipelineState = useFloat16Pipes ? (ldiBlendFloat16Pipeline ?? blPipe) : blPipe
+        let activeWallPipe: MTLRenderPipelineState? = useFloat16Pipes ? (frustumWallFloat16Pipeline ?? frustumWallPipeline) : frustumWallPipeline
+        let activeRoomPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomBackdropFloat16Pipeline ?? roomBackdropPipeline) : roomBackdropPipeline
+        let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
+        let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
+        let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
+        let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
+        let activeVrQuadPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrOverlayQuadFloat16Pipeline ?? vrOverlayQuadPipeline) : vrOverlayQuadPipeline
+        let activeVrRetPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrReticleFloat16Pipeline ?? vrReticlePipeline) : vrReticlePipeline
+        let dsAlways = depthStateAlways ?? dsRead
         let v2TightPortalFlag: Float = nativeV2Configured ? 1.0 : 0.0
         let extraFlagsVec = SIMD4<Float>(isFullRange ? 1.0 : 0.0, preDistortBgraFlag, 0.0, v2TightPortalFlag)
         let fullRangeFlag: Float = isFullRange ? 1.0 : 0.0
@@ -5248,20 +6713,109 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             enc.setViewport(viewport)
             enc.setCullMode(.none)
 
-            if renderRoomBackdrop, let rPipe = activeRoomPipe, let pTex = boundPanoTex {
+            // 1. True 6DoF Depth-Displaced 3D Room Shell (depthWrite = true) OR non-room Cinema/Void backdrop
+            if use3dRoomShell, let sPipe = activeShellPipe, let pTex = boundPanoTex,
+               let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
+                var rsu = RoomShellUniforms(
+                    viewProj: vp,
+                    winInvMat: winInv,
+                    portalParams: SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM),
+                    eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, roomFloorY),
+                    modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, preDistortBgraFlag),
+                    panoParams: SIMD4<Float>(roomExposure, usePortalStencilEff ? 1.0 : 0.0, boxFrameBoostEff, 0.0),
+                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony1: roomHdrHarmony1,
+                    winCenterAndBounce: roomWinCenterAndBounce
+                )
+                enc.setRenderPipelineState(sPipe)
+                enc.setDepthStencilState(dsWrite)
+                enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+                enc.setVertexBuffer(sVb, offset: 0, index: 0)
+                enc.setVertexBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 1)
+                enc.setFragmentBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 0)
+                enc.setFragmentTexture(pTex, index: 0)
+                enc.drawIndexedPrimitives(type: .triangle, indexCount: roomShellIdxCount, indexType: .uint32, indexBuffer: sIb, indexBufferOffset: 0)
+            } else if renderRoomBackdrop, let rPipe = activeRoomPipe, let pTex = boundPanoTex {
                 var ru = RoomBackdropUniforms(
                     invViewProj: simd_inverse(vp),
                     winInvMat: winInv,
                     portalParams: SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM),
                     modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, preDistortBgraFlag),
-                    eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, envSpec.defaultFloorY),
-                    panoParams: SIMD4<Float>(envSpec.uCenterOffset, envSpec.exposure, usePortalStencil ? 1.0 : 0.0, boxFrameBoost)
+                    eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, roomFloorY),
+                    panoParams: SIMD4<Float>(roomUCenterOffset, roomExposure, usePortalStencilEff ? 1.0 : 0.0, boxFrameBoostEff),
+                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony1: roomHdrHarmony1,
+                    winCenterAndBounce: roomWinCenterAndBounce
                 )
                 enc.setRenderPipelineState(rPipe)
                 enc.setDepthStencilState(dsRead)
                 enc.setFragmentBytes(&ru, length: MemoryLayout<RoomBackdropUniforms>.stride, index: 0)
                 enc.setFragmentTexture(pTex, index: 0)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+
+            // 2. Grounded floor contact shadows for 3D volumetric room furniture, legacy props & bg-removed video subject
+            if let shPipe = activeShadowPipe {
+                if use3dRoomShell && !activeRoomMeshes.isEmpty {
+                    encodeMeshContactShadows(
+                        enc: enc,
+                        shadowPipe: shPipe,
+                        dsRead: dsRead,
+                        vp: vp,
+                        daylight: daylightMode,
+                        isBgra8Out: preDistortBgraFlag
+                    )
+                }
+                if use3dRoomShell && !activeRoomProps.isEmpty {
+                    encodePropContactShadows(
+                        enc: enc,
+                        shadowPipe: shPipe,
+                        dsRead: dsRead,
+                        vp: vp,
+                        floorY: roomFloorY,
+                        daylight: daylightMode,
+                        isBgra8Out: preDistortBgraFlag
+                    )
+                }
+                if videoBgRemoved {
+                    let subShadowR = max(winHalfW * 1.08, 0.42)
+                    encodeFloorContactShadow(
+                        enc: enc,
+                        shadowPipe: shPipe,
+                        dsRead: dsRead,
+                        vp: vp,
+                        centerX: winCenterWorld.x,
+                        floorY: roomFloorY + 0.006,
+                        centerZ: winCenterWorld.z,
+                        radiusX: subShadowR,
+                        radiusZ: subShadowR * 0.78,
+                        shadowAlpha: (daylightMode > 0.5) ? 0.36 : 0.28,
+                        ringAlpha: 0.0,
+                        daylight: daylightMode,
+                        isBgra8Out: preDistortBgraFlag
+                    )
+                }
+            }
+
+            // 2.5. Real 3D Volumetric Room Furniture Meshes (opaque, depthWrite = true -> LDI3 video depth-tests naturally)
+            if use3dRoomShell && !activeRoomMeshes.isEmpty, let mPipe = activeMeshPipe {
+                encodeRoomMeshes(
+                    enc: enc,
+                    meshPipe: mPipe,
+                    dsWrite: dsWrite,
+                    vp: vp,
+                    eyeW: eyeW,
+                    envCanonicalId: envSpec.canonicalId,
+                    envErpTex: hasPano ? activePanoTex : nil,
+                    hasEnv: hasPano,
+                    envCenterOffset: roomUCenterOffset,
+                    exposure: roomExposure,
+                    sdrWhite: 1.0,
+                    isBgra8Out: preDistortBgraFlag,
+                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony1: roomHdrHarmony1,
+                    winCenterAndBounce: roomWinCenterAndBounce
+                )
             }
 
             enc.setRenderPipelineState(activeLdiPipe)
@@ -5274,9 +6828,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
             let texSizePad = SIMD4<Float>(vidW, vidH, sceneHiSmooth, sceneMidSmooth)
             let reliefBudgets = SIMD4<Float>(l1MaxDeltaZ, l0MaxDeltaZ, fgReliefIso, cliffGuardMin)
-            let viewAttenParams = SIMD4<Float>(viewReliefAtten, viewReliefAttenBg, internalReliefAtten, portalPlaneZ)
+            let viewAttenParams = SIMD4<Float>(effViewReliefAtten, effViewReliefAttenBg, effInternalReliefAtten, portalPlaneZ)
             let bgExpandParams = SIMD4<Float>(bgDepthExpand, bgSepBoost, bgFlatZ, depthAnchorZ)
-            let portalFlags = SIMD4<Float>(usePortalStencil ? 1.0 : 0.0, portalEdgePolish, frustumFeather, portalOpacity)
+            let portalFlags = SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, frustumFeather, portalOpacity)
             let eyeLocalPacked = SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, physicalDepth ? 1.0 : 0.0)
             let hlgFlag: Float = isHlgStream ? 1.0 : 0.0
             let bit10Flag: Float = is10Bit ? 1.0 : 0.0
@@ -5302,7 +6856,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     viewAttenParams: viewAttenParams,
                     bgExpandParams: bgExpandParams,
                     portalFlags: portalFlags,
-                    extraFlags: extraFlagsVec
+                    extraFlags: extraFlagsVec,
+                    obliqueParams: obliqueParamsVec,
+                    roomAmbientTint: roomAmbientTintVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -5312,8 +6868,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: fgIdxCount, indexType: .uint32, indexBuffer: ib1, indexBufferOffset: 0)
             }
 
-            // Pass 2: L0 Background (hardware depthTest rejects behind L1_solid, writes depth elsewhere)
-            if let vb0 = bgVertBuf, let ib0 = bgIdxBuf, bgIdxCount > 0 {
+            // Pass 2: L0 Background (skipped cleanly when `videoBgRemoved == true`)
+            if !videoBgRemoved, let vb0 = bgVertBuf, let ib0 = bgIdxBuf, bgIdxCount > 0 {
                 var u0 = LdiUniforms(
                     viewProj: vp,
                     modelMat: modelMat,
@@ -5333,7 +6889,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     viewAttenParams: viewAttenParams,
                     bgExpandParams: bgExpandParams,
                     portalFlags: portalFlags,
-                    extraFlags: extraFlagsVec
+                    extraFlags: extraFlagsVec,
+                    obliqueParams: obliqueParamsVec,
+                    roomAmbientTint: roomAmbientTintVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -5343,8 +6901,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: bgIdxCount, indexType: .uint32, indexBuffer: ib0, indexBufferOffset: 0)
             }
 
-            // Pass 2.5: Depth-tested Content-Frustum Jamb Walls (fills wide-angle gap behind L1 & beside L0 with ZERO black background & ZERO L1 slicing!)
-            if jambsActive && wallFade > 0.003 && portalOpacity > 0.002,
+            // Pass 2.5: Depth-tested Content-Frustum Jamb Walls (skipped when `videoBgRemoved == true`)
+            if jambsActiveEff && wallFade > 0.003 && portalOpacity > 0.002,
                let wPipe = activeWallPipe,
                let vbw = wallVertBuf,
                let ibw = wallIdxBuf,
@@ -5356,7 +6914,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     rgbRect: l0RgbRect,
                     portalParams: portalParams,
                     eyeLocalAndZ: SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, max(zPortalVal, 0.15)),
-                    wallFlags: SIMD4<Float>(usePortalStencil ? 1.0 : 0.0, portalEdgePolish, daylightMode, portalOpacity * wallFade),
+                    wallFlags: SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, daylightMode, portalOpacity * wallFade),
                     videoFlags: SIMD4<Float>(hlgFlag, bit10Flag, vidW, vidH),
                     extraFlags: SIMD4<Float>(fullRangeFlag, preDistortBgraFlag, 0.0, v2TightPortalFlag)
                 )
@@ -5370,7 +6928,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setRenderPipelineState(activeLdiPipe)
             }
 
-            // Pass 3: L1 Foreground Soft Fringe (0.012 < alpha < 0.965, depthRead only + polygon depthBias prevents Z-fighting seams!)
+            // Pass 3: L1 Foreground Soft Fringe (alpha > 0.02, zero dark fringe, depthRead only)
             if let vb1 = fgVertBuf, let ib1 = fgIdxBuf, fgIdxCount > 0 {
                 var u1f = LdiUniforms(
                     viewProj: vp,
@@ -5391,7 +6949,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     viewAttenParams: viewAttenParams,
                     bgExpandParams: bgExpandParams,
                     portalFlags: portalFlags,
-                    extraFlags: extraFlagsVec
+                    extraFlags: extraFlagsVec,
+                    obliqueParams: obliqueParamsVec,
+                    roomAmbientTint: roomAmbientTintVec
                 )
                 enc.setDepthBias(-1.0, slopeScale: -0.35, clamp: 0.0)
                 enc.setDepthStencilState(dsRead)
@@ -5399,6 +6959,36 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setVertexBytes(&u1f, length: MemoryLayout<LdiUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&u1f, length: MemoryLayout<LdiUniforms>.stride, index: 1)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: fgIdxCount, indexType: .uint32, indexBuffer: ib1, indexBufferOffset: 0)
+            }
+
+            // Pass 4: Layered Photorealistic Foreground Props (depth-tested cleanly against 6DoF room & spatial video)
+            if use3dRoomShell && !activeRoomProps.isEmpty, let pPipe = activePropPipe {
+                enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+                encodeRoomProps(
+                    enc: enc,
+                    propPipe: pPipe,
+                    dsRead: dsRead,
+                    vp: vp,
+                    eyeW: eyeW,
+                    floorY: roomFloorY,
+                    exposure: roomExposure,
+                    isBgra8Out: preDistortBgraFlag,
+                    distRange: nil
+                )
+            }
+
+            // Pass 5: Zero-Lag Native Metal VR UI Quads & Live 60fps Gaze Reticle (PRE-distortion, EXACT same poseSnap & vp!)
+            if let vrSnap = vrOverlaySnap, let qPipe = activeVrQuadPipe, let rPipe = activeVrRetPipe {
+                enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+                encodeVrOverlayEye(
+                    enc: enc,
+                    quadPipe: qPipe,
+                    reticlePipe: rPipe,
+                    dsAlways: dsAlways,
+                    vp: vp,
+                    snap: vrSnap,
+                    isBgra8Out: preDistortBgraFlag
+                )
             }
         }
 
@@ -5420,12 +7010,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) {
             if isSbs {
-                let halfW = Double(drawW / 2)
-                let rightW = Double(drawW - drawW / 2)
-                let fullH = Double(drawH)
-                encodeEye(enc: enc, vp: leftVp, eyeW: leftEyeW, eyeLocal: leftEyeLocal, viewport: MTLViewport(originX: 0, originY: 0, width: halfW, height: fullH, znear: 0, zfar: 1))
-                encodeEye(enc: enc, vp: rightVp, eyeW: rightEyeW, eyeLocal: rightEyeLocal, viewport: MTLViewport(originX: halfW, originY: 0, width: rightW, height: fullH, znear: 0, zfar: 1))
+                let halfW = drawW / 2
+                let rightW = drawW - halfW
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: halfW, height: drawH))
+                encodeEye(enc: enc, vp: leftVp, eyeW: leftEyeW, eyeLocal: leftEyeLocal, viewport: MTLViewport(originX: 0, originY: 0, width: Double(halfW), height: Double(drawH), znear: 0, zfar: 1))
+                enc.setScissorRect(MTLScissorRect(x: halfW, y: 0, width: rightW, height: drawH))
+                encodeEye(enc: enc, vp: rightVp, eyeW: rightEyeW, eyeLocal: rightEyeLocal, viewport: MTLViewport(originX: Double(halfW), originY: 0, width: Double(rightW), height: Double(drawH), znear: 0, zfar: 1))
             } else {
+                enc.setScissorRect(MTLScissorRect(x: 0, y: 0, width: drawW, height: drawH))
                 encodeEye(enc: enc, vp: leftVp, eyeW: leftEyeW, eyeLocal: leftEyeLocal, viewport: MTLViewport(originX: 0, originY: 0, width: Double(drawW), height: Double(drawH), znear: 0, zfar: 1))
             }
             enc.endEncoding()
@@ -5450,7 +7042,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
+        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
            let hPipe = gazeHudPipeline {
             let poseSnap = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock)
             let gaze = updateGazeDwell(headQuat: poseSnap.headQuat, isSbs: isSbs, nowSec: CACurrentMediaTime())
@@ -5521,7 +7113,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func ensureSplatRtTexture(device: MTLDevice, w: Int, h: Int) {
-        if splatRtW == w && splatRtH == h && splatRtTex != nil {
+        if splatRtW == w && splatRtH == h && splatRtTex != nil && splatRtDepthTex != nil {
             return
         }
         splatRtW = w
@@ -5530,35 +7122,1057 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .private
         splatRtTex = device.makeTexture(descriptor: desc)
+
+        let dDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
+        dDesc.usage = .renderTarget
+        dDesc.storageMode = .private
+        splatRtDepthTex = device.makeTexture(descriptor: dDesc)
     }
 
-    private func ensurePanoTextureForEnv(_ envId: String) {
-        let spec = SpzCodec.normalizeEnvSpec(envId)
-        guard let panoName = spec.panoName else { return }
-        if activePanoKey == panoName && activePanoTex != nil { return }
-        if loadingPanoKey == panoName { return }
+    private func ensurePanoTextureForEnv(_ envId: String, forceReload: Bool = false) {
+        let rawLower = envId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isBuiltin = (SpzCodec.canonicalBuiltinEnvId(rawLower) != nil)
+        roomAssetLock.lock()
+        let manifestSnap = parsedRoomManifest
+        let revSnap = activeRoomManifestRev
+        let alreadyUnknownCustom = attemptedUnknownCustomRoomIds.contains(rawLower)
+        roomAssetLock.unlock()
+
+        let spec = SpzCodec.normalizeEnvSpec(envId, manifest: manifestSnap)
+        let hasManifestEntry = !rawLower.isEmpty && (manifestSnap[rawLower] != nil)
+        let pendingCustomLookup = !isBuiltin && !rawLower.isEmpty && !hasManifestEntry && (!alreadyUnknownCustom || forceReload)
+
+        guard spec.isRoomShellEnv || pendingCustomLookup else {
+            if activeRoomShellEnvId != spec.canonicalId {
+                activeRoomShellEnvId = spec.canonicalId
+                activeRoomProps.removeAll()
+                activeRoomMeshes.removeAll()
+                activeRoomMeshesEnvId = ""
+                activeRoomMeshesAllLoaded = false
+                activeRoomLoadSettledEnvId = ""
+                activeRoomHasDepthMesh = false
+            }
+            return
+        }
         guard let dev = device else { return }
 
-        loadingPanoKey = panoName
-        let expectedToken = splatLoadToken
-        splatLoadQueue.async { [weak self] in
-            let tex = SpzCodec.loadPanoTextureSync(device: dev, resourceName: panoName)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if self.loadingPanoKey == panoName {
-                    self.loadingPanoKey = ""
+        let targetKey = pendingCustomLookup ? rawLower : spec.canonicalId
+        let envChanged = (activeRoomShellEnvId != targetKey)
+        if envChanged || roomShellVertBuf == nil || roomShellIdxBuf == nil || roomShellIdxCount == 0 {
+            // Immediately build physically-sized 160x80 3D room shell fallback (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m)
+            // so frame 0 ALREADY has true 6DoF metric parallax while depth PNG & 3D PBR furniture load asynchronously.
+            if let fallbackShell = SpzCodec.buildRoomShellGeometry(
+                device: dev,
+                uCenterOffset: spec.uCenterOffset,
+                dMinM: spec.dMinM,
+                dMaxM: spec.dMaxM,
+                floorY: spec.defaultFloorY
+            ) {
+                roomShellVertBuf = fallbackShell.vb
+                roomShellIdxBuf = fallbackShell.ib
+                roomShellIdxCount = fallbackShell.idxCount
+            }
+            activeRoomShellEnvId = targetKey
+            activeRoomHasDepthMesh = false
+            activeRoomFloorY = spec.defaultFloorY
+            activeRoomExposure = spec.exposure
+            activeRoomUCenterOffset = spec.uCenterOffset
+            if envChanged {
+                activeRoomProps.removeAll()
+                activeRoomMeshes.removeAll()
+                activeRoomMeshesEnvId = ""
+                activeRoomMeshesAllLoaded = false
+                activeRoomLoadSettledEnvId = ""
+
+                // Instant zero-latency room switch from per-(envId, meshId) GPU cache
+                roomAssetLock.lock()
+                let cachedEntry = parsedRoomManifest[targetKey] ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
+                let expectedMeshes = cachedEntry?.meshes ?? []
+                let expectedRev = (cachedEntry?.version.isEmpty == false) ? cachedEntry!.version : revSnap
+                var instantMeshes: [LoadedRoomMesh] = []
+                instantMeshes.reserveCapacity(expectedMeshes.count)
+                for mSpec in expectedMeshes {
+                    let cacheKey = "\(targetKey)|\(mSpec.id)"
+                    let normPath = mSpec.normal ?? ""
+                    let ormPath = mSpec.orm ?? ""
+                    if let hit = roomMeshCache[cacheKey],
+                       hit.meshPath == mSpec.mesh &&
+                       hit.texturePath == mSpec.texture &&
+                       hit.normalPath == normPath &&
+                       hit.ormPath == ormPath &&
+                       hit.cacheRev == expectedRev {
+                        instantMeshes.append(LoadedRoomMesh(
+                            spec: mSpec,
+                            vertexBuffer: hit.vertexBuffer,
+                            indexBuffer: hit.indexBuffer,
+                            indexCount: hit.indexCount,
+                            albedoTexture: hit.albedoTexture,
+                            hasAlbedo: hit.hasAlbedo,
+                            normalTexture: hit.normalTexture,
+                            ormTexture: hit.ormTexture,
+                            bboxMin: hit.bboxMin,
+                            bboxMax: hit.bboxMax
+                        ))
+                    }
                 }
-                guard self.splatLoadToken == expectedToken, let loaded = tex else { return }
-                self.activePanoTex = loaded
-                self.activePanoKey = panoName
+                roomAssetLock.unlock()
+                if !instantMeshes.isEmpty {
+                    activeRoomMeshes = instantMeshes
+                }
+                if !expectedMeshes.isEmpty && instantMeshes.count == expectedMeshes.count {
+                    activeRoomMeshesEnvId = targetKey
+                    activeRoomMeshesAllLoaded = true
+                }
             }
         }
+
+        if !forceReload && !pendingCustomLookup && activeRoomLoadSettledEnvId == targetKey {
+            return
+        }
+        if !forceReload && !pendingCustomLookup && activePanoKey == targetKey && activePanoTex != nil && activeRoomHasDepthMesh && activeRoomMeshesEnvId == targetKey {
+            return
+        }
+        if !forceReload && loadingPanoKey == targetKey {
+            return
+        }
+
+        if forceReload {
+            activeRoomLoadSettledEnvId = ""
+        }
+        loadingPanoKey = targetKey
+        roomLoadGeneration &+= 1
+        let myGen = roomLoadGeneration
+        let remoteBases = currentRemoteAssetBaseUrls()
+        let baseSig = remoteBases.joined(separator: "|")
+        let assetSession = getRoomAssetSession()
+        let fallbackAlbedoTex = dummyWhiteTex ?? dummyPanoTex
+
+        roomLoadQueue.async { [weak self] in
+            guard let self = self else { return }
+
+            // 1. Online-first rooms_manifest.json refresh (remote server -> Library/Caches/SpatialRooms -> Bundle.main)
+            self.roomAssetLock.lock()
+            let needManifestLoad = forceReload || pendingCustomLookup || self.parsedRoomManifest.isEmpty || (self.loadedManifestBaseSig != baseSig && !remoteBases.isEmpty)
+            var cachedManifest = self.parsedRoomManifest
+            var manifestRev = self.activeRoomManifestRev
+            self.roomAssetLock.unlock()
+
+            if needManifestLoad {
+                let loaded = SpzCodec.loadRoomManifestSync(remoteBaseUrls: remoteBases, session: assetSession)
+                self.roomAssetLock.lock()
+                if !loaded.rooms.isEmpty {
+                    self.parsedRoomManifest = loaded.rooms
+                }
+                self.activeRoomManifestRev = loaded.rev
+                self.loadedManifestBaseSig = baseSig
+                if pendingCustomLookup && !rawLower.isEmpty {
+                    if self.parsedRoomManifest[rawLower] == nil {
+                        self.attemptedUnknownCustomRoomIds.insert(rawLower)
+                    } else {
+                        self.attemptedUnknownCustomRoomIds.remove(rawLower)
+                    }
+                }
+                cachedManifest = self.parsedRoomManifest
+                manifestRev = self.activeRoomManifestRev
+                self.roomAssetLock.unlock()
+            }
+
+            let resolvedSpec = SpzCodec.normalizeEnvSpec(envId, manifest: cachedManifest)
+            let canonicalId = resolvedSpec.canonicalId
+            let entry = cachedManifest[canonicalId] ?? SpzCodec.defaultRoomManifestEntries()[canonicalId]
+            let erpFile = entry?.erpFile.isEmpty == false ? entry!.erpFile : (resolvedSpec.panoName ?? "")
+            let depthFile = entry?.depthFile ?? resolvedSpec.depthName
+            let dMinM = entry?.dMinM ?? resolvedSpec.dMinM
+            let dMaxM = entry?.dMaxM ?? resolvedSpec.dMaxM
+            let floorY = entry?.floorY ?? resolvedSpec.defaultFloorY
+            let uCenterOffset = entry?.uCenterOffset ?? resolvedSpec.uCenterOffset
+            let exposure = entry?.exposure ?? resolvedSpec.exposure
+            let meshSpecs = entry?.meshes ?? []
+            let propSpecs = entry?.props ?? []
+            let roomCacheRev = (entry?.version.isEmpty == false) ? entry!.version : manifestRev
+
+            // 2. Load mipmapped 4K ERP JPG texture (used for 6DoF room shell AND Cook-Torrance PBR IBL reflections!)
+            if !erpFile.isEmpty {
+                let erpTex = SpzCodec.loadPanoTextureSync(
+                    device: dev,
+                    resourceName: erpFile,
+                    remoteBaseUrls: remoteBases,
+                    session: assetSession,
+                    cacheRev: roomCacheRev
+                )
+                if let loadedErp = erpTex {
+                    DispatchQueue.main.async {
+                        guard self.roomLoadGeneration == myGen else { return }
+                        self.activePanoTex = loadedErp
+                        self.activePanoKey = canonicalId
+                        self.activeRoomShellEnvId = canonicalId
+                        self.activeRoomFloorY = floorY
+                        self.activeRoomExposure = exposure
+                        self.activeRoomUCenterOffset = uCenterOffset
+                    }
+                }
+            }
+
+            // 3. Load 8-bit grayscale depth PNG and build true 6DoF anti-warp 160x80 3D room shell mesh
+            if let dFile = depthFile, !dFile.isEmpty,
+               let depthData = SpzCodec.loadAssetDataSync(
+                   relativePath: dFile,
+                   defaultExt: "png",
+                   remoteBaseUrls: remoteBases,
+                   session: assetSession,
+                   cacheRev: roomCacheRev
+               ),
+               let decodedDepth = SpzCodec.decodeDepthGrayscale8Sync(data: depthData),
+               let displacedShell = SpzCodec.buildRoomShellGeometry(
+                   device: dev,
+                   uCenterOffset: uCenterOffset,
+                   dMinM: dMinM,
+                   dMaxM: dMaxM,
+                   floorY: floorY,
+                   depthGray: decodedDepth.pixels,
+                   depthW: decodedDepth.width,
+                   depthH: decodedDepth.height
+               ) {
+                DispatchQueue.main.async {
+                    guard self.roomLoadGeneration == myGen else { return }
+                    self.roomShellVertBuf = displacedShell.vb
+                    self.roomShellIdxBuf = displacedShell.ib
+                    self.roomShellIdxCount = displacedShell.idxCount
+                    self.activeRoomShellEnvId = canonicalId
+                    self.activeRoomHasDepthMesh = true
+                    self.activeRoomFloorY = floorY
+                    self.activeRoomExposure = exposure
+                    self.activeRoomUCenterOffset = uCenterOffset
+                }
+            } else if abs(uCenterOffset - spec.uCenterOffset) > 1e-4 || abs(floorY - spec.defaultFloorY) > 1e-4 || canonicalId != targetKey {
+                if let updatedFallback = SpzCodec.buildRoomShellGeometry(
+                    device: dev,
+                    uCenterOffset: uCenterOffset,
+                    dMinM: dMinM,
+                    dMaxM: dMaxM,
+                    floorY: floorY
+                ) {
+                    DispatchQueue.main.async {
+                        guard self.roomLoadGeneration == myGen else { return }
+                        self.roomShellVertBuf = updatedFallback.vb
+                        self.roomShellIdxBuf = updatedFallback.ib
+                        self.roomShellIdxCount = updatedFallback.idxCount
+                        self.activeRoomShellEnvId = canonicalId
+                        self.activeRoomFloorY = floorY
+                        self.activeRoomExposure = exposure
+                        self.activeRoomUCenterOffset = uCenterOffset
+                    }
+                }
+            }
+
+            // 4. Load real 3D volumetric furniture meshes (.sm3d v1/v2 + albedo/normal/ORM mipmapped PBR maps), cached per (envId, meshId)
+            var loadedMeshes: [LoadedRoomMesh] = []
+            loadedMeshes.reserveCapacity(meshSpecs.count)
+            var hasMissingMeshTexture = false
+            for mSpec in meshSpecs {
+                let cacheKey = "\(canonicalId)|\(mSpec.id)"
+                let normPath = mSpec.normal ?? ""
+                let ormPath = mSpec.orm ?? ""
+                self.roomAssetLock.lock()
+                let cachedAsset = self.roomMeshCache[cacheKey]
+                self.roomAssetLock.unlock()
+
+                if let hit = cachedAsset,
+                   hit.meshPath == mSpec.mesh &&
+                   hit.texturePath == mSpec.texture &&
+                   hit.normalPath == normPath &&
+                   hit.ormPath == ormPath &&
+                   hit.cacheRev == roomCacheRev {
+                    loadedMeshes.append(LoadedRoomMesh(
+                        spec: mSpec,
+                        vertexBuffer: hit.vertexBuffer,
+                        indexBuffer: hit.indexBuffer,
+                        indexCount: hit.indexCount,
+                        albedoTexture: hit.albedoTexture,
+                        hasAlbedo: hit.hasAlbedo,
+                        normalTexture: hit.normalTexture,
+                        ormTexture: hit.ormTexture,
+                        bboxMin: hit.bboxMin,
+                        bboxMax: hit.bboxMax
+                    ))
+                    continue
+                }
+
+                guard let sm3dData = SpzCodec.loadAssetDataSync(
+                    relativePath: mSpec.mesh,
+                    defaultExt: "sm3d",
+                    remoteBaseUrls: remoteBases,
+                    session: assetSession,
+                    cacheRev: roomCacheRev
+                ),
+                      let parsed = SpzCodec.parseSm3dMesh(sm3dData) else {
+                    continue
+                }
+
+                let vbLen = parsed.vertexFloats.count * MemoryLayout<Float>.stride
+                let ibLen = parsed.indices.count * MemoryLayout<UInt32>.stride
+                let vbOpt: MTLBuffer? = parsed.vertexFloats.withUnsafeBytes { ptr in
+                    guard let base = ptr.baseAddress else { return nil }
+                    return dev.makeBuffer(bytes: base, length: vbLen, options: .storageModeShared)
+                }
+                let ibOpt: MTLBuffer? = parsed.indices.withUnsafeBytes { ptr in
+                    guard let base = ptr.baseAddress else { return nil }
+                    return dev.makeBuffer(bytes: base, length: ibLen, options: .storageModeShared)
+                }
+                guard let vb = vbOpt, let ib = ibOpt else { continue }
+
+                var albedoTexOpt: MTLTexture? = nil
+                if !mSpec.texture.isEmpty,
+                   let texData = SpzCodec.loadAssetDataSync(
+                       relativePath: mSpec.texture,
+                       defaultExt: "jpg",
+                       remoteBaseUrls: remoteBases,
+                       session: assetSession,
+                       cacheRev: roomCacheRev
+                   ) {
+                    albedoTexOpt = SpzCodec.loadTextureFromDataSync(
+                        device: dev,
+                        data: texData,
+                        maxWidth: 2048,
+                        maxHeight: 2048,
+                        generateMipmaps: true
+                    )
+                }
+                var normalTexOpt: MTLTexture? = nil
+                if !normPath.isEmpty,
+                   let nData = SpzCodec.loadAssetDataSync(
+                       relativePath: normPath,
+                       defaultExt: "jpg",
+                       remoteBaseUrls: remoteBases,
+                       session: assetSession,
+                       cacheRev: roomCacheRev
+                   ) {
+                    normalTexOpt = SpzCodec.loadTextureFromDataSync(
+                        device: dev,
+                        data: nData,
+                        maxWidth: 2048,
+                        maxHeight: 2048,
+                        generateMipmaps: true
+                    )
+                }
+                var ormTexOpt: MTLTexture? = nil
+                if !ormPath.isEmpty,
+                   let oData = SpzCodec.loadAssetDataSync(
+                       relativePath: ormPath,
+                       defaultExt: "jpg",
+                       remoteBaseUrls: remoteBases,
+                       session: assetSession,
+                       cacheRev: roomCacheRev
+                   ) {
+                    ormTexOpt = SpzCodec.loadTextureFromDataSync(
+                        device: dev,
+                        data: oData,
+                        maxWidth: 2048,
+                        maxHeight: 2048,
+                        generateMipmaps: true
+                    )
+                }
+
+                let albedoComplete = mSpec.texture.isEmpty || (albedoTexOpt != nil)
+                let normalComplete = normPath.isEmpty || (normalTexOpt != nil)
+                let ormComplete = ormPath.isEmpty || (ormTexOpt != nil)
+                let textureComplete = albedoComplete && normalComplete && ormComplete
+                if !textureComplete {
+                    hasMissingMeshTexture = true
+                }
+                guard let finalAlbedoTex = albedoTexOpt ?? fallbackAlbedoTex else { continue }
+                let hasAlbedo = (albedoTexOpt != nil)
+
+                if textureComplete {
+                    let cachedEntryAsset = CachedRoomMeshAsset(
+                        meshPath: mSpec.mesh,
+                        texturePath: mSpec.texture,
+                        normalPath: normPath,
+                        ormPath: ormPath,
+                        cacheRev: roomCacheRev,
+                        vertexBuffer: vb,
+                        indexBuffer: ib,
+                        indexCount: parsed.indexCount,
+                        albedoTexture: finalAlbedoTex,
+                        hasAlbedo: hasAlbedo,
+                        normalTexture: normalTexOpt,
+                        ormTexture: ormTexOpt,
+                        bboxMin: parsed.bboxMin,
+                        bboxMax: parsed.bboxMax
+                    )
+                    self.roomAssetLock.lock()
+                    self.roomMeshCache[cacheKey] = cachedEntryAsset
+                    self.roomAssetLock.unlock()
+                }
+
+                loadedMeshes.append(LoadedRoomMesh(
+                    spec: mSpec,
+                    vertexBuffer: vb,
+                    indexBuffer: ib,
+                    indexCount: parsed.indexCount,
+                    albedoTexture: finalAlbedoTex,
+                    hasAlbedo: hasAlbedo,
+                    normalTexture: normalTexOpt,
+                    ormTexture: ormTexOpt,
+                    bboxMin: parsed.bboxMin,
+                    bboxMax: parsed.bboxMax
+                ))
+            }
+
+            // 5. Load legacy layered foreground RGBA prop PNGs (empty in spatial_rooms_manifest/2)
+            var loadedProps: [LoadedRoomProp] = []
+            loadedProps.reserveCapacity(propSpecs.count)
+            for pSpec in propSpecs {
+                if let pData = SpzCodec.loadAssetDataSync(
+                    relativePath: pSpec.file,
+                    defaultExt: "png",
+                    remoteBaseUrls: remoteBases,
+                    session: assetSession,
+                    cacheRev: roomCacheRev
+                ),
+                   let pTex = SpzCodec.loadTextureFromDataSync(
+                       device: dev,
+                       data: pData,
+                       maxWidth: 1024,
+                       maxHeight: 1024
+                   ) {
+                    loadedProps.append(LoadedRoomProp(spec: pSpec, texture: pTex))
+                }
+            }
+
+            let allMeshesLoaded = (loadedMeshes.count == meshSpecs.count) && !hasMissingMeshTexture
+            DispatchQueue.main.async {
+                if self.loadingPanoKey == targetKey || self.loadingPanoKey == canonicalId {
+                    self.loadingPanoKey = ""
+                }
+                guard self.roomLoadGeneration == myGen else { return }
+                self.activeRoomShellEnvId = canonicalId
+                self.activeRoomMeshes = loadedMeshes
+                self.activeRoomMeshesEnvId = canonicalId
+                self.activeRoomMeshesAllLoaded = allMeshesLoaded
+                self.activeRoomLoadSettledEnvId = canonicalId
+                self.activeRoomProps = loadedProps
+                self.activeRoomFloorY = floorY
+                self.activeRoomExposure = exposure
+                self.activeRoomUCenterOffset = uCenterOffset
+            }
+        }
+    }
+
+    // MARK: - Grounded Shadows, Real 3D Volumetric Furniture Meshes, Legacy Props & Native Metal VR Overlay Compositor
+
+    private static func roomMeshModelMatrix(spec: RoomMeshSpec) -> simd_float4x4 {
+        let s = (spec.scale.isFinite && spec.scale > 0.01) ? spec.scale : 1.0
+        let rad = (spec.yawDeg.isFinite ? spec.yawDeg : 0.0) * Float.pi / 180.0
+        let c = cosf(rad)
+        let sn = sinf(rad)
+        return simd_float4x4(columns: (
+            SIMD4<Float>(c * s, 0.0, -sn * s, 0.0),
+            SIMD4<Float>(0.0, s, 0.0, 0.0),
+            SIMD4<Float>(sn * s, 0.0, c * s, 0.0),
+            SIMD4<Float>(spec.pos.x, spec.pos.y, spec.pos.z, 1.0)
+        ))
+    }
+
+    private func encodeRoomMeshes(
+        enc: MTLRenderCommandEncoder,
+        meshPipe: MTLRenderPipelineState,
+        dsWrite: MTLDepthStencilState,
+        vp: simd_float4x4,
+        eyeW: SIMD3<Float>,
+        envCanonicalId: String,
+        envErpTex: MTLTexture?,
+        hasEnv: Bool,
+        envCenterOffset: Float,
+        exposure: Float,
+        sdrWhite: Float,
+        isBgra8Out: Float,
+        hdrHarmony0: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 0.32, 0.0),
+        hdrHarmony1: SIMD4<Float> = SIMD4<Float>(1.0, 1.0, 1.0, 0.0),
+        winCenterAndBounce: SIMD4<Float> = SIMD4<Float>(0.0, 0.0, -1.58, 0.0)
+    ) {
+        guard !activeRoomMeshes.isEmpty else { return }
+        guard let fallbackTex = dummyWhiteTex ?? dummyPanoTex else { return }
+        let useEnv = hasEnv && (envErpTex != nil)
+        let boundEnvTex: MTLTexture = useEnv ? envErpTex! : fallbackTex
+        let panoMipCount = useEnv ? envErpTex!.mipmapLevelCount : 1
+        let maxMip = Float(max(1, panoMipCount - 1))
+
+        let isSeaside = (envCanonicalId == "seaside_villa_suite")
+        let keyDir = isSeaside
+            ? simd_normalize(SIMD3<Float>(0.35, 0.68, -0.64))
+            : simd_normalize(SIMD3<Float>(0.20, 0.65, -0.73))
+        let keyColor = isSeaside
+            ? SIMD3<Float>(2.35, 2.28, 2.16)
+            : SIMD3<Float>(2.20, 2.02, 1.88)
+
+        enc.setRenderPipelineState(meshPipe)
+        enc.setDepthStencilState(dsWrite)
+        enc.setFrontFacing(.counterClockwise)
+        enc.setCullMode(.none)
+        enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+        for item in activeRoomMeshes {
+            guard item.indexCount >= 3 else { continue }
+            let modelMat = SpatialHdrMetalView.roomMeshModelMatrix(spec: item.spec)
+            let hasAlbedoFlag: Float = item.hasAlbedo ? 1.0 : 0.0
+            let hasNormalFlag: Float = (item.normalTexture != nil) ? 1.0 : 0.0
+            let hasOrmFlag: Float = (item.ormTexture != nil) ? 1.0 : 0.0
+            let hasEnvFlag: Float = useEnv ? 1.0 : 0.0
+            var u = RoomMeshUniforms(
+                mvp: vp * modelMat,
+                modelMat: modelMat,
+                camPosAndMaxMip: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, maxMip),
+                lightParams: SIMD4<Float>(exposure, sdrWhite, isBgra8Out, envCenterOffset),
+                pbrFlags: SIMD4<Float>(hasAlbedoFlag, hasNormalFlag, hasOrmFlag, hasEnvFlag),
+                keyDirAndUnused: SIMD4<Float>(keyDir.x, keyDir.y, keyDir.z, 0.0),
+                keyColorAndUnused: SIMD4<Float>(keyColor.x, keyColor.y, keyColor.z, 0.0),
+                hdrHarmony0: hdrHarmony0,
+                hdrHarmony1: hdrHarmony1,
+                winCenterAndBounce: winCenterAndBounce
+            )
+            enc.setVertexBuffer(item.vertexBuffer, offset: 0, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 1)
+            enc.setFragmentBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 0)
+            enc.setFragmentTexture(item.albedoTexture, index: 0)
+            enc.setFragmentTexture(item.normalTexture ?? fallbackTex, index: 1)
+            enc.setFragmentTexture(item.ormTexture ?? fallbackTex, index: 2)
+            enc.setFragmentTexture(boundEnvTex, index: 3)
+            enc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: item.indexCount,
+                indexType: .uint32,
+                indexBuffer: item.indexBuffer,
+                indexBufferOffset: 0
+            )
+        }
+    }
+
+    private func encodeRoomMeshesDepthOnly(
+        enc: MTLRenderCommandEncoder,
+        depthPipe: MTLRenderPipelineState,
+        dsWrite: MTLDepthStencilState,
+        vp: simd_float4x4
+    ) {
+        guard !activeRoomMeshes.isEmpty else { return }
+        enc.setRenderPipelineState(depthPipe)
+        enc.setDepthStencilState(dsWrite)
+        enc.setFrontFacing(.counterClockwise)
+        enc.setCullMode(.none)
+        enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+        for item in activeRoomMeshes {
+            guard item.indexCount >= 3 else { continue }
+            let modelMat = SpatialHdrMetalView.roomMeshModelMatrix(spec: item.spec)
+            var u = RoomMeshUniforms(
+                mvp: vp * modelMat,
+                modelMat: modelMat,
+                camPosAndMaxMip: SIMD4<Float>(0.0, 0.0, 0.0, 1.0),
+                lightParams: SIMD4<Float>(1.0, 1.0, 0.0, 0.50),
+                pbrFlags: SIMD4<Float>(0.0, 0.0, 0.0, 0.0),
+                keyDirAndUnused: SIMD4<Float>(0.20, 0.65, -0.73, 0.0),
+                keyColorAndUnused: SIMD4<Float>(2.20, 2.02, 1.88, 0.0),
+                hdrHarmony0: SIMD4<Float>(1.0, 0.0, 0.32, 0.0),
+                hdrHarmony1: SIMD4<Float>(1.0, 1.0, 1.0, 0.0),
+                winCenterAndBounce: .zero
+            )
+            enc.setVertexBuffer(item.vertexBuffer, offset: 0, index: 0)
+            enc.setVertexBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 1)
+            enc.drawIndexedPrimitives(
+                type: .triangle,
+                indexCount: item.indexCount,
+                indexType: .uint32,
+                indexBuffer: item.indexBuffer,
+                indexBufferOffset: 0
+            )
+        }
+    }
+
+    private func encodeMeshContactShadows(
+        enc: MTLRenderCommandEncoder,
+        shadowPipe: MTLRenderPipelineState,
+        dsRead: MTLDepthStencilState,
+        vp: simd_float4x4,
+        daylight: Float,
+        isBgra8Out: Float
+    ) {
+        guard !activeRoomMeshes.isEmpty else { return }
+        let shadowA: Float = (daylight > 0.5) ? 0.34 : 0.26
+        for item in activeRoomMeshes {
+            let r = item.spec.shadowRadiusM * max(item.spec.scale, 0.1)
+            guard r > 0.02 else { continue }
+            encodeFloorContactShadow(
+                enc: enc,
+                shadowPipe: shadowPipe,
+                dsRead: dsRead,
+                vp: vp,
+                centerX: item.spec.pos.x,
+                floorY: item.spec.pos.y + 0.004,
+                centerZ: item.spec.pos.z,
+                radiusX: r,
+                radiusZ: r,
+                shadowAlpha: shadowA,
+                ringAlpha: 0.0,
+                daylight: daylight,
+                isBgra8Out: isBgra8Out
+            )
+        }
+    }
+
+    private func propWorldCenter(spec: RoomPropSpec, floorY: Float) -> SIMD3<Float> {
+        var cy = spec.pos.y
+        if spec.anchorBottom == true {
+            cy = spec.pos.y + spec.heightM * 0.5
+        } else if spec.anchorBottom == nil {
+            if spec.pos.y - spec.heightM * 0.5 < floorY - 0.12 {
+                cy = max(spec.pos.y, floorY) + spec.heightM * 0.5
+            }
+        }
+        return SIMD3<Float>(spec.pos.x, cy, spec.pos.z)
+    }
+
+    private func encodeFloorContactShadow(
+        enc: MTLRenderCommandEncoder,
+        shadowPipe: MTLRenderPipelineState,
+        dsRead: MTLDepthStencilState,
+        vp: simd_float4x4,
+        centerX: Float,
+        floorY: Float,
+        centerZ: Float,
+        radiusX: Float,
+        radiusZ: Float,
+        shadowAlpha: Float,
+        ringAlpha: Float,
+        daylight: Float,
+        isBgra8Out: Float
+    ) {
+        guard shadowAlpha > 0.004 || ringAlpha > 0.004 else { return }
+        let modelMat = simd_float4x4(columns: (
+            SIMD4<Float>(max(radiusX, 0.10) * 2.0, 0, 0, 0),
+            SIMD4<Float>(0, 0, -max(radiusZ, 0.10) * 2.0, 0),
+            SIMD4<Float>(0, 1, 0, 0),
+            SIMD4<Float>(centerX, floorY, centerZ, 1.0)
+        ))
+        var u = WorldQuadUniforms(
+            viewProj: vp,
+            modelMat: modelMat,
+            params0: SIMD4<Float>(shadowAlpha, ringAlpha, daylight, isBgra8Out),
+            params1: .zero
+        )
+        enc.setRenderPipelineState(shadowPipe)
+        enc.setDepthStencilState(dsRead)
+        enc.setVertexBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+        enc.setFragmentBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+    }
+
+    private func encodePropContactShadows(
+        enc: MTLRenderCommandEncoder,
+        shadowPipe: MTLRenderPipelineState,
+        dsRead: MTLDepthStencilState,
+        vp: simd_float4x4,
+        floorY: Float,
+        daylight: Float,
+        isBgra8Out: Float
+    ) {
+        for prop in activeRoomProps {
+            guard prop.spec.castShadow, prop.spec.alpha > 0.02 else { continue }
+            let center = propWorldCenter(spec: prop.spec, floorY: floorY)
+            let bottomY = center.y - prop.spec.heightM * 0.5
+            // Skip floor shadow for high ceiling/floating props far above the floor
+            if bottomY > floorY + 0.55 { continue }
+            let heightAtten = 1.0 - SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.05, edge1: 0.55, x: max(0.0, bottomY - floorY))
+            let effShadowA = prop.spec.shadowAlpha * prop.spec.alpha * heightAtten
+            if effShadowA <= 0.006 { continue }
+            encodeFloorContactShadow(
+                enc: enc,
+                shadowPipe: shadowPipe,
+                dsRead: dsRead,
+                vp: vp,
+                centerX: center.x,
+                floorY: floorY + 0.004,
+                centerZ: center.z,
+                radiusX: prop.spec.shadowRadiusM,
+                radiusZ: prop.spec.shadowRadiusM * 0.72,
+                shadowAlpha: effShadowA,
+                ringAlpha: 0.0,
+                daylight: daylight,
+                isBgra8Out: isBgra8Out
+            )
+        }
+    }
+
+    private func encodeRoomProps(
+        enc: MTLRenderCommandEncoder,
+        propPipe: MTLRenderPipelineState,
+        dsRead: MTLDepthStencilState,
+        vp: simd_float4x4,
+        eyeW: SIMD3<Float>,
+        floorY: Float,
+        exposure: Float,
+        isBgra8Out: Float,
+        distRange: (minDist: Float?, maxDist: Float?)?
+    ) {
+        guard !activeRoomProps.isEmpty else { return }
+        // Sort back-to-front by Euclidean distance to eyeW for crisp alpha compositing
+        var sorted: [(dist: Float, center: SIMD3<Float>, prop: LoadedRoomProp)] = []
+        sorted.reserveCapacity(activeRoomProps.count)
+        for p in activeRoomProps {
+            guard p.spec.alpha > 0.005 else { continue }
+            let center = propWorldCenter(spec: p.spec, floorY: floorY)
+            let d = simd_distance(eyeW, center)
+            if let dr = distRange {
+                if let mn = dr.minDist, d <= mn { continue }
+                if let mx = dr.maxDist, d > mx { continue }
+            }
+            sorted.append((d, center, p))
+        }
+        guard !sorted.isEmpty else { return }
+        sorted.sort { $0.dist > $1.dist }
+
+        enc.setRenderPipelineState(propPipe)
+        enc.setDepthStencilState(dsRead)
+        for item in sorted {
+            let spec = item.prop.spec
+            let q = NativePoseFusionEngine.eulerYxzDegToQuat(yawDeg: spec.yawDeg, pitchDeg: spec.pitchDeg, rollDeg: 0.0)
+            let right = q.act(SIMD3<Float>(1, 0, 0)) * spec.widthM
+            let up = q.act(SIMD3<Float>(0, 1, 0)) * spec.heightM
+            let fwd = q.act(SIMD3<Float>(0, 0, 1))
+            let modelMat = simd_float4x4(columns: (
+                SIMD4<Float>(right, 0.0),
+                SIMD4<Float>(up, 0.0),
+                SIMD4<Float>(fwd, 0.0),
+                SIMD4<Float>(item.center, 1.0)
+            ))
+            var u = WorldQuadUniforms(
+                viewProj: vp,
+                modelMat: modelMat,
+                params0: SIMD4<Float>(exposure, spec.alpha, isBgra8Out, 0.0),
+                params1: .zero
+            )
+            enc.setVertexBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+            enc.setFragmentTexture(item.prop.texture, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+    }
+
+    private struct VrOverlayDrawSurface {
+        let id: String
+        let modelMat: simd_float4x4
+        let alpha: Float
+        let texture: MTLTexture
+    }
+
+    private struct VrOverlayFrameSnapshot {
+        let surfaces: [VrOverlayDrawSurface]
+        let reticleModelMat: simd_float4x4?
+        let reticleAlpha: Float
+        let reticleProgress: Float
+        let reticleWarn: Float
+    }
+
+    public func updateVrOverlayQuads(
+        enabled: Bool,
+        surfaces: [[String: Any]],
+        reticle: [String: Any]?
+    ) {
+        var decodeJobs: [(id: String, gen: UInt64, b64: String)] = []
+
+        vrOverlayLock.lock()
+        vrOverlayEnabled = enabled
+        if !enabled {
+            for k in vrOverlaySurfaces.keys {
+                vrOverlaySurfaces[k]?.visible = false
+            }
+            vrOverlayReticle.visible = false
+            vrOverlayLock.unlock()
+            return
+        }
+
+        for sDict in surfaces {
+            guard let rawId = sDict["id"] as? String else { continue }
+            let sid = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sid.isEmpty else { continue }
+
+            let visible = boolParam(sDict, "visible", false)
+            let prev = vrOverlaySurfaces[sid]
+            let pos = parseVec3AnyStatic(sDict["pos"]) ?? prev?.pos ?? SIMD3<Float>(0, 0, -0.56)
+            let rawQuatVec = parseVec4AnyStatic(sDict["quat"])
+            let quat: simd_quatf
+            if let qv = rawQuatVec {
+                let rawQ = simd_quatf(ix: qv.x, iy: qv.y, iz: qv.z, r: qv.w)
+                quat = (simd_length(rawQ.vector) > 1e-4) ? simd_normalize(rawQ) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            } else {
+                quat = prev?.quat ?? simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+            }
+            let halfW = max(0.001, floatParam(sDict, "halfW", prev?.halfW ?? 0.34))
+            let halfH = max(0.001, floatParam(sDict, "halfH", prev?.halfH ?? 0.10))
+            let alpha = min(max(floatParam(sDict, "alpha", prev?.alpha ?? 1.0), 0.0), 1.0)
+
+            vrOverlaySurfaces[sid] = VrOverlaySurfaceState(
+                id: sid,
+                visible: visible,
+                pos: pos,
+                quat: quat,
+                halfW: halfW,
+                halfH: halfH,
+                alpha: alpha
+            )
+
+            if let rawB64 = sDict["pngBase64"] as? String {
+                let trimmed = rawB64.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    let nextGen = (vrOverlayTexGen[sid] ?? 0) &+ 1
+                    vrOverlayTexGen[sid] = nextGen
+                    decodeJobs.append((id: sid, gen: nextGen, b64: trimmed))
+                }
+            }
+        }
+
+        if let rDict = reticle {
+            vrOverlayReticle.visible = boolParam(rDict, "visible", vrOverlayReticle.visible)
+            vrOverlayReticle.progress = min(max(floatParam(rDict, "progress", vrOverlayReticle.progress), 0.0), 1.0)
+            vrOverlayReticle.warn = boolParam(rDict, "warn", vrOverlayReticle.warn)
+            if rDict["sizeM"] != nil {
+                vrOverlayReticle.sizeM = min(max(floatParam(rDict, "sizeM", 0.024), 0.006), 0.10)
+            }
+            if rDict["alpha"] != nil {
+                vrOverlayReticle.alpha = min(max(floatParam(rDict, "alpha", 1.0), 0.0), 1.0)
+            }
+        }
+        vrOverlayLock.unlock()
+
+        // Decode dirty PNGs strictly off the render/main thread and upload into cached MTLTextures
+        if !decodeJobs.isEmpty, let dev = device {
+            for job in decodeJobs {
+                vrOverlayDecodeQueue.async { [weak self] in
+                    let payloadStr: String
+                    if let commaIdx = job.b64.firstIndex(of: ","), job.b64.hasPrefix("data:") {
+                        payloadStr = String(job.b64[job.b64.index(after: commaIdx)...])
+                    } else {
+                        payloadStr = job.b64
+                    }
+                    guard let pngData = Data(base64Encoded: payloadStr, options: .ignoreUnknownCharacters),
+                          !pngData.isEmpty,
+                          let tex = SpzCodec.loadTextureFromDataSync(
+                              device: dev,
+                              data: pngData,
+                              maxWidth: 2048,
+                              maxHeight: 2048
+                          ) else {
+                        return
+                    }
+                    guard let self = self else { return }
+                    self.vrOverlayLock.lock()
+                    if self.vrOverlayTexGen[job.id] == job.gen {
+                        self.vrOverlayTextures[job.id] = tex
+                    }
+                    self.vrOverlayLock.unlock()
+                }
+            }
+        }
+    }
+
+    private static func vrQuadModelMatrix(pos: SIMD3<Float>, quat: simd_quatf, halfW: Float, halfH: Float) -> simd_float4x4 {
+        let right = quat.act(SIMD3<Float>(1, 0, 0)) * (halfW * 2.0)
+        let up = quat.act(SIMD3<Float>(0, 1, 0)) * (halfH * 2.0)
+        let fwd = quat.act(SIMD3<Float>(0, 0, 1))
+        return simd_float4x4(columns: (
+            SIMD4<Float>(right, 0.0),
+            SIMD4<Float>(up, 0.0),
+            SIMD4<Float>(fwd, 0.0),
+            SIMD4<Float>(pos, 1.0)
+        ))
+    }
+
+    private func snapshotVrOverlayForFrame(
+        headPos: SIMD3<Float>,
+        headQuat: simd_quatf,
+        allowOverlay: Bool
+    ) -> VrOverlayFrameSnapshot? {
+        guard allowOverlay else { return nil }
+        vrOverlayLock.lock()
+        guard vrOverlayEnabled else {
+            vrOverlayLock.unlock()
+            return nil
+        }
+        let surfacesCopy = vrOverlaySurfaces
+        let texturesCopy = vrOverlayTextures
+        let reticleCopy = vrOverlayReticle
+        vrOverlayLock.unlock()
+
+        // Draw order: recenter -> dock -> drawer (drawer renders crisply above dock if overlapping)
+        let preferredOrder = ["recenter", "dock", "drawer"]
+        var orderedIds: [String] = []
+        for pid in preferredOrder where surfacesCopy[pid] != nil {
+            orderedIds.append(pid)
+        }
+        for k in surfacesCopy.keys.sorted() where !orderedIds.contains(k) {
+            orderedIds.append(k)
+        }
+
+        var drawSurfaces: [VrOverlayDrawSurface] = []
+        drawSurfaces.reserveCapacity(orderedIds.count)
+        for sid in orderedIds {
+            guard let s = surfacesCopy[sid],
+                  s.visible,
+                  s.alpha > 0.004,
+                  s.halfW > 0.001,
+                  s.halfH > 0.001,
+                  let tex = texturesCopy[sid] else { continue }
+            let mm = SpatialHdrMetalView.vrQuadModelMatrix(pos: s.pos, quat: s.quat, halfW: s.halfW, halfH: s.halfH)
+            drawSurfaces.append(VrOverlayDrawSurface(id: sid, modelMat: mm, alpha: s.alpha, texture: tex))
+        }
+
+        // Live 60fps ray-plane intersection directly from poseSnap (headPos, headForward)
+        // Priority: drawer -> dock -> recenter
+        var reticleMat: simd_float4x4? = nil
+        if reticleCopy.visible && reticleCopy.alpha > 0.004 {
+            let headFwd = simd_normalize(headQuat.act(SIMD3<Float>(0, 0, -1)))
+            let hitOrder = ["drawer", "dock", "recenter"]
+            var hitIds: [String] = []
+            for hid in hitOrder where surfacesCopy[hid] != nil {
+                hitIds.append(hid)
+            }
+            for k in surfacesCopy.keys.sorted() where !hitIds.contains(k) {
+                hitIds.append(k)
+            }
+
+            let retHalfM: Float = (reticleCopy.sizeM > 0.016)
+                ? min(max(reticleCopy.sizeM * 0.5, 0.007), 0.036)
+                : min(max(reticleCopy.sizeM, 0.007), 0.032)
+
+            var foundHit = false
+            var fallbackDist: Float = 0.56
+            var hasVisibleSurface = false
+
+            for hid in hitIds {
+                guard let s = surfacesCopy[hid], s.visible, s.alpha > 0.01, s.halfW > 0.001, s.halfH > 0.001 else { continue }
+                if !hasVisibleSurface {
+                    hasVisibleSurface = true
+                    fallbackDist = min(max(simd_distance(headPos, s.pos), 0.36), 1.60)
+                }
+                let sRight = s.quat.act(SIMD3<Float>(1, 0, 0))
+                let sUp = s.quat.act(SIMD3<Float>(0, 1, 0))
+                let sNorm = s.quat.act(SIMD3<Float>(0, 0, 1))
+                let denom = simd_dot(headFwd, sNorm)
+                if abs(denom) > 1e-4 {
+                    let t = simd_dot(s.pos - headPos, sNorm) / denom
+                    if t > 0.05 && t < 12.0 {
+                        let hitW = headPos + headFwd * t
+                        let rel = hitW - s.pos
+                        let lx = simd_dot(rel, sRight)
+                        let ly = simd_dot(rel, sUp)
+                        if abs(lx) <= s.halfW && abs(ly) <= s.halfH {
+                            let faceSign: Float = (denom < 0.0) ? 1.0 : -1.0
+                            let retPos = hitW + sNorm * (0.004 * faceSign)
+                            reticleMat = SpatialHdrMetalView.vrQuadModelMatrix(
+                                pos: retPos,
+                                quat: s.quat,
+                                halfW: retHalfM,
+                                halfH: retHalfM
+                            )
+                            foundHit = true
+                            break
+                        }
+                    }
+                }
+            }
+
+            if !foundHit {
+                let retPos = headPos + headFwd * fallbackDist
+                reticleMat = SpatialHdrMetalView.vrQuadModelMatrix(
+                    pos: retPos,
+                    quat: headQuat,
+                    halfW: retHalfM,
+                    halfH: retHalfM
+                )
+            }
+        }
+
+        if drawSurfaces.isEmpty && reticleMat == nil {
+            return nil
+        }
+        return VrOverlayFrameSnapshot(
+            surfaces: drawSurfaces,
+            reticleModelMat: reticleMat,
+            reticleAlpha: reticleCopy.alpha,
+            reticleProgress: reticleCopy.progress,
+            reticleWarn: reticleCopy.warn ? 1.0 : 0.0
+        )
+    }
+
+    private func encodeVrOverlayEye(
+        enc: MTLRenderCommandEncoder,
+        quadPipe: MTLRenderPipelineState,
+        reticlePipe: MTLRenderPipelineState,
+        dsAlways: MTLDepthStencilState,
+        vp: simd_float4x4,
+        snap: VrOverlayFrameSnapshot,
+        isBgra8Out: Float
+    ) {
+        enc.setDepthStencilState(dsAlways)
+        if !snap.surfaces.isEmpty {
+            enc.setRenderPipelineState(quadPipe)
+            for surf in snap.surfaces {
+                var u = WorldQuadUniforms(
+                    viewProj: vp,
+                    modelMat: surf.modelMat,
+                    params0: SIMD4<Float>(surf.alpha, isBgra8Out, 0.0, 0.0),
+                    params1: .zero
+                )
+                enc.setVertexBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+                enc.setFragmentBytes(&u, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+                enc.setFragmentTexture(surf.texture, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            }
+        }
+        if let retMat = snap.reticleModelMat {
+            enc.setRenderPipelineState(reticlePipe)
+            var ru = WorldQuadUniforms(
+                viewProj: vp,
+                modelMat: retMat,
+                params0: SIMD4<Float>(snap.reticleAlpha, snap.reticleProgress, snap.reticleWarn, isBgra8Out),
+                params1: .zero
+            )
+            enc.setVertexBytes(&ru, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+            enc.setFragmentBytes(&ru, length: MemoryLayout<WorldQuadUniforms>.stride, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+    }
+
+    private func parseVec3AnyStatic(_ raw: Any?) -> SIMD3<Float>? {
+        if let v = parseVec3(raw) {
+            return (v.x.isFinite && v.y.isFinite && v.z.isFinite) ? v : nil
+        }
+        if let arr = raw as? [Any], arr.count >= 3,
+           let x = SpatialHdrMetalView.numericFloat(arr[0]),
+           let y = SpatialHdrMetalView.numericFloat(arr[1]),
+           let z = SpatialHdrMetalView.numericFloat(arr[2]) {
+            return SIMD3<Float>(x, y, z)
+        }
+        return nil
+    }
+
+    private func parseVec4AnyStatic(_ raw: Any?) -> SIMD4<Float>? {
+        if let v = parseVec4(raw) {
+            return (v.x.isFinite && v.y.isFinite && v.z.isFinite && v.w.isFinite) ? v : nil
+        }
+        if let arr = raw as? [Any], arr.count >= 4,
+           let x = SpatialHdrMetalView.numericFloat(arr[0]),
+           let y = SpatialHdrMetalView.numericFloat(arr[1]),
+           let z = SpatialHdrMetalView.numericFloat(arr[2]),
+           let w = SpatialHdrMetalView.numericFloat(arr[3]) {
+            return SIMD4<Float>(x, y, z, w)
+        }
+        return nil
     }
 
     private func renderSplat3dgsFrame(device dev: MTLDevice, queue: MTLCommandQueue, state: [String: Any]) {
         guard let sPipe = splatPipeline,
               let resPipe = splatResolvePipeline,
               let distPipe = distortPipeline,
+              let dsWrite = depthStateWrite,
+              let dsRead = depthStateReadOnly,
               let dummyPano = dummyPanoTex,
               let sBuf = splatBuffer,
               splatCount > 0 else {
@@ -5651,7 +8265,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             rtH = max(4, (Int((Float(drawH) * effRtScale * capScale).rounded()) / 2) * 2)
         }
         ensureSplatRtTexture(device: dev, w: rtW, h: rtH)
-        guard let rtTex = splatRtTex else { return }
+        guard let rtTex = splatRtTex, let rtDepthTex = splatRtDepthTex else { return }
 
         let k1 = floatParam(state, "k1", 0.0)
         let k2 = floatParam(state, "k2", 0.0)
@@ -5659,9 +8273,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let lensShiftLeft = floatParam(state, "lensShiftLeft", 0.0)
         let eyeAspect = floatParam(state, "eyeAspect", Float(drawW) * 0.5 / max(Float(drawH), 1.0))
         let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4)
-        if useDistortion {
-            ensureOffscreenTextures(device: dev, w: drawW, h: drawH, needStereoColor: true, pixelFormat: activeLayerPixelFormat)
-        }
+        // Always ensure depth texture exists for True 6DoF Room Shell & layered props in Pass 2
+        ensureOffscreenTextures(device: dev, w: drawW, h: drawH, needStereoColor: useDistortion, pixelFormat: activeLayerPixelFormat)
 
         let (liveHeadroom, hdrTuningVec) = computeLiveEdrHeadroom(state: state, isSbs: isSbs)
         let captures = drainCaptureCompletions()
@@ -5696,13 +8309,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if envStr != activeSplatEnvId {
             activeSplatEnvId = envStr
         }
-        let envSpec = SpzCodec.normalizeEnvSpec(envStr)
+        let envSpec = resolveEnvSpec(envStr)
         ensurePanoTextureForEnv(envStr)
-        let hasPano = (envSpec.panoName != nil) && (activePanoKey == envSpec.panoName) && (activePanoTex != nil)
+        let hasPano = (envSpec.panoName != nil) && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPano) : dummyPano
+        let use3dRoomShell = envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
+        let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
+        let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
+        let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
 
-        let daylightMode = floatParam(state, "daylightMode", envSpec.defaultDaylight)
-        let floorY = floatParam(state, "splatFloorY", floatParam(state, "floorY", envSpec.defaultFloorY))
+        let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(state, "daylightMode", envSpec.defaultDaylight)
+        let floorY: Float = envSpec.isRoomShellEnv ? roomFloorY : floatParam(state, "splatFloorY", floatParam(state, "floorY", roomFloorY))
         let anchorPos = parseVec3(state["splatAnchorPos"])
             ?? parseVec3(state["anchorPos"])
             ?? SIMD3<Float>(splatModel.columns.3.x, splatModel.columns.3.y, splatModel.columns.3.z)
@@ -5716,24 +8333,58 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let portalFeatherFrac = min(max(floatParam(state, "portalFeatherFrac", 0.092), 0.06), 0.22)
         let portalBoundsVec = SIMD4<Float>(portalCenter.x, portalCenter.y, portalHalf.x, portalHalf.y)
 
+        // HDR Unified Room <-> 3DGS Lighting, Dynamic Range & Color Harmony
+        let hdrActiveNow = isHdrActiveNow()
+        let roomHdrPeak: Float = hdrActiveNow ? min(max(1.0 + (liveHeadroom - 1.0) * 0.62, 1.0), 1.85) : 1.0
+        let splatProbeLuma: Float = min(max(splatSceneMid, 0.06), 0.85)
+        let bounceStrengthEff: Float = envSpec.isRoomShellEnv ? 1.0 : ((envSpec.envKind == 2) ? 0.85 : 0.0)
+        let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, splatProbeLuma, hdrTuningVec.x)
+        let roomHdrHarmony1 = SIMD4<Float>(splatAvgTint.x, splatAvgTint.y, splatAvgTint.z, 0.0)
+        let roomWinCenterAndBounce = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
+        let roomAmbientTintVec = SpatialHdrMetalView.roomAmbientTintForEnv(envSpec, isCutout: !isFullMode)
+
+        let headQuatFrame: simd_quatf
+        if let hq = parseVec4(state["poseHeadQuat"]) {
+            let q = simd_quatf(ix: hq.x, iy: hq.y, iz: hq.z, r: hq.w)
+            headQuatFrame = (simd_length(q.vector) > 1e-4) ? simd_normalize(q) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        } else {
+            headQuatFrame = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock).headQuat
+        }
+        let vrOverlaySnap = snapshotVrOverlayForFrame(headPos: headWorld, headQuat: headQuatFrame, allowOverlay: isSbs && (captures.isEmpty || captures.contains(where: { $0.0 })))
+
         guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
-        // Pass 1: Instanced Gaussian splats (back-to-front premultiplied linear Rec.709 into rgba16Float splatRtTex)
+        // Pass 1: Instanced Gaussian splats (back-to-front premultiplied linear Rec.709 into rgba16Float splatRtTex,
+        // depth-tested against real 3D room furniture meshes via depth-only prepass into splatRtDepthTex)
         let p1Desc = MTLRenderPassDescriptor()
         p1Desc.colorAttachments[0].texture = rtTex
         p1Desc.colorAttachments[0].loadAction = .clear
         p1Desc.colorAttachments[0].storeAction = .store
         p1Desc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        p1Desc.depthAttachment.texture = rtDepthTex
+        p1Desc.depthAttachment.loadAction = .clear
+        p1Desc.depthAttachment.storeAction = .dontCare
+        p1Desc.depthAttachment.clearDepth = 1.0
 
         if let enc1 = cmdBuf.makeRenderCommandEncoder(descriptor: p1Desc) {
             enc1.setCullMode(.none)
-            enc1.setRenderPipelineState(sPipe)
-            enc1.setVertexBuffer(sBuf, offset: 0, index: 0)
-            enc1.setVertexBuffer(activeIdxBuf, offset: 0, index: 1)
 
             func encodeSplatEye(viewMat: simd_float4x4, projMat: simd_float4x4, ox: Int, w: Int, h: Int) {
                 enc1.setViewport(MTLViewport(originX: Double(ox), originY: 0, width: Double(w), height: Double(h), znear: 0, zfar: 1))
                 enc1.setScissorRect(MTLScissorRect(x: ox, y: 0, width: w, height: h))
+                if use3dRoomShell && !activeRoomMeshes.isEmpty, let mdPipe = roomMeshDepthPipeline {
+                    encodeRoomMeshesDepthOnly(
+                        enc: enc1,
+                        depthPipe: mdPipe,
+                        dsWrite: dsWrite,
+                        vp: projMat * viewMat
+                    )
+                }
+                enc1.setRenderPipelineState(sPipe)
+                enc1.setDepthStencilState(dsRead)
+                enc1.setCullMode(.none)
+                enc1.setVertexBuffer(sBuf, offset: 0, index: 0)
+                enc1.setVertexBuffer(activeIdxBuf, offset: 0, index: 1)
                 var du = SplatDrawUniforms(
                     viewMat: viewMat,
                     projMat: projMat,
@@ -5756,26 +8407,37 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             enc1.endEncoding()
         }
 
-        // Pass 2: Filmic EDR resolve + hole-fill/CAS + 360 spatial backdrop into linear .rgba16Float stereoColorTex or final target
+        // Pass 2: True 6DoF 3D Room Shell + Real 3D Furniture Meshes + Shadows + Filmic EDR Splat Resolve + Pre-Distortion Native VR Overlay
         let finalDestTex: MTLTexture = captures.isEmpty ? drawable.texture : (evalCaptureTex ?? drawable.texture)
         let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
         let targetColorTex: MTLTexture = renderingToStereoTex ? stereoColorTex! : finalDestTex
+        let targetDepthTex: MTLTexture? = renderingToStereoTex ? stereoDepthTex : depthTex
+        guard let dTex = targetDepthTex else { return }
+
         let bgraOutFlag: Float = (activeLayerPixelFormat == .bgra8Unorm) ? 1.0 : 0.0
         let resolveBgraFlag: Float = renderingToStereoTex ? 0.0 : bgraOutFlag
-        let activeResPipe: MTLRenderPipelineState = (renderingToStereoTex && activeLayerPixelFormat != .rgba16Float)
-            ? (splatResolveFloat16Pipeline ?? resPipe)
-            : resPipe
+        let useFloat16Pipes = renderingToStereoTex && (activeLayerPixelFormat != .rgba16Float)
+        let activeResPipe: MTLRenderPipelineState = useFloat16Pipes ? (splatResolveFloat16Pipeline ?? resPipe) : resPipe
+        let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
+        let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
+        let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
+        let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
+        let activeVrQuadPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrOverlayQuadFloat16Pipeline ?? vrOverlayQuadPipeline) : vrOverlayQuadPipeline
+        let activeVrRetPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrReticleFloat16Pipeline ?? vrReticlePipeline) : vrReticlePipeline
+        let dsAlways = depthStateAlways ?? dsRead
+
         let p2Desc = MTLRenderPassDescriptor()
         p2Desc.colorAttachments[0].texture = targetColorTex
         p2Desc.colorAttachments[0].loadAction = .clear
         p2Desc.colorAttachments[0].storeAction = .store
         p2Desc.colorAttachments[0].clearColor = MTLClearColor(red: 0.002, green: 0.0025, blue: 0.004, alpha: 1.0)
+        p2Desc.depthAttachment.texture = dTex
+        p2Desc.depthAttachment.loadAction = .clear
+        p2Desc.depthAttachment.storeAction = .dontCare
+        p2Desc.depthAttachment.clearDepth = 1.0
 
         if let enc2 = cmdBuf.makeRenderCommandEncoder(descriptor: p2Desc) {
             enc2.setCullMode(.none)
-            enc2.setRenderPipelineState(activeResPipe)
-            enc2.setFragmentTexture(rtTex, index: 0)
-            enc2.setFragmentTexture(boundPanoTex, index: 1)
 
             let invRtW = 1.0 / Float(max(1, rtW))
             let invRtH = 1.0 / Float(max(1, rtH))
@@ -5790,7 +8452,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             )
             let edrParams = SIMD4<Float>(liveHeadroom, splatSceneHi, splatSceneMid, splatOpacity)
             let anchorAndShadow = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
-            let panoParams = SIMD4<Float>(envSpec.uCenterOffset, envSpec.exposure, resolveBgraFlag, portalFeatherFrac)
+            let panoParams = SIMD4<Float>(roomUCenterOffset, roomExposure, resolveBgraFlag, portalFeatherFrac)
+            let externalBackdropFlag: Float = (use3dRoomShell && activeShellPipe != nil) ? 1.0 : 0.0
 
             func encodeResolveEye(
                 viewMat: simd_float4x4,
@@ -5806,6 +8469,114 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc2.setScissorRect(MTLScissorRect(x: ox, y: 0, width: w, height: h))
                 let vp = projMat * viewMat
                 let invVp = simd_inverse(vp)
+                let distToAnchor = simd_distance(eyeW, anchorPos)
+
+                // 2a. True 6DoF Depth-Displaced 3D Room Shell (both `full` and `scene` modes!)
+                if externalBackdropFlag > 0.5, let shPipe = activeShellPipe,
+                   let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
+                    var rsu = RoomShellUniforms(
+                        viewProj: vp,
+                        winInvMat: matrix_identity_float4x4,
+                        portalParams: .zero,
+                        eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, floorY),
+                        modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, resolveBgraFlag),
+                        panoParams: SIMD4<Float>(roomExposure, 0.0, 0.0, 0.0),
+                        hdrHarmony0: roomHdrHarmony0,
+                        hdrHarmony1: roomHdrHarmony1,
+                        winCenterAndBounce: roomWinCenterAndBounce
+                    )
+                    enc2.setRenderPipelineState(shPipe)
+                    enc2.setDepthStencilState(dsWrite)
+                    enc2.setVertexBuffer(sVb, offset: 0, index: 0)
+                    enc2.setVertexBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 1)
+                    enc2.setFragmentBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 0)
+                    enc2.setFragmentTexture(boundPanoTex, index: 0)
+                    enc2.drawIndexedPrimitives(type: .triangle, indexCount: roomShellIdxCount, indexType: .uint32, indexBuffer: sIb, indexBufferOffset: 0)
+
+                    // 2b. Grounded contact shadows for 3D volumetric room furniture, legacy props & 3DGS scene-mode subject
+                    if let flPipe = activeShadowPipe {
+                        if !activeRoomMeshes.isEmpty {
+                            encodeMeshContactShadows(
+                                enc: enc2,
+                                shadowPipe: flPipe,
+                                dsRead: dsRead,
+                                vp: vp,
+                                daylight: daylightMode,
+                                isBgra8Out: resolveBgraFlag
+                            )
+                        }
+                        if !activeRoomProps.isEmpty {
+                            encodePropContactShadows(
+                                enc: enc2,
+                                shadowPipe: flPipe,
+                                dsRead: dsRead,
+                                vp: vp,
+                                floorY: floorY,
+                                daylight: daylightMode,
+                                isBgra8Out: resolveBgraFlag
+                            )
+                        }
+                        if !isFullMode {
+                            encodeFloorContactShadow(
+                                enc: enc2,
+                                shadowPipe: flPipe,
+                                dsRead: dsRead,
+                                vp: vp,
+                                centerX: anchorPos.x,
+                                floorY: floorY + 0.005,
+                                centerZ: anchorPos.z,
+                                radiusX: max(shadowRadiusM, 0.25),
+                                radiusZ: max(shadowRadiusM, 0.25),
+                                shadowAlpha: (daylightMode > 0.5) ? 0.34 : 0.28,
+                                ringAlpha: (daylightMode > 0.5) ? 0.0 : 0.09,
+                                daylight: daylightMode,
+                                isBgra8Out: resolveBgraFlag
+                            )
+                        }
+                    }
+
+                    // 2b.5. Real 3D Volumetric Room Furniture Meshes (opaque, depthWrite = true, both `full` and `scene` modes!)
+                    if !activeRoomMeshes.isEmpty, let mPipe = activeMeshPipe {
+                        encodeRoomMeshes(
+                            enc: enc2,
+                            meshPipe: mPipe,
+                            dsWrite: dsWrite,
+                            vp: vp,
+                            eyeW: eyeW,
+                            envCanonicalId: envSpec.canonicalId,
+                            envErpTex: hasPano ? activePanoTex : nil,
+                            hasEnv: hasPano,
+                            envCenterOffset: roomUCenterOffset,
+                            exposure: roomExposure,
+                            sdrWhite: 1.0,
+                            isBgra8Out: resolveBgraFlag,
+                            hdrHarmony0: roomHdrHarmony0,
+                            hdrHarmony1: roomHdrHarmony1,
+                            winCenterAndBounce: roomWinCenterAndBounce
+                        )
+                    }
+
+                    // 2c. Back Props (behind the 3DGS subject)
+                    if !activeRoomProps.isEmpty, let pPipe = activePropPipe {
+                        encodeRoomProps(
+                            enc: enc2,
+                            propPipe: pPipe,
+                            dsRead: dsRead,
+                            vp: vp,
+                            eyeW: eyeW,
+                            floorY: floorY,
+                            exposure: roomExposure,
+                            isBgra8Out: resolveBgraFlag,
+                            distRange: (minDist: distToAnchor, maxDist: nil)
+                        )
+                    }
+                }
+
+                // 2d. 3DGS Filmic EDR Resolve (composited smoothly over the 6DoF room shell + back props)
+                enc2.setRenderPipelineState(activeResPipe)
+                enc2.setDepthStencilState(dsAlways)
+                enc2.setFragmentTexture(rtTex, index: 0)
+                enc2.setFragmentTexture(boundPanoTex, index: 1)
                 var ru = SplatResolveUniforms(
                     invViewProj: invVp,
                     clipToAnchor: worldToAnchor * invVp,
@@ -5818,10 +8589,40 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, floorY),
                     anchorAndShadow: anchorAndShadow,
                     panoParams: panoParams,
-                    portalBounds: portalBoundsVec
+                    portalBounds: portalBoundsVec,
+                    extraFlags: SIMD4<Float>(externalBackdropFlag, 0.0, 0.0, 0.0),
+                    roomAmbientTint: roomAmbientTintVec
                 )
                 enc2.setFragmentBytes(&ru, length: MemoryLayout<SplatResolveUniforms>.stride, index: 0)
                 enc2.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+                // 2e. Front Props (closer to viewer than 3DGS subject — true foreground occlusion!)
+                if externalBackdropFlag > 0.5 && !activeRoomProps.isEmpty, let pPipe = activePropPipe {
+                    encodeRoomProps(
+                        enc: enc2,
+                        propPipe: pPipe,
+                        dsRead: dsRead,
+                        vp: vp,
+                        eyeW: eyeW,
+                        floorY: floorY,
+                        exposure: roomExposure,
+                        isBgra8Out: resolveBgraFlag,
+                        distRange: (minDist: nil, maxDist: distToAnchor)
+                    )
+                }
+
+                // 2f. Zero-Lag Native Metal VR UI Quads & Live 60fps Gaze Reticle (PRE-distortion, EXACT same poseSnap!)
+                if let vrSnap = vrOverlaySnap, let qPipe = activeVrQuadPipe, let rPipe = activeVrRetPipe {
+                    encodeVrOverlayEye(
+                        enc: enc2,
+                        quadPipe: qPipe,
+                        reticlePipe: rPipe,
+                        dsAlways: dsAlways,
+                        vp: vp,
+                        snap: vrSnap,
+                        isBgra8Out: resolveBgraFlag
+                    )
+                }
             }
 
             if isSbs {
@@ -5855,7 +8656,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
+        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
            let hPipe = gazeHudPipeline {
             let poseSnap = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock)
             let gaze = updateGazeDwell(headQuat: poseSnap.headQuat, isSbs: isSbs, nowSec: CACurrentMediaTime())
@@ -5897,7 +8698,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let h = CVPixelBufferGetHeightOfPlane(pb, 0)
         guard w >= 32, h >= 32 else { return }
         let lockSt = CVPixelBufferLockBaseAddress(pb, .readOnly)
-        guard lockSt == kCVReturnSuccess else { return }
+        guard lockSt == kCVReturnSuccess else {
+            let fallbackLuma = min(max(sceneMidSmooth * 0.80 + sceneHiSmooth * 0.20, 0.06), 0.85)
+            if !videoLightProbeInitialized {
+                liveVideoLuma = fallbackLuma
+                liveVideoTint = SIMD3<Float>(1.0, 1.0, 1.0)
+                videoLightProbeInitialized = true
+            } else {
+                liveVideoLuma += (fallbackLuma - liveVideoLuma) * 0.08
+                liveVideoTint += (SIMD3<Float>(1.0, 1.0, 1.0) - liveVideoTint) * 0.08
+            }
+            return
+        }
         defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
 
         guard let basePtr = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
@@ -5975,6 +8787,161 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let alpha: Float = 0.14
             sceneHiSmooth += (clampedHi - sceneHiSmooth) * alpha
             sceneMidSmooth += (clampedMid - sceneMidSmooth) * alpha
+        }
+
+        // Zero-stall 4x4 live video light probe (Y + CbCr) on the ALREADY-locked CVPixelBuffer
+        updateLiveVideoLightProbeLocked(
+            pb: pb,
+            yBasePtr: rawPtr,
+            yW: w,
+            yH: h,
+            yBpr: bpr,
+            is10Bit: is10Bit,
+            isFullRange: isFullRange
+        )
+    }
+
+    private func updateLiveVideoLightProbeLocked(
+        pb: CVPixelBuffer,
+        yBasePtr: UnsafeRawPointer,
+        yW: Int,
+        yH: Int,
+        yBpr: Int,
+        is10Bit: Bool,
+        isFullRange: Bool
+    ) {
+        let fallbackLuma = min(max(sceneMidSmooth * 0.80 + sceneHiSmooth * 0.20, 0.06), 0.85)
+        guard CVPixelBufferGetPlaneCount(pb) >= 2,
+              let uvBaseAny = CVPixelBufferGetBaseAddressOfPlane(pb, 1) else {
+            if !videoLightProbeInitialized {
+                liveVideoLuma = fallbackLuma
+                liveVideoTint = SIMD3<Float>(1.0, 1.0, 1.0)
+                videoLightProbeInitialized = true
+            } else {
+                liveVideoLuma += (fallbackLuma - liveVideoLuma) * 0.08
+                liveVideoTint += (SIMD3<Float>(1.0, 1.0, 1.0) - liveVideoTint) * 0.08
+            }
+            return
+        }
+        let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
+        let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
+        let uvBpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1)
+        guard uvW >= 8, uvH >= 8, uvBpr >= (is10Bit ? uvW * 4 : uvW * 2) else { return }
+
+        let uvPtr = UnsafeRawPointer(uvBaseAny)
+        let yOffset: Float = isFullRange ? 0.0 : (is10Bit ? 0.062501 : 0.062745)
+        let yScale: Float = isFullRange ? 1.0 : (is10Bit ? 1.168930 : 1.164384)
+        let cMid: Float = is10Bit ? 0.500000 : (isFullRange ? (128.0 / 255.0) : 0.501961)
+        let cScale: Float = isFullRange ? 1.0 : (is10Bit ? 1.142840 : 1.138393)
+
+        @inline(__always)
+        func hlgInv(_ c: Float) -> Float {
+            return c <= 0.5 ? (c * c) / 3.0 : (expf((c - 0.55991073) / 0.17883277) + 0.28466892) / 12.0
+        }
+
+        func sampleQuadrant(xFrac0: Float, xFrac1: Float, skipBlack: Bool) -> (sum: SIMD3<Float>, count: Int) {
+            let x0 = max(0, Int(Float(yW) * xFrac0))
+            let x1 = max(x0 + 1, Int(Float(yW) * xFrac1))
+            let y0 = max(0, Int(Float(yH) * 0.06))
+            let y1 = max(y0 + 1, Int(Float(yH) * 0.44))
+            let xSpan = max(1, x1 - x0)
+            let ySpan = max(1, y1 - y0)
+            var sum = SIMD3<Float>(0, 0, 0)
+            var count = 0
+            for r in 0..<4 {
+                let py = min(yH - 1, y0 + (r * ySpan) / 3)
+                let yRow = yBasePtr.advanced(by: py * yBpr)
+                let uvY = min(uvH - 1, py >> 1)
+                let uvRow = uvPtr.advanced(by: uvY * uvBpr)
+                for c in 0..<4 {
+                    let px = min(yW - 1, x0 + (c * xSpan) / 3)
+                    let rawY: Float
+                    if is10Bit {
+                        rawY = Float(yRow.loadUnaligned(fromByteOffset: px * 2, as: UInt16.self)) / 65535.0
+                    } else {
+                        rawY = Float(yRow.load(fromByteOffset: px, as: UInt8.self)) / 255.0
+                    }
+                    let yNorm = min(max((rawY - yOffset) * yScale, 0.0), 1.0)
+                    if skipBlack && yNorm < 0.015 {
+                        continue
+                    }
+                    let uvX = min(uvW - 1, px >> 1)
+                    let cbRaw: Float
+                    let crRaw: Float
+                    if is10Bit {
+                        cbRaw = Float(uvRow.loadUnaligned(fromByteOffset: uvX * 4, as: UInt16.self)) / 65535.0
+                        crRaw = Float(uvRow.loadUnaligned(fromByteOffset: uvX * 4 + 2, as: UInt16.self)) / 65535.0
+                    } else {
+                        cbRaw = Float(uvRow.load(fromByteOffset: uvX * 2, as: UInt8.self)) / 255.0
+                        crRaw = Float(uvRow.load(fromByteOffset: uvX * 2 + 1, as: UInt8.self)) / 255.0
+                    }
+                    let cb = (cbRaw - cMid) * cScale
+                    let cr = (crRaw - cMid) * cScale
+                    let linR: Float
+                    let linG: Float
+                    let linB: Float
+                    if isHlgStream {
+                        let rp = min(max(yNorm + 1.47460 * cr, 0.0), 1.0)
+                        let gp = min(max(yNorm - 0.164553 * cb - 0.571353 * cr, 0.0), 1.0)
+                        let bp = min(max(yNorm + 1.88140 * cb, 0.0), 1.0)
+                        let er = hlgInv(rp)
+                        let eg = hlgInv(gp)
+                        let eb = hlgInv(bp)
+                        let yS = max(0.2627 * er + 0.6780 * eg + 0.0593 * eb, 1e-6)
+                        let gain = powf(max(yS, 0.002), 0.20) / 0.220
+                        let r20 = er * gain
+                        let g20 = eg * gain
+                        let b20 = eb * gain
+                        linR = max(0.0,  1.660491 * r20 - 0.587641 * g20 - 0.072850 * b20)
+                        linG = max(0.0, -0.124550 * r20 + 1.132900 * g20 - 0.008349 * b20)
+                        linB = max(0.0, -0.018151 * r20 - 0.100579 * g20 + 1.118730 * b20)
+                    } else {
+                        let rp = min(max(yNorm + 1.57480 * cr, 0.0), 1.0)
+                        let gp = min(max(yNorm - 0.187324 * cb - 0.468124 * cr, 0.0), 1.0)
+                        let bp = min(max(yNorm + 1.85560 * cb, 0.0), 1.0)
+                        linR = SpzCodec.srgbToLinearChannel(rp)
+                        linG = SpzCodec.srgbToLinearChannel(gp)
+                        linB = SpzCodec.srgbToLinearChannel(bp)
+                    }
+                    if linR.isFinite && linG.isFinite && linB.isFinite {
+                        sum += SIMD3<Float>(linR, linG, linB)
+                        count += 1
+                    }
+                }
+            }
+            return (sum, count)
+        }
+
+        var res = v2VideoBgRemoved
+            ? sampleQuadrant(xFrac0: 0.06, xFrac1: 0.44, skipBlack: true)
+            : sampleQuadrant(xFrac0: 0.56, xFrac1: 0.94, skipBlack: false)
+        if res.count < 3 {
+            res = sampleQuadrant(xFrac0: 0.56, xFrac1: 0.94, skipBlack: false)
+        }
+        guard res.count > 0 else { return }
+
+        let avgRgb = res.sum / Float(res.count)
+        let avgY = 0.2126 * avgRgb.x + 0.7152 * avgRgb.y + 0.0722 * avgRgb.z
+        let targetLuma = min(max(avgY.isFinite ? avgY : fallbackLuma, 0.06), 0.85)
+        let targetTint: SIMD3<Float>
+        if avgY > 0.015 && avgRgb.x.isFinite && avgRgb.y.isFinite && avgRgb.z.isFinite {
+            targetTint = SIMD3<Float>(
+                min(max(avgRgb.x / avgY, 0.84), 1.18),
+                min(max(avgRgb.y / avgY, 0.84), 1.18),
+                min(max(avgRgb.z / avgY, 0.84), 1.18)
+            )
+        } else {
+            targetTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        }
+
+        if !videoLightProbeInitialized {
+            liveVideoTint = targetTint
+            liveVideoLuma = targetLuma
+            videoLightProbeInitialized = true
+        } else {
+            let alpha: Float = 0.08
+            liveVideoTint = liveVideoTint + (targetTint - liveVideoTint) * alpha
+            liveVideoLuma = liveVideoLuma + (targetLuma - liveVideoLuma) * alpha
         }
     }
 
@@ -6312,39 +9279,277 @@ private struct UnpackedSpz: Sendable {
     let numPoints: Int
     let sceneHi: Float
     let sceneMid: Float
+    let avgTint: SIMD3<Float>
     let boundsMin: SIMD3<Float>
     let boundsMax: SIMD3<Float>
     let hasBounds: Bool
 }
 
+private struct RoomShellVertex: Sendable {
+    var pos: SIMD4<Float>            // (x, y, z, 1.0)
+    var uvPad: SIMD4<Float>          // (u, v, 0, 0)
+}
+
+private struct RoomPropSpec: Sendable {
+    let id: String
+    let file: String
+    let pos: SIMD3<Float>
+    let widthM: Float
+    let heightM: Float
+    let yawDeg: Float
+    let pitchDeg: Float
+    let alpha: Float
+    let anchorBottom: Bool?
+    let castShadow: Bool
+    let shadowRadiusM: Float
+    let shadowAlpha: Float
+}
+
+private struct RoomMeshSpec: Sendable {
+    let id: String
+    let mesh: String
+    let texture: String
+    let normal: String?
+    let orm: String?
+    let pos: SIMD3<Float>
+    let yawDeg: Float
+    let scale: Float
+    let shadowRadiusM: Float
+}
+
+private struct ParsedSm3dMesh: Sendable {
+    let version: UInt32
+    let vertexCount: Int
+    let indexCount: Int
+    let bboxMin: SIMD3<Float>
+    let bboxMax: SIMD3<Float>
+    let vertexFloats: [Float]        // vertexCount * 12 floats (48-byte stride: px,py,pz,nx,ny,nz,u,v,tx,ty,tz,tw)
+    let indices: [UInt32]            // indexCount triangle indices
+}
+
+private struct RoomManifestEntry: Sendable {
+    let id: String
+    let version: String
+    let erpFile: String
+    let depthFile: String?
+    let dMinM: Float
+    let dMaxM: Float
+    let floorY: Float
+    let uCenterOffset: Float
+    let exposure: Float
+    let props: [RoomPropSpec]
+    let meshes: [RoomMeshSpec]
+}
+
+private struct ParsedRoomManifest: Sendable {
+    let rev: String
+    let contentHash: String
+    let rooms: [String: RoomManifestEntry]
+}
+
+private final class AssetFetchLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sem = DispatchSemaphore(value: 0)
+    private var completed: Bool = false
+    private var resultData: Data? = nil
+
+    func complete(data: Data?) {
+        lock.lock()
+        let shouldSignal = !completed
+        if shouldSignal {
+            completed = true
+            resultData = data
+        }
+        lock.unlock()
+        if shouldSignal {
+            sem.signal()
+        }
+    }
+
+    func wait(timeoutSeconds: Double) -> (timedOut: Bool, data: Data?) {
+        let res = sem.wait(timeout: .now() + timeoutSeconds)
+        lock.lock()
+        let d = resultData
+        lock.unlock()
+        return (res == .timedOut, d)
+    }
+}
+
+private final class RoomAssetTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           SpatialPosePlugin.isPrivateLanHost(challenge.protectionSpace.host),
+           let serverTrust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: serverTrust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
 private struct SplatEnvSpec: Sendable {
-    let envKind: Int            // 0=alpine_terrace, 1=sky_lounge, 2=cinema/mountain/calib, 3=void
-    let panoName: String?
+    let canonicalId: String
+    let envKind: Int            // 0=alpine_terrace, 1=sky_lounge, 2=cinema/mountain/calib, 3=void, 4=cozy_pink_bedroom, 5=seaside_villa_suite
+    let panoName: String?       // ERP filename (with or without .jpg)
+    let depthName: String?      // 8-bit grayscale depth PNG filename
+    let dMinM: Float
+    let dMaxM: Float
     let uCenterOffset: Float
     let exposure: Float
     let defaultFloorY: Float
     let defaultDaylight: Float
+
+    var isRoomShellEnv: Bool {
+        return envKind == 0 || envKind == 1 || envKind == 4 || envKind == 5
+    }
 }
 
 private enum SpzCodec {
 
-    static func normalizeEnvSpec(_ rawId: String) -> SplatEnvSpec {
+    static func canonicalBuiltinEnvId(_ rawId: String) -> String? {
         let s = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s == "cozy_pink_bedroom" || s == "pink_bedroom" || s == "cozy_bedroom" || s == "bedroom" || s == "pink" {
+            return "cozy_pink_bedroom"
+        }
+        if s == "seaside_villa_suite" || s == "seaside_villa" || s == "seaside" || s == "villa" || s == "villa_suite" || s == "ocean_villa" || s == "sea_villa" {
+            return "seaside_villa_suite"
+        }
+        if s == "alpine_terrace" || s == "terrace" || s == "alpine" || s == "alps" || s == "real" {
+            return "alpine_terrace"
+        }
         if s == "sky_lounge" || s == "lake_lounge" || s == "living" || s == "living_room" || s == "interior" {
-            return SplatEnvSpec(envKind: 1, panoName: "sky_lounge_vista", uCenterOffset: 0.72, exposure: 0.96, defaultFloorY: -1.35, defaultDaylight: 1.0)
+            return "sky_lounge"
         }
         if s == "vision_cinema" || s == "cinema" || s == "lounge" || s == "vision_lounge"
             || s == "vision_mountain" || s == "mountain" || s == "hood" || s == "mthood" {
-            return SplatEnvSpec(envKind: 2, panoName: nil, uCenterOffset: 0.50, exposure: 1.0, defaultFloorY: -1.08, defaultDaylight: 0.0)
+            return "vision_cinema"
         }
         if s == "calib_room" || s == "calib" || s == "calib-6dof" || s == "calib_6dof" || s == "room" {
-            return SplatEnvSpec(envKind: 2, panoName: nil, uCenterOffset: 0.50, exposure: 1.0, defaultFloorY: -0.55, defaultDaylight: 0.0)
+            return "calib_room"
         }
         if s == "vision_void" || s == "void" || s == "dark" || s == "none" {
-            return SplatEnvSpec(envKind: 3, panoName: nil, uCenterOffset: 0.50, exposure: 1.0, defaultFloorY: -1.08, defaultDaylight: 0.0)
+            return "vision_void"
         }
-        // Default: alpine_terrace
-        return SplatEnvSpec(envKind: 0, panoName: "alpine_terrace", uCenterOffset: 0.56, exposure: 0.98, defaultFloorY: -1.35, defaultDaylight: 1.0)
+        return nil
+    }
+
+    static func normalizeEnvSpec(_ rawId: String, manifest: [String: RoomManifestEntry]? = nil) -> SplatEnvSpec {
+        let s = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let builtinId = canonicalBuiltinEnvId(s) {
+            switch builtinId {
+            case "cozy_pink_bedroom":
+                return SplatEnvSpec(
+                    canonicalId: "cozy_pink_bedroom",
+                    envKind: 4,
+                    panoName: "cozy_pink_bedroom_erp.jpg",
+                    depthName: "cozy_pink_bedroom_depth.png",
+                    dMinM: 1.15,
+                    dMaxM: 28.0,
+                    uCenterOffset: 0.50,
+                    exposure: 1.0,
+                    defaultFloorY: -1.35,
+                    defaultDaylight: 1.0
+                )
+            case "seaside_villa_suite":
+                return SplatEnvSpec(
+                    canonicalId: "seaside_villa_suite",
+                    envKind: 5,
+                    panoName: "seaside_villa_suite_erp.jpg",
+                    depthName: "seaside_villa_suite_depth.png",
+                    dMinM: 1.15,
+                    dMaxM: 48.0,
+                    uCenterOffset: 0.50,
+                    exposure: 1.0,
+                    defaultFloorY: -1.35,
+                    defaultDaylight: 1.0
+                )
+            case "sky_lounge":
+                return SplatEnvSpec(
+                    canonicalId: "sky_lounge",
+                    envKind: 1,
+                    panoName: "sky_lounge_vista.jpg",
+                    depthName: "sky_lounge_depth.png",
+                    dMinM: 1.15,
+                    dMaxM: 48.0,
+                    uCenterOffset: 0.72,
+                    exposure: 0.96,
+                    defaultFloorY: -1.35,
+                    defaultDaylight: 1.0
+                )
+            case "vision_cinema":
+                return SplatEnvSpec(
+                    canonicalId: "vision_cinema",
+                    envKind: 2,
+                    panoName: nil,
+                    depthName: nil,
+                    dMinM: 1.15,
+                    dMaxM: 48.0,
+                    uCenterOffset: 0.50,
+                    exposure: 1.0,
+                    defaultFloorY: -1.08,
+                    defaultDaylight: 0.0
+                )
+            case "calib_room":
+                return SplatEnvSpec(
+                    canonicalId: "calib_room",
+                    envKind: 2,
+                    panoName: nil,
+                    depthName: nil,
+                    dMinM: 1.15,
+                    dMaxM: 48.0,
+                    uCenterOffset: 0.50,
+                    exposure: 1.0,
+                    defaultFloorY: -0.55,
+                    defaultDaylight: 0.0
+                )
+            case "vision_void":
+                return SplatEnvSpec(
+                    canonicalId: "vision_void",
+                    envKind: 3,
+                    panoName: nil,
+                    depthName: nil,
+                    dMinM: 1.15,
+                    dMaxM: 48.0,
+                    uCenterOffset: 0.50,
+                    exposure: 1.0,
+                    defaultFloorY: -1.08,
+                    defaultDaylight: 0.0
+                )
+            default:
+                break
+            }
+        } else if !s.isEmpty, let customEntry = manifest?[s] {
+            // Preserve arbitrary online custom room IDs defined in rooms_manifest.json as real 6DoF rooms (envKind = 4)
+            return SplatEnvSpec(
+                canonicalId: s,
+                envKind: 4,
+                panoName: customEntry.erpFile.isEmpty ? nil : customEntry.erpFile,
+                depthName: customEntry.depthFile,
+                dMinM: customEntry.dMinM,
+                dMaxM: customEntry.dMaxM,
+                uCenterOffset: customEntry.uCenterOffset,
+                exposure: customEntry.exposure,
+                defaultFloorY: customEntry.floorY,
+                defaultDaylight: 1.0
+            )
+        }
+        // Fallback when unknown ID is NOT in manifest (or explicit alpine_terrace)
+        return SplatEnvSpec(
+            canonicalId: "alpine_terrace",
+            envKind: 0,
+            panoName: "alpine_terrace.jpg",
+            depthName: "alpine_terrace_depth.png",
+            dMinM: 1.15,
+            dMaxM: 48.0,
+            uCenterOffset: 0.56,
+            exposure: 0.98,
+            defaultFloorY: -1.35,
+            defaultDaylight: 1.0
+        )
     }
 
     @inline(__always)
@@ -6610,6 +9815,8 @@ private enum SpzCodec {
         let lumaStride = max(1, n / 4096)
         var lumas = [Float]()
         lumas.reserveCapacity(min(4096, n))
+        var tintSum = SIMD3<Float>(0, 0, 0)
+        var tintCount = 0
         var bMin = SIMD3<Float>(Float.greatestFiniteMagnitude, Float.greatestFiniteMagnitude, Float.greatestFiniteMagnitude)
         var bMax = SIMD3<Float>(-Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude, -Float.greatestFiniteMagnitude)
         var hasFiniteBounds = false
@@ -6654,6 +9861,8 @@ private enum SpzCodec {
                 let yLin = 0.2126 * linR + 0.7152 * linG + 0.0722 * linB
                 if yLin.isFinite {
                     lumas.append(yLin)
+                    tintSum += SIMD3<Float>(linR, linG, linB)
+                    tintCount += 1
                 }
             }
 
@@ -6729,12 +9938,26 @@ private enum SpzCodec {
             sceneHi = min(max(lumas[p96Idx], 0.20), 1.20)
         }
 
+        var avgTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        if tintCount >= 16 {
+            let avgRgb = tintSum / Float(tintCount)
+            let avgY = 0.2126 * avgRgb.x + 0.7152 * avgRgb.y + 0.0722 * avgRgb.z
+            if avgY > 0.015 && avgRgb.x.isFinite && avgRgb.y.isFinite && avgRgb.z.isFinite {
+                avgTint = SIMD3<Float>(
+                    min(max(avgRgb.x / avgY, 0.84), 1.18),
+                    min(max(avgRgb.y / avgY, 0.84), 1.18),
+                    min(max(avgRgb.z / avgY, 0.84), 1.18)
+                )
+            }
+        }
+
         return UnpackedSpz(
             records: records,
             positions: positions,
             numPoints: n,
             sceneHi: sceneHi,
             sceneMid: sceneMid,
+            avgTint: avgTint,
             boundsMin: hasFiniteBounds ? bMin : .zero,
             boundsMax: hasFiniteBounds ? bMax : .zero,
             hasBounds: hasFiniteBounds
@@ -6807,24 +10030,871 @@ private enum SpzCodec {
         }
     }
 
-    static func loadPanoTextureSync(device: MTLDevice, resourceName: String) -> MTLTexture? {
-        let candidates: [URL?] = [
-            Bundle.main.url(forResource: resourceName, withExtension: "jpg", subdirectory: "public/spatial/micro6dof/assets"),
-            Bundle.main.url(forResource: resourceName, withExtension: "jpg", subdirectory: "public/assets"),
-            Bundle.main.url(forResource: resourceName, withExtension: "jpg")
+    static func normalizeAssetRelPath(_ rawPath: String) -> String {
+        var p = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        while p.hasPrefix("./") { p = String(p.dropFirst(2)) }
+        while p.hasPrefix("/") { p = String(p.dropFirst()) }
+        let prefixes = [
+            "public/spatial/micro6dof/assets/",
+            "spatial/micro6dof/assets/",
+            "public/assets/",
+            "assets/"
         ]
-        guard let url = candidates.compactMap({ $0 }).first,
-              let img = UIImage(contentsOfFile: url.path),
-              let cgImg = img.cgImage else {
+        for pref in prefixes {
+            if p.hasPrefix(pref) {
+                p = String(p.dropFirst(pref.count))
+                break
+            }
+        }
+        return p
+    }
+
+    static func bundleAssetUrl(relativePath: String, defaultExt: String? = nil) -> URL? {
+        let clean = normalizeAssetRelPath(relativePath)
+        guard !clean.isEmpty else { return nil }
+        let ns = clean as NSString
+        let rawExt = ns.pathExtension
+        let ext = rawExt.isEmpty ? (defaultExt ?? "") : rawExt
+        let baseWithoutExt = rawExt.isEmpty ? clean : ns.deletingPathExtension
+        let dirPart = (baseWithoutExt as NSString).deletingLastPathComponent
+        let filePart = (baseWithoutExt as NSString).lastPathComponent
+        guard !filePart.isEmpty else { return nil }
+
+        let roots = ["public/spatial/micro6dof/assets", "public/assets", ""]
+        for root in roots {
+            let subdir: String?
+            if root.isEmpty && dirPart.isEmpty {
+                subdir = nil
+            } else if root.isEmpty {
+                subdir = dirPart
+            } else if dirPart.isEmpty {
+                subdir = root
+            } else {
+                subdir = root + "/" + dirPart
+            }
+            if let url = Bundle.main.url(
+                forResource: filePart,
+                withExtension: ext.isEmpty ? nil : ext,
+                subdirectory: subdir
+            ) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    static func fnv1a64Hex(_ data: Data) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        data.withUnsafeBytes { raw in
+            let u8 = raw.bindMemory(to: UInt8.self)
+            for b in u8 {
+                h ^= UInt64(b)
+                h = h &* prime
+            }
+        }
+        return String(format: "%016llx", h)
+    }
+
+    static func sanitizeCacheRev(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(min(trimmed.count, 64))
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A)   // A-Z
+                || (v >= 0x61 && v <= 0x7A)   // a-z
+                || v == 0x2D || v == 0x2E || v == 0x5F // - . _
+            out.append(ok ? Character(scalar) : "_")
+            if out.count >= 64 { break }
+        }
+        return out
+    }
+
+    static func spatialRoomsCacheDir() -> URL? {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
         }
+        return caches.appendingPathComponent("SpatialRooms", isDirectory: true)
+    }
 
+    static func cachedAssetFileUrl(relativePath: String, defaultExt: String? = nil) -> URL? {
+        guard let rootDir = spatialRoomsCacheDir() else { return nil }
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let safeRel: String
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            let ext = (URL(string: trimmed)?.pathExtension ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeExt = ext.isEmpty ? (defaultExt ?? "bin") : ext
+            let h = fnv1a64Hex(Data(trimmed.utf8))
+            safeRel = "_remote/\(h).\(safeExt)"
+        } else {
+            let clean = normalizeAssetRelPath(trimmed)
+            guard !clean.isEmpty else { return nil }
+            let withExt: String
+            if (clean as NSString).pathExtension.isEmpty, let def = defaultExt, !def.isEmpty {
+                withExt = clean + "." + def
+            } else {
+                withExt = clean
+            }
+            let parts = withExt.split(separator: "/").map(String.init)
+            guard !parts.isEmpty else { return nil }
+            for comp in parts {
+                if comp.isEmpty || comp == "." || comp == ".." || comp.contains("\\") {
+                    return nil
+                }
+            }
+            safeRel = parts.joined(separator: "/")
+        }
+
+        let target = rootDir.appendingPathComponent(safeRel, isDirectory: false).standardizedFileURL
+        let rootStd = rootDir.standardizedFileURL.path
+        let targetPath = target.path
+        guard targetPath.hasPrefix(rootStd + "/") else { return nil }
+        return target
+    }
+
+    private static func readCachedAssetData(fileUrl: URL, expectedRev: String) -> (exactHit: Data?, fallbackData: Data?) {
+        guard let data = try? Data(contentsOf: fileUrl), !data.isEmpty else {
+            return (nil, nil)
+        }
+        let revUrl = fileUrl.appendingPathExtension("rev")
+        let storedRev = (try? String(contentsOf: revUrl, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanExpected = sanitizeCacheRev(expectedRev)
+        if !cleanExpected.isEmpty && storedRev == cleanExpected {
+            return (data, data)
+        }
+        return (nil, data)
+    }
+
+    private static func writeCachedAssetData(fileUrl: URL, data: Data, rev: String) {
+        let parent = fileUrl.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: nil)
+        try? data.write(to: fileUrl, options: .atomic)
+        let cleanRev = sanitizeCacheRev(rev)
+        if !cleanRev.isEmpty {
+            let revUrl = fileUrl.appendingPathExtension("rev")
+            try? Data(cleanRev.utf8).write(to: revUrl, options: .atomic)
+        }
+    }
+
+    static func loadAssetDataSync(
+        relativePath: String,
+        defaultExt: String? = nil,
+        remoteBaseUrls: [String],
+        session: URLSession?,
+        cacheRev: String = ""
+    ) -> Data? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let isAbsoluteHttp = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
+        let diskUrl = cachedAssetFileUrl(relativePath: trimmed, defaultExt: defaultExt)
+
+        // 1. Check persistent disk cache (Library/Caches/SpatialRooms/<assetRelPath>) keyed by manifest rev / room version
+        var staleDiskFallback: Data? = nil
+        if let dUrl = diskUrl {
+            let cached = readCachedAssetData(fileUrl: dUrl, expectedRev: cacheRev)
+            if let exact = cached.exactHit {
+                return exact
+            }
+            staleDiskFallback = cached.fallbackData
+        }
+
+        // 2. Online-first: check active remote/LAN server (remoteAssetBaseUrls) BEFORE Bundle.main
+        if let sess = session, (isAbsoluteHttp || !remoteBaseUrls.isEmpty) {
+            var candidateUrls: [URL] = []
+            if isAbsoluteHttp {
+                if let u = URL(string: trimmed) { candidateUrls.append(u) }
+            } else {
+                let cleanRel = normalizeAssetRelPath(trimmed)
+                let withExt: String
+                if (cleanRel as NSString).pathExtension.isEmpty, let def = defaultExt, !def.isEmpty {
+                    withExt = cleanRel + "." + def
+                } else {
+                    withExt = cleanRel
+                }
+                for rawBase in remoteBaseUrls {
+                    let base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard !base.isEmpty else { continue }
+                    if trimmed.hasPrefix("/"), let u = URL(string: base + trimmed) {
+                        candidateUrls.append(u)
+                    }
+                    if let u = URL(string: base + "/spatial/micro6dof/assets/" + withExt) {
+                        candidateUrls.append(u)
+                    }
+                }
+            }
+
+            for url in candidateUrls {
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.httpShouldHandleCookies = false
+                req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+                    for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                        req.setValue(v, forHTTPHeaderField: k)
+                    }
+                }
+                let latch = AssetFetchLatch()
+                let task = sess.dataTask(with: req) { data, resp, err in
+                    var validData: Data? = nil
+                    if err == nil,
+                       let http = resp as? HTTPURLResponse,
+                       http.statusCode == 200,
+                       let d = data,
+                       !d.isEmpty,
+                       d.count <= 32 * 1024 * 1024 {
+                        validData = d
+                    }
+                    latch.complete(data: validData)
+                }
+                task.resume()
+                let outcome = latch.wait(timeoutSeconds: 12.0)
+                if outcome.timedOut {
+                    task.cancel()
+                }
+                if let okData = outcome.data {
+                    if let dUrl = diskUrl {
+                        writeCachedAssetData(fileUrl: dUrl, data: okData, rev: cacheRev)
+                    }
+                    return okData
+                }
+            }
+        }
+
+        // 3. Offline / remote unreachable fallback: reuse previously cached disk asset first, then Bundle.main
+        if let diskData = staleDiskFallback, !diskData.isEmpty {
+            return diskData
+        }
+        if !isAbsoluteHttp,
+           let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt),
+           let data = try? Data(contentsOf: localUrl),
+           !data.isEmpty {
+            return data
+        }
+        return nil
+    }
+
+    private static func manifestFloat(_ dict: [String: Any], _ keys: [String], _ fallback: Float) -> Float {
+        for k in keys {
+            if let n = dict[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                let v = n.floatValue
+                if v.isFinite { return v }
+            }
+        }
+        return fallback
+    }
+
+    private static func manifestBool(_ dict: [String: Any], _ keys: [String]) -> Bool? {
+        for k in keys {
+            if let b = dict[k] as? Bool { return b }
+            if let n = dict[k] as? NSNumber { return n.boolValue }
+        }
+        return nil
+    }
+
+    private static func manifestString(_ dict: [String: Any], _ keys: [String]) -> String? {
+        for k in keys {
+            if let s = dict[k] as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+        }
+        return nil
+    }
+
+    private static func manifestVec3(_ raw: Any?) -> SIMD3<Float>? {
+        if let arr = raw as? [NSNumber], arr.count >= 3 {
+            let x = arr[0].floatValue, y = arr[1].floatValue, z = arr[2].floatValue
+            if x.isFinite && y.isFinite && z.isFinite { return SIMD3<Float>(x, y, z) }
+        }
+        if let arr = raw as? [Any], arr.count >= 3,
+           let n0 = arr[0] as? NSNumber, let n1 = arr[1] as? NSNumber, let n2 = arr[2] as? NSNumber {
+            let x = n0.floatValue, y = n1.floatValue, z = n2.floatValue
+            if x.isFinite && y.isFinite && z.isFinite { return SIMD3<Float>(x, y, z) }
+        }
+        if let d = raw as? [String: Any] {
+            let x = manifestFloat(d, ["x"], .nan)
+            let y = manifestFloat(d, ["y"], .nan)
+            let z = manifestFloat(d, ["z"], .nan)
+            if x.isFinite && y.isFinite && z.isFinite { return SIMD3<Float>(x, y, z) }
+        }
+        return nil
+    }
+
+    private static func manifestVersionString(_ dict: [String: Any], _ keys: [String]) -> String? {
+        for k in keys {
+            if let s = dict[k] as? String {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+            if let n = dict[k] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+                return n.stringValue
+            }
+        }
+        return nil
+    }
+
+    static func defaultRoomManifestEntries() -> [String: RoomManifestEntry] {
+        return [
+            "cozy_pink_bedroom": RoomManifestEntry(
+                id: "cozy_pink_bedroom",
+                version: "",
+                erpFile: "cozy_pink_bedroom_erp.jpg",
+                depthFile: "cozy_pink_bedroom_depth.png",
+                dMinM: 1.15,
+                dMaxM: 28.0,
+                floorY: -1.35,
+                uCenterOffset: 0.50,
+                exposure: 1.0,
+                props: [],
+                meshes: [
+                    RoomMeshSpec(
+                        id: "pink_king_bed",
+                        mesh: "meshes/pink_king_bed.sm3d",
+                        texture: "meshes/pink_king_bed_albedo.jpg",
+                        normal: "meshes/pink_king_bed_normal.jpg",
+                        orm: "meshes/pink_king_bed_orm.jpg",
+                        pos: SIMD3<Float>(2.05, -1.35, -0.82),
+                        yawDeg: -84.0,
+                        scale: 1.0,
+                        shadowRadiusM: 1.25
+                    ),
+                    RoomMeshSpec(
+                        id: "oak_nightstand_lamp",
+                        mesh: "meshes/oak_nightstand_lamp.sm3d",
+                        texture: "meshes/oak_nightstand_lamp_albedo.jpg",
+                        normal: "meshes/oak_nightstand_lamp_normal.jpg",
+                        orm: "meshes/oak_nightstand_lamp_orm.jpg",
+                        pos: SIMD3<Float>(2.08, -1.35, -2.28),
+                        yawDeg: -56.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.42
+                    ),
+                    RoomMeshSpec(
+                        id: "blush_armchair",
+                        mesh: "meshes/blush_armchair.sm3d",
+                        texture: "meshes/blush_armchair_albedo.jpg",
+                        normal: "meshes/blush_armchair_normal.jpg",
+                        orm: "meshes/blush_armchair_orm.jpg",
+                        pos: SIMD3<Float>(-2.05, -1.35, -1.35),
+                        yawDeg: 52.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.48
+                    ),
+                    RoomMeshSpec(
+                        id: "fiddle_plant_basket",
+                        mesh: "meshes/fiddle_plant_basket.sm3d",
+                        texture: "meshes/fiddle_plant_basket_albedo.jpg",
+                        normal: "meshes/fiddle_plant_basket_normal.jpg",
+                        orm: "meshes/fiddle_plant_basket_orm.jpg",
+                        pos: SIMD3<Float>(-1.80, -1.35, -2.18),
+                        yawDeg: 32.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.45
+                    ),
+                    RoomMeshSpec(
+                        id: "boucle_bed_bench",
+                        mesh: "meshes/boucle_bed_bench.sm3d",
+                        texture: "meshes/boucle_bed_bench_albedo.jpg",
+                        normal: "meshes/boucle_bed_bench_normal.jpg",
+                        orm: "meshes/boucle_bed_bench_orm.jpg",
+                        pos: SIMD3<Float>(-0.08, -1.35, -2.35),
+                        yawDeg: 0.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.72
+                    )
+                ]
+            ),
+            "seaside_villa_suite": RoomManifestEntry(
+                id: "seaside_villa_suite",
+                version: "",
+                erpFile: "seaside_villa_suite_erp.jpg",
+                depthFile: "seaside_villa_suite_depth.png",
+                dMinM: 1.15,
+                dMaxM: 48.0,
+                floorY: -1.35,
+                uCenterOffset: 0.50,
+                exposure: 1.0,
+                props: [],
+                meshes: [
+                    RoomMeshSpec(
+                        id: "villa_white_bed",
+                        mesh: "meshes/villa_white_bed.sm3d",
+                        texture: "meshes/villa_white_bed_albedo.jpg",
+                        normal: "meshes/villa_white_bed_normal.jpg",
+                        orm: "meshes/villa_white_bed_orm.jpg",
+                        pos: SIMD3<Float>(2.12, -1.35, 0.25),
+                        yawDeg: -90.0,
+                        scale: 1.0,
+                        shadowRadiusM: 1.30
+                    ),
+                    RoomMeshSpec(
+                        id: "rattan_lounge_chair",
+                        mesh: "meshes/rattan_lounge_chair.sm3d",
+                        texture: "meshes/rattan_lounge_chair_albedo.jpg",
+                        normal: "meshes/rattan_lounge_chair_normal.jpg",
+                        orm: "meshes/rattan_lounge_chair_orm.jpg",
+                        pos: SIMD3<Float>(-1.95, -1.35, -1.05),
+                        yawDeg: 54.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.72
+                    ),
+                    RoomMeshSpec(
+                        id: "palm_planter_lantern",
+                        mesh: "meshes/palm_planter_lantern.sm3d",
+                        texture: "meshes/palm_planter_lantern_albedo.jpg",
+                        normal: "meshes/palm_planter_lantern_normal.jpg",
+                        orm: "meshes/palm_planter_lantern_orm.jpg",
+                        pos: SIMD3<Float>(1.72, -1.35, -1.32),
+                        yawDeg: -45.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.62
+                    ),
+                    RoomMeshSpec(
+                        id: "teak_coffee_table",
+                        mesh: "meshes/teak_coffee_table.sm3d",
+                        texture: "meshes/teak_coffee_table_albedo.jpg",
+                        normal: "meshes/teak_coffee_table_normal.jpg",
+                        orm: "meshes/teak_coffee_table_orm.jpg",
+                        pos: SIMD3<Float>(-0.82, -1.35, -1.88),
+                        yawDeg: 14.0,
+                        scale: 1.0,
+                        shadowRadiusM: 0.72
+                    )
+                ]
+            ),
+            "alpine_terrace": RoomManifestEntry(
+                id: "alpine_terrace",
+                version: "",
+                erpFile: "alpine_terrace.jpg",
+                depthFile: "alpine_terrace_depth.png",
+                dMinM: 1.15,
+                dMaxM: 48.0,
+                floorY: -1.35,
+                uCenterOffset: 0.56,
+                exposure: 0.98,
+                props: [],
+                meshes: []
+            ),
+            "sky_lounge": RoomManifestEntry(
+                id: "sky_lounge",
+                version: "",
+                erpFile: "sky_lounge_vista.jpg",
+                depthFile: "sky_lounge_depth.png",
+                dMinM: 1.15,
+                dMaxM: 48.0,
+                floorY: -1.35,
+                uCenterOffset: 0.72,
+                exposure: 0.96,
+                props: [],
+                meshes: []
+            )
+        ]
+    }
+
+    /// Parses the locked `.sm3d` v1 (32B) and v2 PBR (48B) little-endian binary volumetric mesh formats:
+    ///   - Bytes 0..3   : ASCII "SM3D" (0x53, 0x4D, 0x33, 0x44)
+    ///   - Bytes 4..7   : UInt32 version = 1 or 2
+    ///   - Bytes 8..11  : UInt32 vertexCount
+    ///   - Bytes 12..15 : UInt32 indexCount (multiple of 3, CCW outward winding)
+    ///   - Bytes 16..27 : Float[3] bboxMin
+    ///   - Bytes 28..39 : Float[3] bboxMax
+    ///   - v1 (32B/vert): interleaved Float[8]  [px,py,pz, nx,ny,nz, u,v] -> padded with default tangent (1,0,0,1)
+    ///   - v2 (48B/vert): interleaved Float[12] [px,py,pz, nx,ny,nz, u,v, tx,ty,tz,tw] -> copied directly
+    ///   - Index array  : UInt32[indexCount] triangle indices
+    static func parseSm3dMesh(_ data: Data) -> ParsedSm3dMesh? {
+        let count = data.count
+        guard count >= 40 else { return nil }
+        return data.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) -> ParsedSm3dMesh? in
+            let u8 = rawBuf.bindMemory(to: UInt8.self)
+            guard u8.count == count else { return nil }
+            guard u8[0] == 0x53 && u8[1] == 0x4D && u8[2] == 0x33 && u8[3] == 0x44 else {
+                return nil
+            }
+            @inline(__always)
+            func readU32(_ off: Int) -> UInt32 {
+                let b0 = UInt32(u8[off])
+                let b1 = UInt32(u8[off + 1]) << 8
+                let b2 = UInt32(u8[off + 2]) << 16
+                let b3 = UInt32(u8[off + 3]) << 24
+                return b0 | b1 | b2 | b3
+            }
+            @inline(__always)
+            func readF32(_ off: Int) -> Float {
+                return Float(bitPattern: readU32(off))
+            }
+
+            let version = readU32(4)
+            guard version == 1 || version == 2 else { return nil }
+            let vertexCountU32 = readU32(8)
+            let indexCountU32 = readU32(12)
+            guard vertexCountU32 >= 1 && vertexCountU32 <= 500_000,
+                  indexCountU32 >= 3 && indexCountU32 <= 1_500_000,
+                  (indexCountU32 % 3) == 0 else {
+                return nil
+            }
+
+            let vertexCount = Int(vertexCountU32)
+            let indexCount = Int(indexCountU32)
+            let srcStrideBytes: Int64 = (version == 2) ? 48 : 32
+            let expectedBytes = Int64(40) + Int64(vertexCount) * srcStrideBytes + Int64(indexCount) * Int64(4)
+            guard Int64(count) >= expectedBytes else { return nil }
+
+            let bboxMin = SIMD3<Float>(readF32(16), readF32(20), readF32(24))
+            let bboxMax = SIMD3<Float>(readF32(28), readF32(32), readF32(36))
+            guard bboxMin.x.isFinite && bboxMin.y.isFinite && bboxMin.z.isFinite &&
+                  bboxMax.x.isFinite && bboxMax.y.isFinite && bboxMax.z.isFinite else {
+                return nil
+            }
+
+            // Unified 48-byte RoomMeshVertex stride (12 floats per vertex: pos3, normal3, uv2, tangent4)
+            var vertexFloats = [Float](repeating: 0.0, count: vertexCount * 12)
+            var off = 40
+            if version == 2 {
+                let totalFloats = vertexCount * 12
+                for i in 0..<totalFloats {
+                    let v = readF32(off)
+                    guard v.isFinite else { return nil }
+                    vertexFloats[i] = v
+                    off += 4
+                }
+            } else {
+                for vi in 0..<vertexCount {
+                    let dst = vi * 12
+                    for k in 0..<8 {
+                        let v = readF32(off)
+                        guard v.isFinite else { return nil }
+                        vertexFloats[dst + k] = v
+                        off += 4
+                    }
+                    vertexFloats[dst + 8] = 1.0
+                    vertexFloats[dst + 9] = 0.0
+                    vertexFloats[dst + 10] = 0.0
+                    vertexFloats[dst + 11] = 1.0
+                }
+            }
+
+            var indices = [UInt32](repeating: 0, count: indexCount)
+            for i in 0..<indexCount {
+                let idx = readU32(off)
+                guard idx < vertexCountU32 else { return nil }
+                indices[i] = idx
+                off += 4
+            }
+
+            return ParsedSm3dMesh(
+                version: version,
+                vertexCount: vertexCount,
+                indexCount: indexCount,
+                bboxMin: bboxMin,
+                bboxMax: bboxMax,
+                vertexFloats: vertexFloats,
+                indices: indices
+            )
+        }
+    }
+
+    static func parseRoomManifestPayload(_ data: Data) -> ParsedRoomManifest? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) else { return nil }
+        let contentHash = fnv1a64Hex(data)
+        var explicitRootRev = ""
+        var rawRoomItems: [(String, [String: Any])] = []
+        if let rootDict = obj as? [String: Any] {
+            if let r = manifestVersionString(rootDict, ["rev", "version", "updatedAt", "updated_at", "revision", "etag"]) {
+                explicitRootRev = sanitizeCacheRev(r)
+            }
+            if let roomsDict = rootDict["rooms"] as? [String: Any] {
+                for (k, v) in roomsDict {
+                    if let rd = v as? [String: Any] {
+                        rawRoomItems.append((k, rd))
+                    }
+                }
+            } else if let roomsArr = rootDict["rooms"] as? [[String: Any]] {
+                for rd in roomsArr {
+                    if let rid = manifestString(rd, ["id", "envId", "roomId"]) {
+                        rawRoomItems.append((rid, rd))
+                    }
+                }
+            } else {
+                for (k, v) in rootDict {
+                    if let rd = v as? [String: Any],
+                       (manifestString(rd, ["erp", "erpFile", "pano", "panoFile", "erpUrl", "depth", "depthFile"]) != nil
+                        || rd["props"] != nil
+                        || rd["meshes"] != nil) {
+                        rawRoomItems.append((k, rd))
+                    }
+                }
+            }
+        } else if let roomsArr = obj as? [[String: Any]] {
+            for rd in roomsArr {
+                if let rid = manifestString(rd, ["id", "envId", "roomId"]) {
+                    rawRoomItems.append((rid, rd))
+                }
+            }
+        }
+
+        let effectiveRootRev = explicitRootRev.isEmpty
+            ? "h_\(contentHash)"
+            : "\(explicitRootRev)_\(contentHash.prefix(8))"
+
+        var result: [String: RoomManifestEntry] = [:]
+        for (rawKey, rd) in rawRoomItems {
+            let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !trimmedKey.isEmpty else { continue }
+            let builtinId = canonicalBuiltinEnvId(trimmedKey)
+            let isCustomRoom = (builtinId == nil)
+            let roomId = builtinId ?? trimmedKey
+            let norm = normalizeEnvSpec(roomId)
+
+            let defaultErp = isCustomRoom ? "" : (norm.panoName ?? "")
+            let defaultDepth: String? = isCustomRoom ? nil : norm.depthName
+            let defaultDMin: Float = isCustomRoom ? 1.15 : norm.dMinM
+            let defaultDMax: Float = isCustomRoom ? 36.0 : norm.dMaxM
+            let defaultFloorY: Float = isCustomRoom ? -1.35 : norm.defaultFloorY
+            let defaultUOffset: Float = isCustomRoom ? 0.50 : norm.uCenterOffset
+            let defaultExposure: Float = isCustomRoom ? 1.0 : norm.exposure
+
+            let erpFile = manifestString(rd, ["erp", "erpFile", "pano", "panoFile", "erpUrl", "image"]) ?? defaultErp
+            let depthFile = manifestString(rd, ["depth", "depthFile", "depthMap", "depthUrl", "depthPng"]) ?? defaultDepth
+            let dMinM = max(0.35, manifestFloat(rd, ["dMinM", "d_min_m", "depthMinM", "dMin"], defaultDMin))
+            let dMaxM = max(dMinM + 0.5, manifestFloat(rd, ["dMaxM", "d_max_m", "depthMaxM", "dMax"], defaultDMax))
+            let floorY = manifestFloat(rd, ["floorY", "floor_y", "defaultFloorY"], defaultFloorY)
+            let explicitUOffset = manifestFloat(rd, ["uCenterOffset", "u_center_offset", "yawOffsetU"], .nan)
+            let rawYawOffsetDeg = manifestFloat(rd, ["yawOffsetDeg", "yaw_offset_deg"], .nan)
+            let uCenterOffset: Float
+            if explicitUOffset.isFinite {
+                uCenterOffset = explicitUOffset
+            } else if rawYawOffsetDeg.isFinite && (abs(rawYawOffsetDeg) > 1e-4 || !(roomId == "alpine_terrace" || roomId == "sky_lounge")) {
+                uCenterOffset = 0.75 + rawYawOffsetDeg / 360.0
+            } else {
+                uCenterOffset = defaultUOffset
+            }
+            let exposure = max(0.1, manifestFloat(rd, ["exposure"], defaultExposure))
+            let explicitRoomVer = manifestVersionString(rd, ["version", "rev", "updatedAt", "updated_at", "revision"])
+            let roomVersion: String
+            if let rv = explicitRoomVer, !rv.isEmpty {
+                roomVersion = sanitizeCacheRev(rv)
+            } else {
+                roomVersion = effectiveRootRev
+            }
+
+            var props: [RoomPropSpec] = []
+            if let propArr = rd["props"] as? [[String: Any]] {
+                for (idx, pd) in propArr.enumerated() {
+                    guard let file = manifestString(pd, ["file", "src", "image", "png", "texture", "url", "path"]) else { continue }
+                    let pos = manifestVec3(pd["pos"] ?? pd["position"]) ?? SIMD3<Float>(0, floorY + 0.5, -2.5)
+                    let wM = max(0.05, manifestFloat(pd, ["widthM", "width", "w"], 0.8))
+                    let hM = max(0.05, manifestFloat(pd, ["heightM", "height", "h"], 0.8))
+                    let yawDeg = manifestFloat(pd, ["yawDeg", "yaw", "rotYDeg", "rotationYDeg"], 0.0)
+                    let pitchDeg = manifestFloat(pd, ["pitchDeg", "pitch"], 0.0)
+                    let alpha = min(max(manifestFloat(pd, ["alpha", "opacity"], 1.0), 0.0), 1.0)
+                    let anchorStr = manifestString(pd, ["anchor", "pivot"])?.lowercased()
+                    let anchorBottom: Bool?
+                    if let aStr = anchorStr {
+                        anchorBottom = (aStr == "bottom" || aStr == "floor" || aStr == "base")
+                    } else if let g = manifestBool(pd, ["grounded", "anchorBottom"]) {
+                        anchorBottom = g
+                    } else {
+                        anchorBottom = nil
+                    }
+                    let castShadow = manifestBool(pd, ["shadow", "castShadow", "contactShadow"]) ?? true
+                    let shadowR = max(0.12, manifestFloat(pd, ["shadowRadiusM", "shadowRadius"], max(wM * 0.48, 0.25)))
+                    let shadowA = min(max(manifestFloat(pd, ["shadowAlpha", "shadowOpacity"], 0.34), 0.0), 0.72)
+                    let pid = manifestString(pd, ["id", "name"]) ?? "prop_\(idx)"
+                    props.append(RoomPropSpec(
+                        id: pid,
+                        file: file,
+                        pos: pos,
+                        widthM: wM,
+                        heightM: hM,
+                        yawDeg: yawDeg,
+                        pitchDeg: pitchDeg,
+                        alpha: alpha,
+                        anchorBottom: anchorBottom,
+                        castShadow: castShadow,
+                        shadowRadiusM: shadowR,
+                        shadowAlpha: shadowA
+                    ))
+                }
+            }
+
+            var meshes: [RoomMeshSpec] = []
+            if let meshArr = rd["meshes"] as? [[String: Any]] {
+                for (idx, md) in meshArr.enumerated() {
+                    guard let meshPath = manifestString(md, ["mesh", "meshUrl", "mesh_url", "sm3d", "file", "src", "url", "path"]) else { continue }
+                    let texPath = manifestString(md, ["texture", "textureUrl", "texture_url", "albedo", "albedoUrl", "tex", "diffuse", "image"]) ?? ""
+                    let normalPath = manifestString(md, ["normal", "normalUrl", "normal_url", "normalMap"])
+                    let ormPath = manifestString(md, ["orm", "ormUrl", "orm_url", "ormMap"])
+                    let pos = manifestVec3(md["pos"] ?? md["position"]) ?? SIMD3<Float>(0, floorY, -1.8)
+                    let yawDeg = manifestFloat(md, ["yawDeg", "yaw_deg", "yaw", "rotYDeg", "rotationYDeg"], 0.0)
+                    let rawScale = manifestFloat(md, ["scale", "scaleM", "uniformScale"], 1.0)
+                    let scale = (rawScale.isFinite && rawScale > 0.01) ? min(max(rawScale, 0.05), 10.0) : 1.0
+                    let rawShadowR = manifestFloat(md, ["shadowRadiusM", "shadow_radius_m", "shadowRadius"], 0.45)
+                    let shadowR = (rawShadowR.isFinite && rawShadowR >= 0.0) ? min(max(rawShadowR, 0.0), 4.0) : 0.45
+                    let mid = manifestString(md, ["id", "name"]) ?? "mesh_\(idx)"
+                    meshes.append(RoomMeshSpec(
+                        id: mid,
+                        mesh: meshPath,
+                        texture: texPath,
+                        normal: normalPath,
+                        orm: ormPath,
+                        pos: pos,
+                        yawDeg: yawDeg,
+                        scale: scale,
+                        shadowRadiusM: shadowR
+                    ))
+                }
+            }
+
+            result[roomId] = RoomManifestEntry(
+                id: roomId,
+                version: roomVersion,
+                erpFile: erpFile,
+                depthFile: depthFile,
+                dMinM: dMinM,
+                dMaxM: dMaxM,
+                floorY: floorY,
+                uCenterOffset: uCenterOffset,
+                exposure: exposure,
+                props: props,
+                meshes: meshes
+            )
+        }
+        return ParsedRoomManifest(rev: effectiveRootRev, contentHash: contentHash, rooms: result)
+    }
+
+    static func parseRoomManifestJson(_ data: Data) -> [String: RoomManifestEntry] {
+        return parseRoomManifestPayload(data)?.rooms ?? [:]
+    }
+
+    static func loadRoomManifestSync(remoteBaseUrls: [String], session: URLSession?) -> ParsedRoomManifest {
+        var merged: [String: RoomManifestEntry] = defaultRoomManifestEntries()
+        var activeRev = ""
+        var activeHash = ""
+
+        // Baseline: bundled rooms_manifest.json (fallback only when online & disk cache unavailable)
+        if let localUrl = bundleAssetUrl(relativePath: "rooms_manifest.json", defaultExt: "json"),
+           let data = try? Data(contentsOf: localUrl),
+           let bundled = parseRoomManifestPayload(data) {
+            for (k, v) in bundled.rooms {
+                merged[k] = v
+            }
+            activeRev = bundled.rev
+            activeHash = bundled.contentHash
+        }
+
+        // Inspect persistent disk-cached manifest in Library/Caches/SpatialRooms/
+        let cacheDir = spatialRoomsCacheDir()
+        let cachedManifestUrl = cacheDir?.appendingPathComponent("rooms_manifest.json", isDirectory: false)
+        let cachedMetaUrl = cacheDir?.appendingPathComponent("rooms_manifest.meta", isDirectory: false)
+        var diskMetaRev = ""
+        var diskMetaHash = ""
+        if let mUrl = cachedMetaUrl,
+           let mData = try? Data(contentsOf: mUrl),
+           let mObj = try? JSONSerialization.jsonObject(with: mData, options: []) as? [String: Any] {
+            diskMetaRev = (mObj["rev"] as? String) ?? ""
+            diskMetaHash = (mObj["contentHash"] as? String) ?? ""
+        }
+        var diskParsed: ParsedRoomManifest? = nil
+        if let cmUrl = cachedManifestUrl,
+           let cmData = try? Data(contentsOf: cmUrl),
+           !cmData.isEmpty {
+            diskParsed = parseRoomManifestPayload(cmData)
+        }
+
+        // 1. Online-first: check active remote/LAN server FIRST with Cache-Control: no-cache
+        if let sess = session, !remoteBaseUrls.isEmpty {
+            for rawBase in remoteBaseUrls {
+                let base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                guard !base.isEmpty, let url = URL(string: base + "/spatial/micro6dof/assets/rooms_manifest.json") else { continue }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.cachePolicy = .reloadIgnoringLocalCacheData
+                req.httpShouldHandleCookies = false
+                req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+                req.setValue("no-cache", forHTTPHeaderField: "Pragma")
+                if let cookies = HTTPCookieStorage.shared.cookies(for: url), !cookies.isEmpty {
+                    for (k, v) in HTTPCookie.requestHeaderFields(with: cookies) {
+                        req.setValue(v, forHTTPHeaderField: k)
+                    }
+                }
+                let latch = AssetFetchLatch()
+                let task = sess.dataTask(with: req) { data, resp, err in
+                    var validData: Data? = nil
+                    if err == nil,
+                       let http = resp as? HTTPURLResponse,
+                       http.statusCode == 200,
+                       let d = data,
+                       !d.isEmpty,
+                       d.count <= 4 * 1024 * 1024 {
+                        validData = d
+                    }
+                    latch.complete(data: validData)
+                }
+                task.resume()
+                let outcome = latch.wait(timeoutSeconds: 8.0)
+                if outcome.timedOut {
+                    task.cancel()
+                }
+                if let remoteData = outcome.data,
+                   let remoteParsed = parseRoomManifestPayload(remoteData),
+                   !remoteParsed.rooms.isEmpty {
+                    for (k, v) in remoteParsed.rooms {
+                        merged[k] = v
+                    }
+                    // Persist updated manifest + meta to Library/Caches/SpatialRooms/ when rev or hash changed
+                    if let dir = cacheDir, let cmUrl = cachedManifestUrl, let metaUrl = cachedMetaUrl {
+                        let changedOnDisk = (diskParsed == nil)
+                            || (remoteParsed.rev != diskMetaRev)
+                            || (remoteParsed.contentHash != diskMetaHash)
+                        if changedOnDisk {
+                            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                            try? remoteData.write(to: cmUrl, options: .atomic)
+                            let metaObj: [String: String] = [
+                                "rev": remoteParsed.rev,
+                                "contentHash": remoteParsed.contentHash
+                            ]
+                            if let metaBytes = try? JSONSerialization.data(withJSONObject: metaObj, options: []) {
+                                try? metaBytes.write(to: metaUrl, options: .atomic)
+                            }
+                        }
+                    }
+                    return ParsedRoomManifest(rev: remoteParsed.rev, contentHash: remoteParsed.contentHash, rooms: merged)
+                }
+            }
+        }
+
+        // 2. Offline / remote unreachable: overlay persistent disk-cached manifest (retains previously downloaded custom rooms!)
+        if let dp = diskParsed, !dp.rooms.isEmpty {
+            for (k, v) in dp.rooms {
+                merged[k] = v
+            }
+            return ParsedRoomManifest(rev: dp.rev, contentHash: dp.contentHash, rooms: merged)
+        }
+
+        return ParsedRoomManifest(rev: activeRev, contentHash: activeHash, rooms: merged)
+    }
+
+    static func loadTextureFromDataSync(
+        device: MTLDevice,
+        data: Data,
+        maxWidth: Int = 2048,
+        maxHeight: Int = 2048,
+        generateMipmaps: Bool = false
+    ) -> MTLTexture? {
+        guard let img = UIImage(data: data), let cgImg = img.cgImage else { return nil }
         let srcW = cgImg.width
         let srcH = cgImg.height
-        guard srcW >= 4, srcH >= 4 else { return nil }
-        let scale = min(1.0, min(2048.0 / Double(srcW), 1024.0 / Double(srcH)))
-        let tw = max(4, Int((Double(srcW) * scale).rounded()))
-        let th = max(4, Int((Double(srcH) * scale).rounded()))
+        guard srcW >= 2, srcH >= 2 else { return nil }
+        let scale = min(1.0, min(Double(maxWidth) / Double(srcW), Double(maxHeight) / Double(srcH)))
+        let tw = max(2, Int((Double(srcW) * scale).rounded()))
+        let th = max(2, Int((Double(srcH) * scale).rounded()))
         let bpr = tw * 4
         var pixels = [UInt8](repeating: 0, count: th * bpr)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -6849,7 +10919,12 @@ private enum SpzCodec {
         }
         guard drew else { return nil }
 
-        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: tw, height: th, mipmapped: false)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: tw,
+            height: th,
+            mipmapped: generateMipmaps
+        )
         desc.usage = .shaderRead
         desc.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
@@ -6858,6 +10933,215 @@ private enum SpzCodec {
                 tex.replace(region: MTLRegionMake2D(0, 0, tw, th), mipmapLevel: 0, withBytes: base, bytesPerRow: bpr)
             }
         }
+        if generateMipmaps && tex.mipmapLevelCount > 1 {
+            var curW = tw
+            var curH = th
+            var curPixels = pixels
+            for level in 1..<tex.mipmapLevelCount {
+                let nextW = max(1, curW >> 1)
+                let nextH = max(1, curH >> 1)
+                let nextBpr = nextW * 4
+                var nextPixels = [UInt8](repeating: 0, count: nextH * nextBpr)
+                curPixels.withUnsafeBufferPointer { srcBuf in
+                    nextPixels.withUnsafeMutableBufferPointer { dstBuf in
+                        guard let src = srcBuf.baseAddress, let dst = dstBuf.baseAddress else { return }
+                        for y in 0..<nextH {
+                            let sy0 = min(curH - 1, y * 2)
+                            let sy1 = min(curH - 1, sy0 + 1)
+                            let row0 = sy0 * curW * 4
+                            let row1 = sy1 * curW * 4
+                            let dstRow = y * nextBpr
+                            for x in 0..<nextW {
+                                let sx0 = min(curW - 1, x * 2)
+                                let sx1 = min(curW - 1, sx0 + 1)
+                                let p00 = row0 + sx0 * 4
+                                let p10 = row0 + sx1 * 4
+                                let p01 = row1 + sx0 * 4
+                                let p11 = row1 + sx1 * 4
+                                let dIdx = dstRow + x * 4
+                                dst[dIdx]     = UInt8((Int(src[p00])     + Int(src[p10])     + Int(src[p01])     + Int(src[p11])     + 2) >> 2)
+                                dst[dIdx + 1] = UInt8((Int(src[p00 + 1]) + Int(src[p10 + 1]) + Int(src[p01 + 1]) + Int(src[p11 + 1]) + 2) >> 2)
+                                dst[dIdx + 2] = UInt8((Int(src[p00 + 2]) + Int(src[p10 + 2]) + Int(src[p01 + 2]) + Int(src[p11 + 2]) + 2) >> 2)
+                                dst[dIdx + 3] = UInt8((Int(src[p00 + 3]) + Int(src[p10 + 3]) + Int(src[p01 + 3]) + Int(src[p11 + 3]) + 2) >> 2)
+                            }
+                        }
+                    }
+                }
+                nextPixels.withUnsafeBytes { buf in
+                    if let base = buf.baseAddress {
+                        tex.replace(region: MTLRegionMake2D(0, 0, nextW, nextH), mipmapLevel: level, withBytes: base, bytesPerRow: nextBpr)
+                    }
+                }
+                curW = nextW
+                curH = nextH
+                curPixels = nextPixels
+            }
+        }
         return tex
+    }
+
+    static func decodeDepthGrayscale8Sync(data: Data) -> (pixels: [UInt8], width: Int, height: Int)? {
+        guard let img = UIImage(data: data), let cgImg = img.cgImage else { return nil }
+        let srcW = cgImg.width
+        let srcH = cgImg.height
+        guard srcW >= 8, srcH >= 4 else { return nil }
+        let scale = min(1.0, min(1024.0 / Double(srcW), 512.0 / Double(srcH)))
+        let dw = max(8, Int((Double(srcW) * scale).rounded()))
+        let dh = max(4, Int((Double(srcH) * scale).rounded()))
+        var gray = [UInt8](repeating: 128, count: dw * dh)
+        let grayCs = CGColorSpaceCreateDeviceGray()
+        let drew = gray.withUnsafeMutableBytes { buf -> Bool in
+            guard let base = buf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: dw,
+                    height: dh,
+                    bitsPerComponent: 8,
+                    bytesPerRow: dw,
+                    space: grayCs,
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: dw, height: dh))
+            return true
+        }
+        guard drew else { return nil }
+        return (gray, dw, dh)
+    }
+
+    /// Generates a 160x80 anti-warp UV sphere (13,041 vertices, 25,600 triangles) displaced by an 8-bit grayscale depth PNG
+    /// (`depthM = dMinM * pow(dMaxM / dMinM, px / 255.0)`, clamped `y >= floorY - 0.15`), or a physically-sized 3D room box
+    /// (`rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m`) when depth PNG is unavailable — NEVER an infinite-radius zero-parallax 3DoF sphere.
+    static func buildRoomShellGeometry(
+        device: MTLDevice,
+        uCenterOffset: Float,
+        dMinM: Float,
+        dMaxM: Float,
+        floorY: Float,
+        depthGray: [UInt8]? = nil,
+        depthW: Int = 0,
+        depthH: Int = 0
+    ) -> (vb: MTLBuffer, ib: MTLBuffer, idxCount: Int)? {
+        let cols = 160
+        let rows = 80
+        let hasDepth = (depthGray != nil && depthW >= 8 && depthH >= 4 && depthGray!.count >= depthW * depthH)
+        let safeDMin = max(0.35, dMinM)
+        let safeDMax = max(safeDMin + 0.5, dMaxM)
+        let depthRatio = safeDMax / safeDMin
+        let minFloorY = floorY - 0.15
+
+        // Fallback physical 3D room box dimensions (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m)
+        let boxRx: Float = 4.0
+        let boxRz: Float = 4.8
+        let boxCeilY: Float = 2.2
+        let boxFloorAbs: Float = max(0.55, abs(floorY))
+
+        var verts = [RoomShellVertex]()
+        verts.reserveCapacity((cols + 1) * (rows + 1))
+
+        for r in 0...rows {
+            let v = Float(r) / Float(rows) // 0=zenith/top of ERP, 1=nadir/bottom of ERP
+            let theta = v * Float.pi
+            let sinT = sinf(theta)
+            let cosT = cosf(theta)
+            for c in 0...cols {
+                let u = Float(c) / Float(cols)
+                // Exact inverse of `panoU = fract(atan2(dir.z, dir.x) / (2*pi) + 0.25 + uCenterOffset)`
+                let phi = (u - 0.25 - uCenterOffset) * (2.0 * Float.pi)
+                let dir = SIMD3<Float>(sinT * cosf(phi), cosT, sinT * sinf(phi))
+
+                let depthM: Float
+                if hasDepth, let gray = depthGray {
+                    let uWrap = u - floorf(u)
+                    let fx = uWrap * Float(depthW)
+                    let fy = min(max(v, 0.0), 1.0) * Float(depthH - 1)
+                    let x0 = Int(floorf(fx)) % depthW
+                    let x1 = (x0 + 1) % depthW
+                    let y0 = min(max(Int(floorf(fy)), 0), depthH - 1)
+                    let y1 = min(y0 + 1, depthH - 1)
+                    let tx = fx - floorf(fx)
+                    let ty = fy - floorf(fy)
+                    let p00 = Float(gray[y0 * depthW + x0])
+                    let p10 = Float(gray[y0 * depthW + x1])
+                    let p01 = Float(gray[y1 * depthW + x0])
+                    let p11 = Float(gray[y1 * depthW + x1])
+                    let px = (p00 * (1.0 - tx) + p10 * tx) * (1.0 - ty) + (p01 * (1.0 - tx) + p11 * tx) * ty
+                    depthM = safeDMin * powf(depthRatio, min(max(px / 255.0, 0.0), 1.0))
+                } else {
+                    var tHit: Float = 24.0
+                    if abs(dir.x) > 1e-5 { tHit = min(tHit, boxRx / abs(dir.x)) }
+                    if abs(dir.z) > 1e-5 { tHit = min(tHit, boxRz / abs(dir.z)) }
+                    if dir.y > 1e-5 {
+                        tHit = min(tHit, boxCeilY / dir.y)
+                    } else if dir.y < -1e-5 {
+                        tHit = min(tHit, boxFloorAbs / (-dir.y))
+                    }
+                    depthM = min(max(tHit, safeDMin), 24.0)
+                }
+
+                var pos = dir * depthM
+                if pos.y < minFloorY {
+                    pos.y = minFloorY
+                }
+                verts.append(RoomShellVertex(
+                    pos: SIMD4<Float>(pos.x, pos.y, pos.z, 1.0),
+                    uvPad: SIMD4<Float>(u, v, 0.0, 0.0)
+                ))
+            }
+        }
+
+        var indices = [UInt32]()
+        indices.reserveCapacity(cols * rows * 6)
+        let stride = UInt32(cols + 1)
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let i0 = UInt32(r) * stride + UInt32(c)
+                let i1 = i0 + 1
+                let i2 = i0 + stride
+                let i3 = i2 + 1
+                indices.append(contentsOf: [i0, i2, i1, i1, i2, i3])
+            }
+        }
+
+        guard let vb = device.makeBuffer(
+                bytes: verts,
+                length: verts.count * MemoryLayout<RoomShellVertex>.stride,
+                options: .storageModeShared
+              ),
+              let ib = device.makeBuffer(
+                bytes: indices,
+                length: indices.count * MemoryLayout<UInt32>.stride,
+                options: .storageModeShared
+              ) else {
+            return nil
+        }
+        return (vb, ib, indices.count)
+    }
+
+    static func loadPanoTextureSync(
+        device: MTLDevice,
+        resourceName: String,
+        remoteBaseUrls: [String] = [],
+        session: URLSession? = nil,
+        cacheRev: String = ""
+    ) -> MTLTexture? {
+        guard let data = loadAssetDataSync(
+            relativePath: resourceName,
+            defaultExt: "jpg",
+            remoteBaseUrls: remoteBaseUrls,
+            session: session,
+            cacheRev: cacheRev
+        ) else {
+            return nil
+        }
+        return loadTextureFromDataSync(
+            device: device,
+            data: data,
+            maxWidth: 4096,
+            maxHeight: 2048,
+            generateMipmaps: true
+        )
     }
 }

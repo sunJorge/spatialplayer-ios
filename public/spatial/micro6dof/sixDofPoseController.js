@@ -730,7 +730,7 @@ export class SixDofPoseController {
     this._workspaceTether = Boolean(options.workspaceTether);
     this._tetherMaxX = clamp(Number(options.tetherMaxX ?? 1.25), 0.40, 4.0);
     this._tetherMaxY = clamp(Number(options.tetherMaxY ?? 0.72), 0.30, 3.0);
-    this._tetherMaxZNear = clamp(Number(options.tetherMaxZNear ?? 1.25), 0.22, 3.5);
+    this._tetherMaxZNear = clamp(Number(options.tetherMaxZNear ?? 2.25), 0.22, 4.5);
     this._tetherMaxZFar = clamp(Number(options.tetherMaxZFar ?? 1.25), 0.40, 4.0);
     this._xyGain = clamp(Number(options.xyGain ?? 1.0), 0.4, 3.0);
     this._zGain = clamp(Number(options.zGain ?? 1.0), 0.4, 3.0);
@@ -1336,7 +1336,7 @@ export class SixDofPoseController {
 
   setZNearLimit(maxNearM) {
     if (Number.isFinite(maxNearM)) {
-      this._tetherMaxZNear = clamp(Number(maxNearM), 0.22, 3.5);
+      this._tetherMaxZNear = clamp(Number(maxNearM), 0.22, 4.5);
     }
     return this._tetherMaxZNear;
   }
@@ -2945,7 +2945,7 @@ export class SixDofPoseController {
   setManualPose({ x, y, z, yawDeg, pitchDeg, rollDeg, quat } = {}) {
     if (Number.isFinite(x)) this._manualPos[0] = clamp(x, -3.0, 3.0);
     if (Number.isFinite(y)) this._manualPos[1] = clamp(y, -2.0, 2.0);
-    if (Number.isFinite(z)) this._manualPos[2] = clamp(z, -3.0, 3.0);
+    if (Number.isFinite(z)) this._manualPos[2] = clamp(z, -4.0, 4.0);
     if (isVecLike(quat, 4) && Number.isFinite(quat[0]) && Number.isFinite(quat[1]) && Number.isFinite(quat[2]) && Number.isFinite(quat[3])) {
       this._manualQuat[0] = quat[0];
       this._manualQuat[1] = quat[1];

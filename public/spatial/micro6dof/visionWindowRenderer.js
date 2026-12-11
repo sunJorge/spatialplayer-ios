@@ -19,9 +19,11 @@ import {
   applyKooimaCamera,
   buildAsymmetricEyeFrustum,
   computeCandB2Pose,
+  computeDistanceToBoundedWindow,
   computeMonoWideFovTanY,
   computeNearFieldCushion,
   computePercivalComfortIpd,
+  computeRealRoomScaleAdjust,
   computeStereoCandB2Pose,
   computeViewingEnvelope,
   computeWindowWorldMetrics,
@@ -30,7 +32,7 @@ import {
   resolveShotAtTime,
   tanhSoftLimit,
 } from './poseEnvelope.js';
-import { VisionSpatialEnvironment, normalizeSpatialEnvId } from './visionSpatialEnv.js';
+import { VisionSpatialEnvironment, normalizeSpatialEnvId, isReal6DofRoomId, getRoomAmbientTint } from './visionSpatialEnv.js';
 import { computeOpticalLensShiftLeft } from './sixDofPoseController.js';
 import {
   DEFAULT_VR_CALIB,
@@ -48,6 +50,8 @@ import { HdrEdrPresenter } from './hdrEdrPresenter.js';
 const DEG2RAD = Math.PI / 180;
 const CAPSULE_HALF_W = DOCK_HALF_W;
 const CAPSULE_HALF_H = DOCK_HALF_H;
+const RECENTER_HALF_W = 0.085;
+const RECENTER_HALF_H = 0.085;
 const RETICLE_HALF = 0.012;
 
 const VISION_GLOW_FS = `
@@ -1488,6 +1492,23 @@ export class VisionWindowRenderer {
     this._lastHdrMeterMs = 0;
     this._hdrMeterCanvas = null;
     this._hdrMeterCtx = null;
+    this.video = null;
+    this._lastRealRoomScaleAdj = null;
+    this._videoLightProbeCanvas = null;
+    this._videoLightProbeCtx = null;
+    this._videoLightProbeLastMs = 0;
+    this._videoLightProbeInit = false;
+    this._videoProbeTint = new THREE.Vector3(1.0, 1.0, 1.0);
+    this._videoProbeLuma = 0.35;
+    this._hdrHarmonyScratch = {
+      hdrActive: false,
+      edrPeak: 1.0,
+      videoTint: this._videoProbeTint,
+      videoLuma: 0.35,
+      userBright: 0.0,
+      winCenterW: null,
+      scRgbOutput: false,
+    };
     this._hdrTuning = {
       autoAmbient: false,
       brightness: 0.0,
@@ -1498,6 +1519,8 @@ export class VisionWindowRenderer {
     this._nativeHdrMetalActive = false;
     this._nativeHdr3dgsActive = false;
     this._nativePlayerV2Active = false;
+    this._nativeVrOverlayActive = false;
+    this._videoBgRemoved = false;
     this._nativeV2OverlayCleared = false;
     this._lastNativeHdrFrameState = null;
     this.hdrEdrPresenter = this.captureMode ? null : new HdrEdrPresenter(canvas);
@@ -2067,6 +2090,70 @@ export class VisionWindowRenderer {
     this.drawerMesh.renderOrder = 32;
     this.overlayScene.add(this.drawerMesh);
 
+    // 3rd 3D VR surface: floating centered-above-video Recenter icon (`recenterCanvas` 256x256, 0.085m half-extents)
+    this.recenterTex = null;
+    this.recenterGeom = new THREE.PlaneGeometry(RECENTER_HALF_W * 2, RECENTER_HALF_H * 2);
+    this.recenterMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: OVERLAY_QUAD_VS,
+      fragmentShader: CAPSULE_OVERLAY_FS,
+      uniforms: {
+        uTex: { value: null },
+        uAlpha: { value: 0.0 },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+      blendEquationAlpha: THREE.AddEquation,
+      blendSrcAlpha: THREE.ZeroFactor,
+      blendDstAlpha: THREE.OneMinusSrcAlphaFactor,
+    });
+    this.recenterMesh = new THREE.Mesh(this.recenterGeom, this.recenterMat);
+    this.recenterMesh.visible = false;
+    this.recenterMesh.renderOrder = 34;
+    this.overlayScene.add(this.recenterMesh);
+
+    // Soft grounded radial contact shadow disc under subject when videoBgRemoved === true (Point 6)
+    this.videoSubjectShadowGeom = new THREE.PlaneGeometry(1, 1);
+    this.videoSubjectShadowGeom.rotateX(-Math.PI * 0.5);
+    this.videoSubjectShadowMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: `
+        precision highp float;
+        out vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        in vec2 vUv;
+        uniform float uStrength;
+        out vec4 outColor;
+        void main() {
+          vec2 d = (vUv - vec2(0.5)) * 2.0;
+          float r2 = dot(d, d);
+          if (r2 >= 1.0) discard;
+          float a = uStrength * exp(-r2 * 2.85) * (1.0 - smoothstep(0.52, 1.0, r2));
+          if (a < 0.004) discard;
+          outColor = vec4(0.02, 0.02, 0.03, a);
+        }
+      `,
+      uniforms: { uStrength: { value: 0.38 } },
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+    });
+    this.videoSubjectShadowMesh = new THREE.Mesh(this.videoSubjectShadowGeom, this.videoSubjectShadowMat);
+    this.videoSubjectShadowMesh.visible = false;
+    this.videoSubjectShadowMesh.renderOrder = -5;
+    this.worldScene.add(this.videoSubjectShadowMesh);
+
     this.reticleGeom = new THREE.PlaneGeometry(RETICLE_HALF * 2, RETICLE_HALF * 2);
     this.reticleMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -2178,6 +2265,7 @@ export class VisionWindowRenderer {
     if (this.meta) {
       this._syncWindowWorldMetrics();
     }
+    this._syncLdiRoomAmbientUniforms();
     if (this.bulletTime && this.bulletTime.ready) {
       this.bulletTime.applyPlacementLayout(this.humanWinMetrics || this.winMetrics, this.spatialEnv.envId);
     }
@@ -2360,9 +2448,47 @@ export class VisionWindowRenderer {
     // When compositing over Native Metal EDR (video or 3DGS), 3D Gaze UI panels must write premultiplied alpha
     // (OneFactor) so they cleanly occlude the underlying 1200-nit Metal canvas instead of bleeding additively.
     const uiSrcAlpha = anyNative ? THREE.OneFactor : THREE.ZeroFactor;
-    for (const mat of [this.capsuleMat, this.drawerMat, this.reticleMat]) {
+    for (const mat of [this.capsuleMat, this.drawerMat, this.recenterMat, this.reticleMat]) {
       if (mat) mat.blendSrcAlpha = uiSrcAlpha;
     }
+  }
+
+  setNativeVrOverlayActive(active) {
+    const next = Boolean(active);
+    if (this._nativeVrOverlayActive !== next) {
+      this._nativeVrOverlayActive = next;
+      this._nativeV2OverlayCleared = false;
+      if (next && this.renderer) {
+        try {
+          this.renderer.setScissorTest(false);
+          this.renderer.setRenderTarget(null);
+          this.renderer.setClearColor(0x000000, 0.0);
+          this.renderer.clear(true, true, true);
+          this._nativeV2OverlayCleared = true;
+        } catch (_) {}
+      }
+    }
+    return this._nativeVrOverlayActive;
+  }
+
+  setVideoBgRemoved(enabled) {
+    const next = Boolean(enabled);
+    this._videoBgRemoved = next;
+    if (this.ldiMesh && typeof this.ldiMesh.setBgRemoved === 'function') {
+      this.ldiMesh.setBgRemoved(next);
+    }
+    if (this.videoSubjectShadowMesh) {
+      this.videoSubjectShadowMesh.visible = next && !this.bulletTime?.active;
+    }
+    if (this.meta) {
+      this._syncWindowWorldMetrics();
+    }
+    this._syncLdiRoomAmbientUniforms();
+    return this._videoBgRemoved;
+  }
+
+  getVideoBgRemoved() {
+    return Boolean(this._videoBgRemoved);
   }
 
   setNativePlayerV2Active(active) {
@@ -2568,6 +2694,171 @@ export class VisionWindowRenderer {
   }
 
   /**
+   * Zero-stall EMA live video light probe (max 4 Hz / 250 ms via offscreen 8x8 2D canvas draw of <video>,
+   * NEVER calling gl.readPixels on the WebGL canvas; falls back cleanly to meta.hdr_stats.p50_lin).
+   */
+  _updateLiveVideoLightProbe(nowMs) {
+    const tNow = Number.isFinite(nowMs) ? nowMs : ((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now());
+    if (this._videoLightProbeInit && (tNow - this._videoLightProbeLastMs) < 250) {
+      return;
+    }
+    const vid = this.video || this.texture?.image || null;
+    const vw = Number(vid?.videoWidth || 0);
+    const vh = Number(vid?.videoHeight || 0);
+    const canSample = Boolean(
+      vid
+      && (vid.readyState === undefined || vid.readyState >= 2)
+      && vw >= 16
+      && vh >= 16
+      && typeof document !== 'undefined'
+    );
+    if (!canSample) {
+      const p50 = Number(this.meta?.hdr_stats?.p50_lin);
+      const fallbackLuma = Number.isFinite(p50) ? Math.max(0.06, Math.min(0.85, p50)) : 0.35;
+      this._videoProbeLuma = fallbackLuma;
+      this._videoProbeTint.set(1.0, 1.0, 1.0);
+      this._videoLightProbeLastMs = tNow;
+      return;
+    }
+
+    this._videoLightProbeLastMs = tNow;
+    try {
+      if (!this._videoLightProbeCanvas) {
+        this._videoLightProbeCanvas = document.createElement('canvas');
+        this._videoLightProbeCanvas.width = 8;
+        this._videoLightProbeCanvas.height = 8;
+        this._videoLightProbeCtx = this._videoLightProbeCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      const ctx = this._videoLightProbeCtx;
+      if (!ctx) return;
+
+      const rects = this.meta?.layer_rects;
+      const lr = this._videoBgRemoved
+        ? (rects?.[1] || rects?.[0])
+        : (rects?.[0] || rects?.[1]);
+      const rect = Array.isArray(lr?.rgb) && lr.rgb.length === 4 ? lr.rgb : [0.0, 0.5, 0.5, 0.5];
+      // Convert WebGL bottom-up UV rect [u0, v0, du, dv] -> Canvas2D top-down pixel rect
+      const sx = Math.max(0, Math.min(vw - 1, rect[0] * vw));
+      const sw = Math.max(1, Math.min(vw - sx, rect[2] * vw));
+      const sy = Math.max(0, Math.min(vh - 1, (1.0 - (rect[1] + rect[3])) * vh));
+      const sh = Math.max(1, Math.min(vh - sy, rect[3] * vh));
+
+      ctx.drawImage(vid, sx, sy, sw, sh, 0, 0, 8, 8);
+      const data = ctx.getImageData(0, 0, 8, 8).data;
+      const isHlg = this._hdrRenderMode === 1;
+      let sumR = 0.0;
+      let sumG = 0.0;
+      let sumB = 0.0;
+      let cnt = 0;
+      let allR = 0.0;
+      let allG = 0.0;
+      let allB = 0.0;
+      for (let i = 0; i < 64; i++) {
+        const off = i * 4;
+        const r = data[off] / 255.0;
+        const g = data[off + 1] / 255.0;
+        const b = data[off + 2] / 255.0;
+        let lrLin;
+        let lgLin;
+        let lbLin;
+        if (isHlg) {
+          const er = r <= 0.5 ? (r * r) / 3.0 : (Math.exp((r - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+          const eg = g <= 0.5 ? (g * g) / 3.0 : (Math.exp((g - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+          const eb = b <= 0.5 ? (b * b) / 3.0 : (Math.exp((b - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+          const yS = Math.max(0.2627 * er + 0.6780 * eg + 0.0593 * eb, 1e-6);
+          const oo = Math.pow(yS, 0.20) / 0.220;
+          lrLin = er * oo;
+          lgLin = eg * oo;
+          lbLin = eb * oo;
+        } else {
+          lrLin = r <= 0.04045 ? r / 12.92 : Math.pow((r + 0.055) / 1.055, 2.4);
+          lgLin = g <= 0.04045 ? g / 12.92 : Math.pow((g + 0.055) / 1.055, 2.4);
+          lbLin = b <= 0.04045 ? b / 12.92 : Math.pow((b + 0.055) / 1.055, 2.4);
+        }
+        allR += lrLin;
+        allG += lgLin;
+        allB += lbLin;
+        if (!this._videoBgRemoved || (r + g + b) >= 0.04) {
+          sumR += lrLin;
+          sumG += lgLin;
+          sumB += lbLin;
+          cnt++;
+        }
+      }
+      const useCnt = cnt >= 6 ? cnt : 64;
+      const avgR = (cnt >= 6 ? sumR : allR) / useCnt;
+      const avgG = (cnt >= 6 ? sumG : allG) / useCnt;
+      const avgB = (cnt >= 6 ? sumB : allB) / useCnt;
+      const avgY = 0.2126 * avgR + 0.7152 * avgG + 0.0722 * avgB;
+      const normDen = Math.max(avgY, 0.04);
+      const rawTintR = Math.max(0.84, Math.min(1.18, avgR / normDen));
+      const rawTintG = Math.max(0.84, Math.min(1.18, avgG / normDen));
+      const rawTintB = Math.max(0.84, Math.min(1.18, avgB / normDen));
+      const rawLuma = Math.max(0.06, Math.min(0.85, avgY));
+
+      if (!this._videoLightProbeInit) {
+        this._videoProbeTint.set(rawTintR, rawTintG, rawTintB);
+        this._videoProbeLuma = rawLuma;
+        this._videoLightProbeInit = true;
+      } else {
+        const a = 0.22;
+        this._videoProbeTint.x += (rawTintR - this._videoProbeTint.x) * a;
+        this._videoProbeTint.y += (rawTintG - this._videoProbeTint.y) * a;
+        this._videoProbeTint.z += (rawTintB - this._videoProbeTint.z) * a;
+        this._videoProbeLuma += (rawLuma - this._videoProbeLuma) * a;
+      }
+    } catch (_) {}
+  }
+
+  _syncLdiRoomAmbientUniforms() {
+    if (!this.ldiMesh) return;
+    const envId = this.spatialEnv?.envId || 'alpine_terrace';
+    const { tint, isDaylight } = getRoomAmbientTint(envId);
+    const inRealRoom = isDaylight && !this.captureMode && !this.immersiveTheater;
+    const strength = inRealRoom ? (this._videoBgRemoved ? 0.14 : 0.06) : 0.0;
+
+    const applyMat = (mat) => {
+      const u = mat?.uniforms;
+      if (!u) return;
+      if (!u.uRoomAmbientTint) {
+        u.uRoomAmbientTint = { value: new THREE.Vector3(tint[0], tint[1], tint[2]) };
+      } else {
+        u.uRoomAmbientTint.value.set(tint[0], tint[1], tint[2]);
+      }
+      if (!u.uRoomAmbientStrength) {
+        u.uRoomAmbientStrength = { value: strength };
+      } else {
+        u.uRoomAmbientStrength.value = strength;
+      }
+    };
+    const mats = this.ldiMesh.materials;
+    if (Array.isArray(mats)) {
+      for (let i = 0; i < mats.length; i++) applyMat(mats[i]);
+    }
+    if (this.ldiMesh.l1SolidMat) applyMat(this.ldiMesh.l1SolidMat);
+  }
+
+  _syncHdrLightingHarmony({ scRgbOutput = false, nowMs = 0 } = {}) {
+    if (!this.captureMode) {
+      this._updateLiveVideoLightProbe(nowMs);
+    }
+    const hdrActive = Boolean(!this.captureMode && (this._hdrRenderMode || 0) > 0);
+    const edrPeak = (hdrActive && this._hdrEdrActive) ? (this._hdrEdrPeak || 1.0) : 1.0;
+    const scratch = this._hdrHarmonyScratch;
+    scratch.hdrActive = hdrActive;
+    scratch.edrPeak = edrPeak;
+    scratch.videoTint = this._videoProbeTint;
+    scratch.videoLuma = this._videoProbeLuma;
+    scratch.userBright = Number(this._hdrTuning?.brightness || 0.0);
+    scratch.winCenterW = this._winCenterWScratch;
+    scratch.scRgbOutput = Boolean(scRgbOutput && !this.captureMode);
+    if (this.spatialEnv && typeof this.spatialEnv.setHdrLightingHarmony === 'function') {
+      this.spatialEnv.setHdrLightingHarmony(scratch);
+    }
+    this._syncLdiRoomAmbientUniforms();
+  }
+
+  /**
    * Verifies that the browser/GPU video upload did not tone-map or distort the 16-level gray calibration bar
    * embedded inside unused bottom-right sub-quadrant of L0 depth cell on 10-bit HLG streams.
    */
@@ -2658,6 +2949,19 @@ export class VisionWindowRenderer {
     this.drawerMat.uniforms.uTex.value = this.drawerTex;
   }
 
+  bindRecenterCanvas(canvas2d) {
+    if (!canvas2d) return;
+    if (this.recenterTex) this.recenterTex.dispose();
+    this.recenterTex = new THREE.CanvasTexture(canvas2d);
+    this.recenterTex.generateMipmaps = true;
+    this.recenterTex.minFilter = THREE.LinearMipmapLinearFilter;
+    this.recenterTex.magFilter = THREE.LinearFilter;
+    this.recenterTex.anisotropy = this._uiMaxAniso || 4;
+    this.recenterTex.colorSpace = THREE.NoColorSpace;
+    this.recenterTex.needsUpdate = true;
+    this.recenterMat.uniforms.uTex.value = this.recenterTex;
+  }
+
   setQualityPreference(pref) {
     if (this.bulletTime && typeof this.bulletTime.setQualityPreference === 'function') {
       return this.bulletTime.setQualityPreference(pref);
@@ -2727,11 +3031,17 @@ export class VisionWindowRenderer {
   setClipMetadataOnly(meta) {
     if (!meta) return;
     this.meta = meta;
+    this.video = null;
     const hdrSeed = resolveCooptHdrSeed(meta);
     this._hdrSceneHiSmooth = hdrSeed.sceneHi;
     this._hdrSceneMidSmooth = hdrSeed.sceneMid;
     this._hdrSceneMeterInit = false;
     this._lastHdrMeterMs = 0;
+    const p50 = Number(meta?.hdr_stats?.p50_lin);
+    this._videoProbeLuma = Number.isFinite(p50) ? Math.max(0.06, Math.min(0.85, p50)) : 0.35;
+    this._videoProbeTint.set(1.0, 1.0, 1.0);
+    this._videoLightProbeInit = false;
+    this._videoLightProbeLastMs = 0;
     this.bulletTime.clearCache();
     this.bulletTime.placementMode = meta?.bullet_time?.default_placement_mode === 'scene' ? 'scene' : 'full';
     this._syncWindowWorldMetrics();
@@ -2751,6 +3061,12 @@ export class VisionWindowRenderer {
     }
 
     this.meta = meta;
+    this.video = videoEl || null;
+    const p50 = Number(meta?.hdr_stats?.p50_lin);
+    this._videoProbeLuma = Number.isFinite(p50) ? Math.max(0.06, Math.min(0.85, p50)) : 0.35;
+    this._videoProbeTint.set(1.0, 1.0, 1.0);
+    this._videoLightProbeInit = false;
+    this._videoLightProbeLastMs = 0;
     try {
       const gl = this.renderer?.getContext?.();
       if (gl) gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
@@ -2781,6 +3097,8 @@ export class VisionWindowRenderer {
     this.ldiMesh.setHdrRenderMode(this._hdrRenderMode || 0, this._hdrEdrActive ? this._hdrEdrPeak : 1.0);
     this.ldiMesh.setHdrSceneRange(this._hdrSceneHiSmooth, this._hdrSceneMidSmooth);
     this.ldiMesh.setHdrTuning(this._hdrTuning);
+    this.ldiMesh.setBgRemoved(this._videoBgRemoved);
+    this._syncLdiRoomAmbientUniforms();
     this._attachLdiToOffscreen();
     this._glowSeeded = false;
     this._lastGlowMs = 0;
@@ -2807,9 +3125,13 @@ export class VisionWindowRenderer {
     if (immediate) {
       this._immersionFade = next ? 1.0 : 0.0;
     }
+    if (this.spatialEnv && typeof this.spatialEnv.setImmersiveTheater === 'function') {
+      this.spatialEnv.setImmersiveTheater(next);
+    }
     if (this.meta) {
       this._syncWindowWorldMetrics();
     }
+    this._syncLdiRoomAmbientUniforms();
     return this.immersiveTheater;
   }
 
@@ -2832,27 +3154,10 @@ export class VisionWindowRenderer {
     const effWindowScale = userCustomScale
       ? this.vrCalib.windowScale
       : (cooptOptics.recommendedWindowScale ?? this.vrCalib.windowScale);
-    // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
-    // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
-    this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: effWindowDistM,
-      windowScale: effWindowScale,
-      featherOverride: this.featherOverride,
-      immersiveTheater: false,
-    });
-    const m = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: effWindowDistM,
-      windowScale: effWindowScale,
-      featherOverride: this.featherOverride,
-      immersiveTheater: this.immersiveTheater && !this.captureMode,
-    });
-    this.winMetrics = m;
-
-    // Match 3D architectural recessed window reveal depth (~18.5 cm in world meters, scaled with window size)
-    const revealDepthM = Math.max(0.14, Math.min(0.24, Math.min(m.widthM, m.heightM) * 0.28));
-    this._revealDepthM = revealDepthM;
 
     const envFloorMap = {
+      cozy_pink_bedroom: -1.35,
+      seaside_villa_suite: -1.35,
       alpine_terrace: -1.35,
       sky_lounge: -1.35,
       vision_cinema: -1.08,
@@ -2860,10 +3165,95 @@ export class VisionWindowRenderer {
       calib_room: -0.55,
       vision_void: -1.08,
     };
-    const envFloorY = envFloorMap[this.spatialEnv.envId] ?? -1.08;
+    const inRealRoom = isReal6DofRoomId(this.spatialEnv.envId);
+    const envEntry = this.spatialEnv?.getRoomManifestEntry?.(this.spatialEnv.envId);
+    const envFloorY = Number.isFinite(envEntry?.floorY)
+      ? envEntry.floorY
+      : (envFloorMap[this.spatialEnv.envId] ?? (inRealRoom ? -1.35 : -1.08));
+    this._activeEnvFloorY = envFloorY;
+
+    const effImmersive = Boolean(this.immersiveTheater && !this.captureMode);
+    const scaleAdj = computeRealRoomScaleAdjust(
+      this.meta.winSpec,
+      this.meta.intrinsics,
+      this.meta.vision_window,
+      {
+        inRealRoom,
+        envFloorY,
+        videoBgRemoved: Boolean(this._videoBgRemoved),
+        userCustomDist,
+        userCustomScale,
+        immersiveTheater: effImmersive,
+        captureMode: Boolean(this.captureMode),
+        cooptOptics,
+        windowDistM: effWindowDistM,
+        windowScale: effWindowScale,
+      }
+    );
+    this._lastRealRoomScaleAdj = scaleAdj;
+
+    const humanScaleAdj = effImmersive
+      ? computeRealRoomScaleAdjust(
+          this.meta.winSpec,
+          this.meta.intrinsics,
+          this.meta.vision_window,
+          {
+            inRealRoom,
+            envFloorY,
+            videoBgRemoved: Boolean(this._videoBgRemoved),
+            userCustomDist,
+            userCustomScale,
+            immersiveTheater: false,
+            captureMode: Boolean(this.captureMode),
+            cooptOptics,
+            windowDistM: effWindowDistM,
+            windowScale: effWindowScale,
+          }
+        )
+      : scaleAdj;
+
+    const humanDistM = (humanScaleAdj.active && Number.isFinite(humanScaleAdj.windowDistM))
+      ? humanScaleAdj.windowDistM
+      : effWindowDistM;
+    const humanLongEdgeDeg = (humanScaleAdj.active && Number.isFinite(humanScaleAdj.longEdgeDeg))
+      ? humanScaleAdj.longEdgeDeg
+      : undefined;
+    // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
+    // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
+    this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
+      windowDistM: humanDistM,
+      windowScale: effWindowScale,
+      longEdgeDeg: humanLongEdgeDeg,
+      featherOverride: this.featherOverride,
+      immersiveTheater: false,
+    });
+
+    const inRealRoomImmersive = inRealRoom && effImmersive && !userCustomDist && !userCustomScale;
+    const winAspectPx = (this.meta.winSpec?.winW || 576) / Math.max(1, this.meta.winSpec?.winH || 1024);
+    const finalWindowDistM = (scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
+      ? scaleAdj.windowDistM
+      : (inRealRoomImmersive ? Math.max(effWindowDistM, 1.88) : effWindowDistM);
+    const finalLongEdgeDeg = (scaleAdj.active && Number.isFinite(scaleAdj.longEdgeDeg))
+      ? scaleAdj.longEdgeDeg
+      : (inRealRoomImmersive ? (winAspectPx >= 1.2 ? 74.0 : 64.0) : undefined);
+    const m = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
+      windowDistM: finalWindowDistM,
+      windowScale: effWindowScale,
+      longEdgeDeg: finalLongEdgeDeg,
+      featherOverride: this.featherOverride,
+      immersiveTheater: effImmersive,
+    });
+    this.winMetrics = m;
+
+    // Match 3D architectural recessed window reveal depth (~18.5 cm in world meters, scaled with window size)
+    const revealDepthM = Math.max(0.14, Math.min(0.24, Math.min(m.widthM, m.heightM) * 0.28));
+    this._revealDepthM = revealDepthM;
+
     const p = this.placementPose || DEFAULT_PLACEMENT_POSE;
     const wx = p.offsetX || 0;
-    let wy = p.offsetY || 0;
+    const isUpright = Math.abs(p.pitchDeg || 0) <= 12 && Math.abs(p.rollDeg || 0) <= 12;
+    const baseYOffsetM = (scaleAdj.active && isUpright) ? (scaleAdj.baseYOffsetM || 0.0) : 0.0;
+    let wy = (p.offsetY || 0) + baseYOffsetM;
     const wz = -m.winDistM + (p.offsetZ || 0);
     this._winEuler.set((p.pitchDeg || 0) * DEG2RAD, (p.yawDeg || 0) * DEG2RAD, (p.rollDeg || 0) * DEG2RAD, 'YXZ');
     this._winBaseQuat.setFromEuler(this._winEuler);
@@ -2914,10 +3304,10 @@ export class VisionWindowRenderer {
       swapGeom(this.innerRevealMesh, nextGeoms.innerRevealGeom);
       swapGeom(this.innerLineMesh, nextGeoms.innerLineGeom);
     }
-    const showCasing = Boolean(this.vrCalib.boxFrame) && !this.immersiveTheater && this.spatialEnv.envId !== 'vision_void';
+    const showCasing = !this._videoBgRemoved && Boolean(this.vrCalib.boxFrame) && !this.immersiveTheater && this.spatialEnv.envId !== 'vision_void';
     this.boxFrameGroup.visible = showCasing;
 
-    const isDaylight = this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge';
+    const isDaylight = isReal6DofRoomId(this.spatialEnv.envId);
     if (this.boxFrameMat) {
       this.boxFrameMat.uniforms.uDaylightMode.value = isDaylight ? 1.0 : 0.0;
     }
@@ -2972,6 +3362,10 @@ export class VisionWindowRenderer {
       m.heightM,
       m.glowIntensity > 0.001 ? 0.90 : 0.0
     );
+    if (typeof this.spatialEnv.setHdrLightingHarmony === 'function') {
+      this.spatialEnv.setHdrLightingHarmony({ winCenterW: this._winCenterWScratch });
+    }
+    this._syncLdiRoomAmbientUniforms();
   }
 
   _ensureStereoRt(w, h, useHalfFloat = false) {
@@ -3262,7 +3656,7 @@ export class VisionWindowRenderer {
     const zFgRef = Number(pe?.zFg || this._shotZfgSmooth || this.meta?.box?.z_fg_m || zWin);
     const subjectDepthBehindGlassW = Math.max(0.06, Math.min(Math.max(0.55, m.winDistM * 0.55), (zFgRef - (pe?.zPortal || zWin)) * (pe?.scaleSz || pe?.scaleS || 1.0)));
     const dzToSubject = dzToGlass + subjectDepthBehindGlassW;
-    const dynNearM = Math.max(0.008, Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : (Math.max(0.016, dzToSubject) * 0.15)));
+    const dynNearM = Math.max(0.005, Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : (Math.max(0.016, dzToSubject) * 0.15)));
     const effImmersiveFade = this.captureMode ? 0.0 : (this._immersionFade ?? 0);
     const showCasing = Boolean(this.vrCalib.boxFrame) && effImmersiveFade < 0.25 && this.spatialEnv.envId !== 'vision_void';
     const rel = this._computePortalReliefState({
@@ -3356,7 +3750,7 @@ export class VisionWindowRenderer {
       portalOpacity,
       jambsActive: rel.jambsActive,
       wallFade: rel.wallFade,
-      daylightMode: (this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge') ? 1.0 : 0.0,
+      daylightMode: isReal6DofRoomId(this.spatialEnv.envId) ? 1.0 : 0.0,
       zWin,
       zMin,
       zMax,
@@ -3446,7 +3840,7 @@ export class VisionWindowRenderer {
     }
     const bt = this.bulletTime.getNativeMetalTransformState(camL, macroFrac);
     const envId = this.spatialEnv?.envId || 'alpine_terrace';
-    const isDaylight = envId === 'alpine_terrace' || envId === 'sky_lounge';
+    const isDaylight = isReal6DofRoomId(envId);
     return {
       mode: 'splat3dgs',
       viewMode,
@@ -3624,7 +4018,7 @@ export class VisionWindowRenderer {
   }
 
   _buildWorldProjection(camera, tanHalfFovY, aspect, ndcLensShiftX, nearM = 0.025, isRightEye = false, isSbs = false) {
-    const near = Math.max(0.008, Math.min(0.045, Number.isFinite(nearM) ? nearM : 0.025));
+    const near = Math.max(0.005, Math.min(0.045, Number.isFinite(nearM) ? nearM : 0.025));
     const ndcShift = isRightEye ? -(Number.isFinite(ndcLensShiftX) ? ndcLensShiftX : 0.0) : (Number.isFinite(ndcLensShiftX) ? ndcLensShiftX : 0.0);
     const frustum = buildAsymmetricEyeFrustum({
       tanHalfFovY,
@@ -3644,9 +4038,10 @@ export class VisionWindowRenderer {
 
   _updateCapsuleVisuals(gazeState) {
     this._lastGazeState = gazeState || null;
-    if (!gazeState || (!gazeState.visible && !gazeState.reticleVisible)) {
+    if (!gazeState || (!gazeState.visible && !gazeState.reticleVisible && !gazeState.recenterVisible)) {
       this.capsuleMesh.visible = false;
       this.drawerMesh.visible = false;
+      if (this.recenterMesh) this.recenterMesh.visible = false;
       this.reticleMesh.visible = false;
       return;
     }
@@ -3655,6 +4050,9 @@ export class VisionWindowRenderer {
     }
     if (gazeState.drawerTextureDirty && this.drawerTex) {
       this.drawerTex.needsUpdate = true;
+    }
+    if (gazeState.recenterTextureDirty && this.recenterTex) {
+      this.recenterTex.needsUpdate = true;
     }
 
     if (gazeState.dockVisible !== false && gazeState.capsuleAlpha > 0.005 && this.capsuleTex) {
@@ -3702,6 +4100,32 @@ export class VisionWindowRenderer {
       this.drawerMesh.visible = true;
     } else {
       this.drawerMesh.visible = false;
+    }
+
+    if (this.recenterMesh && gazeState.recenterVisible && (gazeState.recenterAlpha ?? 1) > 0.005 && this.recenterTex && gazeState.recenterPos) {
+      const rcp = gazeState.recenterPos;
+      this.recenterMesh.position.set(rcp[0], rcp[1], rcp[2]);
+      const rScaleX = (Number.isFinite(gazeState.recenterHalfW) && gazeState.recenterHalfW > 0)
+        ? (gazeState.recenterHalfW / RECENTER_HALF_W)
+        : 1.0;
+      const rScaleY = (Number.isFinite(gazeState.recenterHalfH) && gazeState.recenterHalfH > 0)
+        ? (gazeState.recenterHalfH / RECENTER_HALF_H)
+        : 1.0;
+      this.recenterMesh.scale.set(rScaleX, rScaleY, 1.0);
+      if (gazeState.recenterQuat && gazeState.recenterQuat.length >= 4) {
+        this.recenterMesh.quaternion.set(
+          gazeState.recenterQuat[0],
+          gazeState.recenterQuat[1],
+          gazeState.recenterQuat[2],
+          gazeState.recenterQuat[3]
+        );
+      } else {
+        this.recenterMesh.rotation.set(0, gazeState.recenterYawRad || 0, 0);
+      }
+      this.recenterMat.uniforms.uAlpha.value = gazeState.recenterAlpha ?? 1.0;
+      this.recenterMesh.visible = true;
+    } else if (this.recenterMesh) {
+      this.recenterMesh.visible = false;
     }
 
     if (gazeState.reticleVisible) {
@@ -3790,7 +4214,7 @@ export class VisionWindowRenderer {
 
   _renderGlowPass(useDirectVideoTex = false) {
     const r = this.renderer;
-    const isDaylight = this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge';
+    const isDaylight = isReal6DofRoomId(this.spatialEnv.envId);
     const needGlow = (this.portalMat.uniforms.uGlowIntensity.value ?? 0) > 0.0005 || this.spatialEnv.envId !== 'calib_room';
     if (!needGlow) return;
     // In bright daylight rooms without glass casing, dark-room glow spill is 0: skip after initial seed!
@@ -4000,13 +4424,17 @@ export class VisionWindowRenderer {
     const m = this.winMetrics;
     let localX = hx;
     let localY = hy;
-    let dRaw = hz + info.frontWorldZ;
+    let distToWindow = Math.abs(hz + info.frontWorldZ);
+    let dRaw = distToWindow;
     if (info.isBullet && this.bulletTime?.anchorGroup) {
       const ap = this.bulletTime.anchorGroup.position;
       this._localHeadScratch.set(hx - ap.x, hy - ap.y, hz - ap.z).applyQuaternion(this.bulletTime._placeQuatInv);
       localX = this._localHeadScratch.x;
       localY = this._localHeadScratch.y;
-      dRaw = this._localHeadScratch.z - (info.frontHalfDepth || 0.08);
+      const bRight = new THREE.Vector3(1, 0, 0).applyQuaternion(this.bulletTime._placeQuat).normalize();
+      const bUp = new THREE.Vector3(0, 1, 0).applyQuaternion(this.bulletTime._placeQuat).normalize();
+      distToWindow = computeDistanceToBoundedWindow([hx, hy, hz], ap, bRight, bUp, 0.36, 0.72);
+      dRaw = Math.max(0.0, distToWindow - (info.frontHalfDepth || 0.08));
       this._macroNormalScratch.set(0, 0, 1).applyQuaternion(this.bulletTime._placeQuat).normalize();
     } else {
       this._localHeadScratch.set(
@@ -4016,7 +4444,21 @@ export class VisionWindowRenderer {
       ).applyQuaternion(this._winQuatInv);
       localX = this._localHeadScratch.x;
       localY = this._localHeadScratch.y;
-      dRaw = this._localHeadScratch.z + (info.frontDepthBehindGlassW ?? 0.18);
+      // Use exact bounded-window Euclidean distance so tilted/oblique placements (pitch=-90°, yaw=±85°)
+      // NEVER collapse rawDistM <= 0 or push the camera sideways!
+      distToWindow = computeDistanceToBoundedWindow(
+        [hx, hy, hz],
+        this._winCenterWScratch,
+        this._winRightW,
+        this._winUpW,
+        m ? m.halfW : 0.60,
+        m ? m.halfH : 0.35
+      );
+      const insideWinXy = !m || (Math.abs(localX) <= m.halfW * 1.15 && Math.abs(localY) <= m.halfH * 1.15);
+      const signedToSubject = this._localHeadScratch.z + (info.frontDepthBehindGlassW ?? 0.18);
+      dRaw = (insideWinXy && this._localHeadScratch.z < 0.0)
+        ? Math.min(distToWindow, Math.abs(signedToSubject))
+        : distToWindow;
       this._macroNormalScratch.copy(this._winNormalW);
     }
     const inCloseXY = !m || (
@@ -4027,14 +4469,16 @@ export class VisionWindowRenderer {
     const normalY = this._macroNormalScratch.y;
     const normalZ = this._macroNormalScratch.z;
     if (this.captureMode || !inCloseXY) {
-      const zNearM = Math.max(0.008, Math.min(0.045, Math.max(0.05, dRaw) * 0.15));
-      return { ...info, inCloseXY, dRaw, dPhys: dRaw, dEff: dRaw, closeFrac: 0.0, zNearM, macroZoom: 1.0, excessM: 0.0, normalX, normalY, normalZ };
+      const zNearM = distToWindow < 0.12
+        ? Math.max(0.005, Math.min(0.0144, distToWindow * 0.12))
+        : Math.max(0.010, Math.min(0.045, Math.max(0.05, dRaw) * 0.12));
+      return { ...info, inCloseXY, distToWindow, dRaw, dPhys: dRaw, dEff: Math.max(0.04, dRaw), closeFrac: 0.0, zNearM, macroZoom: 1.0, excessM: 0.0, normalX, normalY, normalZ };
     }
     const mc = computeNearFieldCushion(dRaw, {
       isSbs: this.viewMode === 'sbs',
       isBulletScene: Boolean(info.isBulletScene),
     });
-    return { ...info, inCloseXY, dRaw, ...mc, normalX, normalY, normalZ };
+    return { ...info, inCloseXY, distToWindow, dRaw, ...mc, normalX, normalY, normalZ };
   }
 
   /**
@@ -4066,10 +4510,11 @@ export class VisionWindowRenderer {
   _renderDirectPortalEye(hx, hy, hz, eyeOffX, eyeOffY, eyeOffZ, tanHalfFovY, aspect, ndcLensShiftX, poseOut, stereoScale, parallaxGain, depthRelief, eyePxW = 512, eyePxH = 512, nativeMetalCutout = false, eyeOpt = null) {
     const r = this.renderer;
     const m = this.winMetrics;
-    const isDaylight = this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge';
+    const isDaylight = isReal6DofRoomId(this.spatialEnv.envId);
     const effImmersiveFade = (this.captureMode ? 0.0 : this._immersionFade);
     const effectiveDaylight = isDaylight ? 1.0 : 0.0;
-    const showCasing = Boolean(this.vrCalib.boxFrame) && effImmersiveFade < 0.25 && this.spatialEnv.envId !== 'vision_void';
+    const bgRemoved = Boolean(this._videoBgRemoved);
+    const showCasing = !bgRemoved && Boolean(this.vrCalib.boxFrame) && effImmersiveFade < 0.25 && this.spatialEnv.envId !== 'vision_void';
 
     // Cross-fade schedule between spatial video portal (fade 0..0.5) and Bullet-Time 3DGS (fade 0.5..1.0)
     const bulletFade = this.bulletTime.fade;
@@ -4164,10 +4609,10 @@ export class VisionWindowRenderer {
     } = rel;
     this.stencilApertureGroup.scale.set(apertureExpand, apertureExpand, 1.0);
 
-    // Dynamically tighten camera near plane (`clamp(d_eff * 0.15, 0.008, 0.045)`) on near-field approach
+    // Dynamically tighten camera near plane down to 0.005m when distToWindow < 0.12m so close detail never clips!
     const dynNearM = Math.max(
-      0.008,
-      Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : Math.max(0.05, dzToSubject) * 0.15)
+      0.005,
+      Math.min(0.045, Number.isFinite(macroState.zNearM) ? macroState.zNearM : Math.max(0.04, macroState.distToWindow ?? dzToSubject) * 0.12)
     );
 
     this._eyePosScratch.set(exWorld, eyWorld, ezWorld);
@@ -4204,13 +4649,25 @@ export class VisionWindowRenderer {
       ru.uGuideDir.value.set(viewEnv.dirX, viewEnv.dirY);
     }
 
-    // Configure worldScene visibility (smoothly fade out outer bezel/rim before disabling portal stencil!)
+    // Configure worldScene visibility (smoothly fade out outer bezel/rim before disabling portal stencil;
+    // when videoBgRemoved === true, skip boxFrame/portalRim/backPanels/chromeBar and ground subject with contact shadow!)
     this.windowMesh.visible = false;
-    this.boxFrameGroup.visible = showPortalWindow && showCasing && usePortalStencil && glassDissolve < 0.90;
-    this.backPanelMesh.visible = showPortalWindow && showCasing && !isFrontSide;
-    this.backPanelThinMesh.visible = showPortalWindow && !showCasing && !isFrontSide;
-    this.portalRimMesh.visible = showPortalWindow && isFrontSide && usePortalStencil && glassDissolve < 0.98;
-    this.chromeBarMesh.visible = showPortalWindow && !this.captureMode && isFrontSide && showCasing && usePortalStencil && glassDissolve < 0.90;
+    this.boxFrameGroup.visible = !bgRemoved && showPortalWindow && showCasing && usePortalStencil && glassDissolve < 0.90;
+    this.backPanelMesh.visible = !bgRemoved && showPortalWindow && showCasing && !isFrontSide;
+    this.backPanelThinMesh.visible = !bgRemoved && showPortalWindow && !showCasing && !isFrontSide;
+    this.portalRimMesh.visible = !bgRemoved && showPortalWindow && isFrontSide && usePortalStencil && glassDissolve < 0.98;
+    this.chromeBarMesh.visible = !bgRemoved && showPortalWindow && !this.captureMode && isFrontSide && showCasing && usePortalStencil && glassDissolve < 0.90;
+    if (this.videoSubjectShadowMesh) {
+      const showSubShadow = bgRemoved && showPortalWindow && !drawBullet3dgs;
+      this.videoSubjectShadowMesh.visible = showSubShadow;
+      if (showSubShadow) {
+        const floorY = Number.isFinite(this._activeEnvFloorY) ? this._activeEnvFloorY : -1.35;
+        const shW = Math.max(0.42, (m ? m.widthM : 1.0) * 0.56);
+        this.videoSubjectShadowMesh.position.set(this._winCenterWScratch.x, floorY + 0.006, this._winCenterWScratch.z);
+        this.videoSubjectShadowMesh.scale.set(shW, 1, shW * 0.78);
+        this.videoSubjectShadowMat.uniforms.uStrength.value = 0.38 * portalOpacity;
+      }
+    }
 
     // Bullet-time 3DGS offscreen pass BEFORE the first draw into the on-screen framebuffer, keeping tile-based
     // MSAA framebuffers on-chip across the whole world -> 3DGS composite -> UI pass (zero mid-frame store/reload!).
@@ -4242,8 +4699,8 @@ export class VisionWindowRenderer {
     // Pass A: Full-brightness 3D 6DoF Spatial Environment
     r.render(this.worldScene, this.worldCamera);
 
-    // Pass A3: Subtle dark-room ambient spill (smoothly faded to 0 before crossing glass)
-    if (showPortalWindow && isFrontSide && usePortalStencil && glassDissolve < 0.98) {
+    // Pass A3: Subtle dark-room ambient spill (smoothly faded to 0 before crossing glass; skipped when bgRemoved)
+    if (!bgRemoved && showPortalWindow && isFrontSide && usePortalStencil && glassDissolve < 0.98) {
       r.render(this.portalRimScene, this.worldCamera);
     }
 
@@ -4343,21 +4800,34 @@ export class VisionWindowRenderer {
         cu.uPortalOpacity.value = portalOpacity;
         r.render(this.nativeHdrCutoutScene, this.quadCam);
       } else {
-      if (usePortalStencil) {
+      const passedThroughGlass = inCloseInspectionZone && dzToGlass <= 0.005;
+      const effPortalStencil = usePortalStencil && !bgRemoved && !passedThroughGlass;
+      if (effPortalStencil) {
         // Pass B: Write stencil = 1 strictly through the smooth rounded-rect window opening
         r.render(this.stencilMaskScene, this.worldCamera);
         // Pass C: Reset depth buffer to 1.0 strictly inside stencil == 1
         r.render(this.depthClearScene, this.quadCam);
-      } else {
-        // Viewer stepped inside the frameless portal for single-eye macro inspection: clear depth directly!
+      } else if (!bgRemoved) {
+        // Viewer stepped inside/through the frameless portal for close-up detail inspection: clear depth directly!
         r.clear(false, true, false);
       }
+      // When bgRemoved === true, preserve the 6DoF room depth buffer intact so L1 subject depth-tests against 3D room & props!
 
-      // Pass D: Direct Apple Vision Organic Frameless 3D Spatial Portal
+      // Pass D: Direct Apple Vision Organic Frameless 3D Spatial Portal (or L1-only cutout when videoBgRemoved)
       this._attachLdiToPortal(effBgDepthExpand, zFgRef);
-      this.ldiMesh.setPortalStencilTest(usePortalStencil, 1);
+      this.ldiMesh.setBgRemoved(bgRemoved);
+      this.ldiMesh.setPortalStencilTest(effPortalStencil, 1);
       this.ldiMesh.setDebugCoverage(false);
       this.ldiMesh.setDepthRelief(depthRelief, pe.zFg || pe.zPortal);
+
+      // Compute exact oblique viewing cosine |dot(eyeDir, winNormal)| for oblique anti-stripe guard (cosTheta < 0.38)
+      const edx = this._eyePosScratch.x - this._winCenterWScratch.x;
+      const edy = this._eyePosScratch.y - this._winCenterWScratch.y;
+      const edz = this._eyePosScratch.z - this._winCenterWScratch.z;
+      const edLen = Math.hypot(edx, edy, edz);
+      const obliqueCos = edLen > 1e-4
+        ? Math.min(1.0, Math.abs(edx * this._winNormalW.x + edy * this._winNormalW.y + edz * this._winNormalW.z) / edLen)
+        : 1.0;
 
       const isMobPerf = isMobilePerfTier(this.deviceTier);
       const baseSharp = (isMobPerf && this.viewMode === 'sbs') ? 0.0 : (isMobPerf ? 0.09 : 0.12);
@@ -4366,20 +4836,21 @@ export class VisionWindowRenderer {
         ? 0.0
         : Math.min(0.34, baseSharp + 0.22 * effCloseFrac);
       this.ldiMesh.setVisionPortalState({
-        featherOn: usePortalStencil,
+        featherOn: effPortalStencil,
         winCenterW: this._winCenterWScratch,
         winInvRot: this._winInvRotMat3,
         winHalfW: effWinHalfW,
         winHalfH: effWinHalfH,
         winCornerR: effWinCornerR,
         winFeatherM: effFeatherWidthM,
-        frustumFeather,
+        frustumFeather: bgRemoved ? 0.0 : frustumFeather,
         eyeWorldPos: this._eyePosScratch,
         portalOpacity,
         viewReliefAtten: shaderReliefAtten,
         viewReliefAttenBg: bgReliefAtten,
         bgFlatZ,
         internalReliefAtten: effInternalReliefAtten,
+        obliqueCos,
         portalPlaneZ: flatPlaneZ,
         fgReliefIso,
         bgPlaneZ,
@@ -4392,14 +4863,14 @@ export class VisionWindowRenderer {
         frostDirX: viewEnv.dirX,
         frostDirY: viewEnv.dirY,
         daylightMode: effectiveDaylight,
-        portalEdgePolish,
+        portalEdgePolish: bgRemoved ? 0.0 : portalEdgePolish,
         macroSharpen,
       });
 
       // Permanently disable depth-intruding inner plaster walls (fixes video clipping / 穿模!)
       this.innerRevealMesh.visible = false;
       this.innerLineMesh.visible = false;
-      this._updateFrustumWalls(pe.zPortal, usePortalStencil, glassDissolve, effectiveDaylight, wallFade);
+      this._updateFrustumWalls(pe.zPortal, effPortalStencil, bgRemoved ? 1.0 : glassDissolve, effectiveDaylight, bgRemoved ? 0.0 : wallFade);
 
       r.render(this.portalInteriorScene, this.worldCamera);
       }
@@ -4442,8 +4913,8 @@ export class VisionWindowRenderer {
     // Only hide passive idle dock in macro close-up; NEVER block user-summoned dock or open 3D panels!
     const gs = this._lastGazeState;
     const hidePassiveMacro = (glassDissolve > 0.35 || macroState.macroZoom > 1.05)
-      && !(gs && (gs.dockForcedVisible || gs.dockFolded || gs.drawerVisible || gs.reticleVisible));
-    if ((this.capsuleMesh.visible && !hidePassiveMacro) || this.drawerMesh.visible || this.reticleMesh.visible) {
+      && !(gs && (gs.dockForcedVisible || gs.dockFolded || gs.drawerVisible || gs.recenterVisible || gs.reticleVisible));
+    if ((this.capsuleMesh.visible && !hidePassiveMacro) || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
       const prevCapVis = this.capsuleMesh.visible;
       if (hidePassiveMacro) this.capsuleMesh.visible = false;
       r.render(this.overlayScene, this.worldCamera);
@@ -4459,11 +4930,26 @@ export class VisionWindowRenderer {
   _renderNativeV2VrOverlay(headPos = [0, 0, 0], headQuat = [0, 0, 0, 1], gazeState = null) {
     const r = this.renderer;
     if (!r) return;
+    // Point 8: When Native Zero-Lag VR Overlay is active, native GPU renders the VR quads directly at display VSync.
+    // Clear WebGL canvas ONCE and keep WebGL2 completely idle (zero dual-GPU contention, zero VSync phase tearing!).
+    if (this._nativeVrOverlayActive) {
+      if (!this._nativeV2OverlayCleared) {
+        const bufW = this._lastBufW || this.canvas.width || 640;
+        const bufH = this._lastBufH || this.canvas.height || 360;
+        r.setScissorTest(false);
+        r.setRenderTarget(null);
+        r.setViewport(0, 0, bufW, bufH);
+        r.setClearColor(0x000000, 0.0);
+        r.clear(true, true, true);
+        this._nativeV2OverlayCleared = true;
+      }
+      return;
+    }
     this.syncLayout(false);
     this._syncNativeMetalUiAlpha();
     this._updateCapsuleVisuals(gazeState);
 
-    const hasOverlay = Boolean(this.capsuleMesh.visible || this.drawerMesh.visible || this.reticleMesh.visible);
+    const hasOverlay = Boolean(this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible);
     const bufW = this._lastBufW || this.canvas.width || 640;
     const bufH = this._lastBufH || this.canvas.height || 360;
     if (!hasOverlay) {
@@ -4656,17 +5142,19 @@ export class VisionWindowRenderer {
     r.clear(true, true, true);
     r.setScissorTest(true);
 
+    this._syncHdrLightingHarmony({ scRgbOutput: false });
+
     r.setViewport(0, 0, halfW, bufH);
     r.setScissor(0, 0, halfW, bufH);
     r.render(this.worldScene, this._sbsCamL);
-    if (this.capsuleMesh.visible || this.drawerMesh.visible || this.reticleMesh.visible) {
+    if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
       r.render(this.overlayScene, this._sbsCamL);
     }
 
     r.setViewport(halfW, 0, rightW, bufH);
     r.setScissor(halfW, 0, rightW, bufH);
     r.render(this.worldScene, this._sbsCamR);
-    if (this.capsuleMesh.visible || this.drawerMesh.visible || this.reticleMesh.visible) {
+    if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
       r.render(this.overlayScene, this._sbsCamR);
     }
 
@@ -4724,6 +5212,7 @@ export class VisionWindowRenderer {
     r.setViewport(0, 0, bufW, bufH);
     r.setClearColor(0x050507, 1.0);
     r.clear(true, true, true);
+    this._syncHdrLightingHarmony({ scRgbOutput: false });
     r.render(this.worldScene, this.worldCamera);
 
     this.windowGroup.visible = prevWinVis;
@@ -4945,8 +5434,8 @@ export class VisionWindowRenderer {
     const bufW = this._lastBufW;
     const bufH = this._lastBufH;
     const m = this.winMetrics;
-    const isDaylight = this.spatialEnv.envId === 'alpine_terrace' || this.spatialEnv.envId === 'sky_lounge';
-    const showCasing = Boolean(this.vrCalib.boxFrame) && !this.immersiveTheater && this.spatialEnv.envId !== 'vision_void';
+    const isDaylight = isReal6DofRoomId(this.spatialEnv.envId);
+    const showCasing = !this._videoBgRemoved && Boolean(this.vrCalib.boxFrame) && !this.immersiveTheater && this.spatialEnv.envId !== 'vision_void';
     this.boxFrameGroup.visible = showCasing;
 
     // Use True Direct 3D Stencil Portal for ALL live Mono & SBS views (and SBS capture tests / Bullet Time);
@@ -4980,6 +5469,11 @@ export class VisionWindowRenderer {
         );
         const useNativeMetalMono = Boolean(this._nativeHdrMetalActive && !bulletReadyOnly && this.bulletTime.fade <= 0.01);
 
+        this._syncHdrLightingHarmony({
+          scRgbOutput: Boolean(effWebGpuEdrMono && !useNativeMetal3dgsMono && !useNativeMetalMono),
+          nowMs: nowTickMs,
+        });
+
         if (useNativeMetal3dgsMono) {
           // Tier 2 Native iOS Metal 16-bit EDR 3DGS (iOS 16/17/18):
           // - `full` ("背景融入"): WebGL2 renders full 3D room + feathered n=8 squircle cutout + 3D Gaze UI
@@ -4992,7 +5486,7 @@ export class VisionWindowRenderer {
           const effHyBt = hy + (macroBt.normalY ?? 0) * pushBt;
           const effHzBt = hz + (macroBt.normalZ ?? 1) * pushBt;
           const btTanY = tanHalfFovY;
-          const dynNearBt = Math.max(0.008, Math.min(0.045, Number.isFinite(macroBt.zNearM) ? macroBt.zNearM : 0.025));
+          const dynNearBt = Math.max(0.005, Math.min(0.045, Number.isFinite(macroBt.zNearM) ? macroBt.zNearM : 0.025));
           const btMacroFrac = Number.isFinite(macroBt.closeFrac) ? macroBt.closeFrac : 0.0;
           const btOpacity = Math.min(1.0, (this.bulletTime.fade - 0.5) * 2.0);
 
@@ -5044,8 +5538,8 @@ export class VisionWindowRenderer {
           }
           const gsBt = this._lastGazeState;
           const hideCapBt = macroBt.macroZoom > 1.05
-            && !(gsBt && (gsBt.dockForcedVisible || gsBt.dockFolded || gsBt.drawerVisible || gsBt.reticleVisible));
-          if ((this.capsuleMesh.visible && !hideCapBt) || this.drawerMesh.visible || this.reticleMesh.visible) {
+            && !(gsBt && (gsBt.dockForcedVisible || gsBt.dockFolded || gsBt.drawerVisible || gsBt.recenterVisible || gsBt.reticleVisible));
+          if ((this.capsuleMesh.visible && !hideCapBt) || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
             const prevCapVis = this.capsuleMesh.visible;
             if (hideCapBt) this.capsuleMesh.visible = false;
             r.render(this.overlayScene, this.worldCamera);
@@ -5169,6 +5663,7 @@ export class VisionWindowRenderer {
       r.setViewport(0, 0, bufW, bufH);
       r.setClearColor(0x050507, 1.0);
       r.clear(true, true, true);
+      this._syncHdrLightingHarmony({ scRgbOutput: false, nowMs: nowTickMs });
       r.render(this.worldScene, this.worldCamera);
       return pose;
     }
@@ -5236,6 +5731,11 @@ export class VisionWindowRenderer {
     const useNativeMetalSbs = Boolean(this._nativeHdrMetalActive && !sbsOpaqueBullet && this.bulletTime.fade <= 0.01);
     const needStereoRt = useDistortion || useWebGpuEdrSbs;
 
+    this._syncHdrLightingHarmony({
+      scRgbOutput: Boolean(useWebGpuEdrSbs && !useNativeMetal3dgsSbs && !useNativeMetalSbs),
+      nowMs: nowTickMs,
+    });
+
     if (useNativeMetalSbs) {
       // Tier 2 Native iOS Metal 10-bit EDR renders both stereo eyes behind WKWebView while WebGL2 renders the full
       // stereo 3D Spatial Room + Glass Frame + transparent feathered cutout + 3D Gaze UI right on top!
@@ -5265,7 +5765,7 @@ export class VisionWindowRenderer {
       const effHySbs = hy + (macroSbs.normalY ?? 0) * pushSbs;
       const effHzSbs = hz + (macroSbs.normalZ ?? 1) * pushSbs;
       const sbsMacroTanY = effTanHalfFovY;
-      const dynNearSbs = Math.max(0.008, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
+      const dynNearSbs = Math.max(0.005, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
       const btMacroFrac = Number.isFinite(macroSbs.closeFrac) ? macroSbs.closeFrac : 0.0;
 
       this._sbsCamL.position.set(effHxSbs - ox, effHySbs - oy, effHzSbs - oz);
@@ -5340,8 +5840,8 @@ export class VisionWindowRenderer {
 
       const gsSbs = this._lastGazeState;
       const hideCapsuleMacro = macroSbs.macroZoom > 1.05
-        && !(gsSbs && (gsSbs.dockForcedVisible || gsSbs.dockFolded || gsSbs.drawerVisible || gsSbs.reticleVisible));
-      if ((this.capsuleMesh.visible && !hideCapsuleMacro) || this.drawerMesh.visible || this.reticleMesh.visible) {
+        && !(gsSbs && (gsSbs.dockForcedVisible || gsSbs.dockFolded || gsSbs.drawerVisible || gsSbs.recenterVisible || gsSbs.reticleVisible));
+      if ((this.capsuleMesh.visible && !hideCapsuleMacro) || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
         const prevCapVis = this.capsuleMesh.visible;
         if (hideCapsuleMacro) this.capsuleMesh.visible = false;
         r.setViewport(0, 0, halfW, bufH);
@@ -5362,7 +5862,7 @@ export class VisionWindowRenderer {
       const effHySbs = hy + (macroSbs.normalY ?? 0) * pushSbs;
       const effHzSbs = hz + (macroSbs.normalZ ?? 1) * pushSbs;
       const sbsMacroTanY = effTanHalfFovY;
-      const dynNearSbs = Math.max(0.008, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
+      const dynNearSbs = Math.max(0.005, Math.min(0.045, Number.isFinite(macroSbs.zNearM) ? macroSbs.zNearM : 0.025));
 
       this._sbsCamL.position.set(effHxSbs - ox, effHySbs - oy, effHzSbs - oz);
       this._sbsCamL.quaternion.copy(this._headQuatScratch);
@@ -5446,8 +5946,8 @@ export class VisionWindowRenderer {
       // Pass 3: Floating 3D VR Gaze-Dwell Dock, Drawer & Reticle on top of both eyes
       const gsSbs = this._lastGazeState;
       const hideCapsuleMacro = macroSbs.macroZoom > 1.05
-        && !(gsSbs && (gsSbs.dockForcedVisible || gsSbs.dockFolded || gsSbs.drawerVisible || gsSbs.reticleVisible));
-      if ((this.capsuleMesh.visible && !hideCapsuleMacro) || this.drawerMesh.visible || this.reticleMesh.visible) {
+        && !(gsSbs && (gsSbs.dockForcedVisible || gsSbs.dockFolded || gsSbs.drawerVisible || gsSbs.recenterVisible || gsSbs.reticleVisible));
+      if ((this.capsuleMesh.visible && !hideCapsuleMacro) || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
         const prevCapVis = this.capsuleMesh.visible;
         if (hideCapsuleMacro) this.capsuleMesh.visible = false;
         r.setViewport(0, 0, halfW, bufH);
@@ -5539,6 +6039,7 @@ export class VisionWindowRenderer {
       leftVirtPose: [this._poseScratchL.vx, this._poseScratchL.vy, this._poseScratchL.vz],
       rightVirtPose: [this._poseScratchR.vx, this._poseScratchR.vy, this._poseScratchR.vz],
       winMetrics: this.winMetrics ? { ...this.winMetrics } : null,
+      realRoomScaleAdj: this._lastRealRoomScaleAdj ? { ...this._lastRealRoomScaleAdj } : null,
       placementPose: this.getPlacementPose(),
       winCenterW: [
         +this._winCenterWScratch.x.toFixed(4),
@@ -5879,6 +6380,9 @@ export class VisionWindowRenderer {
     if (this.texture) this.texture.dispose();
     if (this.capsuleTex) this.capsuleTex.dispose();
     if (this.drawerTex) this.drawerTex.dispose();
+    if (this.recenterTex) this.recenterTex.dispose();
+    if (this.videoSubjectShadowGeom) this.videoSubjectShadowGeom.dispose();
+    if (this.videoSubjectShadowMat) this.videoSubjectShadowMat.dispose();
     if (this.rtStereo) this.rtStereo.dispose();
     if (this._hdrMonoRt) this._hdrMonoRt.dispose();
     if (this.hdrMonoPackMat) this.hdrMonoPackMat.dispose();
@@ -5911,6 +6415,8 @@ export class VisionWindowRenderer {
     this.capsuleMat.dispose();
     if (this.drawerGeom) this.drawerGeom.dispose();
     if (this.drawerMat) this.drawerMat.dispose();
+    if (this.recenterGeom) this.recenterGeom.dispose();
+    if (this.recenterMat) this.recenterMat.dispose();
     this.reticleGeom.dispose();
     this.reticleMat.dispose();
     if (this._boxHousingMesh?.geometry) this._boxHousingMesh.geometry.dispose();

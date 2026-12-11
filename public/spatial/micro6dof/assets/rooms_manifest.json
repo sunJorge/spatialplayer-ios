@@ -1,0 +1,195 @@
+{
+  "schema": "spatial_rooms_manifest/2",
+  "rev": "20261211-v2325",
+  "rooms": [
+    {
+      "id": "cozy_pink_bedroom",
+      "label": "温馨粉调卧室",
+      "shortLabel": "粉色卧室",
+      "erp": "cozy_pink_bedroom_erp.jpg",
+      "depth": "cozy_pink_bedroom_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 28.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "pink_king_bed",
+          "mesh": "meshes/pink_king_bed.sm3d",
+          "texture": "meshes/pink_king_bed_albedo.jpg",
+          "normal": "meshes/pink_king_bed_normal.jpg",
+          "orm": "meshes/pink_king_bed_orm.jpg",
+          "pos": [
+            2.05,
+            -1.35,
+            -0.82
+          ],
+          "yawDeg": -84,
+          "scale": 1.0,
+          "shadowRadiusM": 1.25
+        },
+        {
+          "id": "oak_nightstand_lamp",
+          "mesh": "meshes/oak_nightstand_lamp.sm3d",
+          "texture": "meshes/oak_nightstand_lamp_albedo.jpg",
+          "normal": "meshes/oak_nightstand_lamp_normal.jpg",
+          "orm": "meshes/oak_nightstand_lamp_orm.jpg",
+          "pos": [
+            2.08,
+            -1.35,
+            -2.28
+          ],
+          "yawDeg": -56,
+          "scale": 1.0,
+          "shadowRadiusM": 0.42
+        },
+        {
+          "id": "blush_armchair",
+          "mesh": "meshes/blush_armchair.sm3d",
+          "texture": "meshes/blush_armchair_albedo.jpg",
+          "normal": "meshes/blush_armchair_normal.jpg",
+          "orm": "meshes/blush_armchair_orm.jpg",
+          "pos": [
+            -2.05,
+            -1.35,
+            -1.35
+          ],
+          "yawDeg": 52,
+          "scale": 1.0,
+          "shadowRadiusM": 0.48
+        },
+        {
+          "id": "fiddle_plant_basket",
+          "mesh": "meshes/fiddle_plant_basket.sm3d",
+          "texture": "meshes/fiddle_plant_basket_albedo.jpg",
+          "normal": "meshes/fiddle_plant_basket_normal.jpg",
+          "orm": "meshes/fiddle_plant_basket_orm.jpg",
+          "pos": [
+            -1.8,
+            -1.35,
+            -2.18
+          ],
+          "yawDeg": 32,
+          "scale": 1.0,
+          "shadowRadiusM": 0.45
+        },
+        {
+          "id": "boucle_bed_bench",
+          "mesh": "meshes/boucle_bed_bench.sm3d",
+          "texture": "meshes/boucle_bed_bench_albedo.jpg",
+          "normal": "meshes/boucle_bed_bench_normal.jpg",
+          "orm": "meshes/boucle_bed_bench_orm.jpg",
+          "pos": [
+            -0.08,
+            -1.35,
+            -2.35
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0.72
+        }
+      ]
+    },
+    {
+      "id": "seaside_villa_suite",
+      "label": "海景别墅套房",
+      "shortLabel": "海景别墅",
+      "erp": "seaside_villa_suite_erp.jpg",
+      "depth": "seaside_villa_suite_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "villa_white_bed",
+          "mesh": "meshes/villa_white_bed.sm3d",
+          "texture": "meshes/villa_white_bed_albedo.jpg",
+          "normal": "meshes/villa_white_bed_normal.jpg",
+          "orm": "meshes/villa_white_bed_orm.jpg",
+          "pos": [
+            2.12,
+            -1.35,
+            0.25
+          ],
+          "yawDeg": -90,
+          "scale": 1.0,
+          "shadowRadiusM": 1.3
+        },
+        {
+          "id": "rattan_lounge_chair",
+          "mesh": "meshes/rattan_lounge_chair.sm3d",
+          "texture": "meshes/rattan_lounge_chair_albedo.jpg",
+          "normal": "meshes/rattan_lounge_chair_normal.jpg",
+          "orm": "meshes/rattan_lounge_chair_orm.jpg",
+          "pos": [
+            -1.95,
+            -1.35,
+            -1.05
+          ],
+          "yawDeg": 54,
+          "scale": 1.0,
+          "shadowRadiusM": 0.72
+        },
+        {
+          "id": "palm_planter_lantern",
+          "mesh": "meshes/palm_planter_lantern.sm3d",
+          "texture": "meshes/palm_planter_lantern_albedo.jpg",
+          "normal": "meshes/palm_planter_lantern_normal.jpg",
+          "orm": "meshes/palm_planter_lantern_orm.jpg",
+          "pos": [
+            1.72,
+            -1.35,
+            -1.32
+          ],
+          "yawDeg": -45,
+          "scale": 1.0,
+          "shadowRadiusM": 0.62
+        },
+        {
+          "id": "teak_coffee_table",
+          "mesh": "meshes/teak_coffee_table.sm3d",
+          "texture": "meshes/teak_coffee_table_albedo.jpg",
+          "normal": "meshes/teak_coffee_table_normal.jpg",
+          "orm": "meshes/teak_coffee_table_orm.jpg",
+          "pos": [
+            -0.82,
+            -1.35,
+            -1.88
+          ],
+          "yawDeg": 14,
+          "scale": 1.0,
+          "shadowRadiusM": 0.72
+        }
+      ]
+    },
+    {
+      "id": "alpine_terrace",
+      "label": "阿尔卑斯露台",
+      "shortLabel": "雪山露台",
+      "erp": "alpine_terrace.jpg",
+      "depth": "alpine_terrace_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": 0,
+      "props": [],
+      "meshes": []
+    },
+    {
+      "id": "sky_lounge",
+      "label": "云端天际会客厅",
+      "shortLabel": "天际客厅",
+      "erp": "sky_lounge_vista.jpg",
+      "depth": "sky_lounge_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": 0,
+      "props": [],
+      "meshes": []
+    }
+  ]
+}

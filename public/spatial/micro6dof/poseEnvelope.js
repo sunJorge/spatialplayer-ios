@@ -663,6 +663,108 @@ export function computeStereoCandB2Pose(
 }
 
 /**
+ * Computes 1:1 physical scale & vertical floor-grounding adjustments so spatial video
+ * subjects and backgrounds sit naturally in real 6DoF rooms (rather than looking like
+ * floating miniature cutouts).
+ *
+ * Returns `{ active: false, windowDistM: null, longEdgeDeg: null, baseYOffsetM: 0.0 }`
+ * when outside a real 6DoF room, in Immersive Theater mode, or in captureMode.
+ */
+export function computeRealRoomScaleAdjust(
+  winSpec,
+  intrinsics,
+  visionWindow,
+  {
+    inRealRoom = false,
+    envFloorY = -1.35,
+    videoBgRemoved = false,
+    userCustomDist = false,
+    userCustomScale = false,
+    immersiveTheater = false,
+    captureMode = false,
+    cooptOptics = null,
+    windowDistM = null,
+    windowScale = null,
+  } = {}
+) {
+  if (!inRealRoom || immersiveTheater || captureMode) {
+    return { active: false, windowDistM: null, longEdgeDeg: null, baseYOffsetM: 0.0 };
+  }
+
+  const winW = positiveFiniteOr(winSpec?.winW, 576);
+  const winH = positiveFiniteOr(winSpec?.winH, 1024);
+  const aspect = Math.max(0.25, Math.min(4.0, winW / winH));
+
+  const fx = Number.isFinite(Number(intrinsics?.fx)) ? Number(intrinsics.fx) : 0;
+  const fy = Number.isFinite(Number(intrinsics?.fy)) ? Number(intrinsics.fy) : 0;
+  const srcFovYDeg = fy > 10
+    ? (2.0 * Math.atan((0.5 * winH) / fy) * 180.0) / Math.PI
+    : (aspect < 1.0 ? 58.0 : 44.0);
+  const srcFovXDeg = fx > 10
+    ? (2.0 * Math.atan((0.5 * winW) / fx) * 180.0) / Math.PI
+    : (2.0 * Math.atan(Math.tan((srcFovYDeg * Math.PI) / 360.0) * aspect) * 180.0) / Math.PI;
+
+  let targetDistM = null;
+  if (!userCustomDist && !cooptOptics?.recommendedWindowDistM) {
+    targetDistM = aspect < 1.0 ? 1.58 : 1.62;
+  }
+
+  let targetLongDeg = null;
+  if (!userCustomScale && !cooptOptics?.recommendedWindowScale && !visionWindow?.long_edge_deg) {
+    if (aspect < 1.0) {
+      targetLongDeg = clampNum(srcFovYDeg * 0.88, 48.0, 56.0);
+    } else {
+      const fromX = clampNum(srcFovXDeg * 0.86, 52.0, 62.0);
+      const minLongForVert34 = (2.0 * Math.atan(Math.tan((17.0 * Math.PI) / 180.0) * aspect) * 180.0) / Math.PI;
+      targetLongDeg = clampNum(Math.max(fromX, minLongForVert34), 52.0, 64.0);
+    }
+  }
+
+  const fallbackDistM = userCustomDist
+    ? positiveFiniteOr(windowDistM, positiveFiniteOr(visionWindow?.window_dist_m, 1.40))
+    : positiveFiniteOr(
+        cooptOptics?.recommendedWindowDistM,
+        positiveFiniteOr(windowDistM, positiveFiniteOr(visionWindow?.window_dist_m, 1.40))
+      );
+  const effDist = clampNum(positiveFiniteOr(targetDistM, fallbackDistM), 0.65, 2.50);
+
+  const effLongDeg = clampNum(
+    positiveFiniteOr(targetLongDeg, positiveFiniteOr(visionWindow?.long_edge_deg, 42.0)),
+    20.0,
+    88.0
+  );
+
+  const fallbackScale = userCustomScale
+    ? positiveFiniteOr(windowScale, positiveFiniteOr(visionWindow?.window_scale, 1.0))
+    : positiveFiniteOr(
+        cooptOptics?.recommendedWindowScale,
+        positiveFiniteOr(windowScale, positiveFiniteOr(visionWindow?.window_scale, 1.0))
+      );
+  const effScale = clampNum(fallbackScale, 0.60, 2.00);
+
+  const longEdgeM = 2.0 * effDist * Math.tan((effLongDeg * 0.5 * Math.PI) / 180.0) * effScale;
+  const heightM = aspect >= 1.0 ? longEdgeM / aspect : longEdgeM;
+  const halfH = heightM * 0.5;
+
+  const safeFloorY = Number.isFinite(envFloorY) ? Number(envFloorY) : -1.35;
+  let baseYOffsetM = 0.0;
+  if (videoBgRemoved) {
+    baseYOffsetM = clampNum(safeFloorY + halfH + 0.06, -0.52, -0.05);
+  } else {
+    baseYOffsetM = aspect < 0.85 ? -0.08 : 0.0;
+  }
+
+  return {
+    active: true,
+    windowDistM: targetDistM,
+    longEdgeDeg: targetLongDeg,
+    baseYOffsetM,
+    srcFovXDeg,
+    srcFovYDeg,
+  };
+}
+
+/**
  * Computes physical world-space dimensions (meters) of the floating Apple Vision Spatial Window
  * anchored inside the 3D 6DoF virtual environment.
  */
@@ -671,9 +773,28 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
   const winHpx = positiveFiniteOr(winSpec?.winH, 1024);
   const aspect = Math.max(0.25, Math.min(4.0, winWpx / winHpx));
 
+  let realRoomAdj = null;
+  if (opts && opts.matchRoomRealScale) {
+    realRoomAdj = computeRealRoomScaleAdjust(winSpec, opts.intrinsics, visionWindow, {
+      inRealRoom: true,
+      envFloorY: opts.envFloorY,
+      videoBgRemoved: Boolean(opts.videoBgRemoved),
+      userCustomDist: Boolean(opts.userCustomDist),
+      userCustomScale: Boolean(opts.userCustomScale),
+      immersiveTheater: Boolean(opts.immersiveTheater),
+      captureMode: Boolean(opts.captureMode),
+      cooptOptics: opts.cooptOptics || null,
+      windowDistM: opts.windowDistM,
+      windowScale: opts.windowScale,
+    });
+  }
+
   const baseWinDistM = positiveFiniteOr(visionWindow?.window_dist_m, 1.40);
   const baseScreenDistM = positiveFiniteOr(visionWindow?.screen_dist_m, 1.40);
-  const winDistM = clampNum(positiveFiniteOr(opts.windowDistM, baseWinDistM), 0.65, 2.50);
+  const adjDistM = (realRoomAdj?.active && Number.isFinite(realRoomAdj.windowDistM))
+    ? realRoomAdj.windowDistM
+    : opts.windowDistM;
+  const winDistM = clampNum(positiveFiniteOr(adjDistM, baseWinDistM), 0.65, 2.50);
   const metaScale = positiveFiniteOr(visionWindow?.window_scale, 1.0);
   const scale = clampNum(positiveFiniteOr(opts.windowScale, metaScale), 0.60, 2.00);
   const immersiveTheater = Boolean(opts.immersiveTheater);
@@ -681,7 +802,10 @@ export function computeWindowWorldMetrics(winSpec, visionWindow, opts = {}) {
     ? (aspect >= 1.2 ? 62.0 : 52.0)
     : 42.0;
   const metaLongDeg = positiveFiniteOr(visionWindow?.long_edge_deg, defaultLongDeg);
-  const longEdgeDeg = clampNum(positiveFiniteOr(opts.longEdgeDeg, metaLongDeg), 20.0, 88.0);
+  const adjLongDeg = (realRoomAdj?.active && Number.isFinite(realRoomAdj.longEdgeDeg))
+    ? realRoomAdj.longEdgeDeg
+    : opts.longEdgeDeg;
+  const longEdgeDeg = clampNum(positiveFiniteOr(adjLongDeg, metaLongDeg), 20.0, 88.0);
 
   // Anchor physical portal dimensions to ACTUAL `winDistM` (never hardcoded 1.30m!) so closer
   // windows stay naturally proportioned (~77deg H-FOV) instead of exploding into 107deg billboards
@@ -743,26 +867,89 @@ function cubicSmoothstep01(edge0, edge1, x) {
 }
 
 /**
- * C1-smooth asymptotic near-field approach cushion (Real-Scale 6DoF Optics Eq. 1).
- * Preserves constant eye FOV (`macroZoom === 1.0`) while preventing mesh/plane clipping
- * and computing dynamic near-plane `zNearM` and CAS sharpening `closeFrac`.
+ * Exact 3D Euclidean distance (meters, >= 0) from `headPos` to the closest point on a bounded
+ * oriented spatial window rectangle centered at `winCenter` with orthonormal axes `winRight`/`winUp`
+ * and half-extents `(halfW, halfH)`.
+ * Prevents oblique/tilted placements (e.g., pitch = -90°, yaw = ±85°) from collapsing `rawDistM <= 0`
+ * when the signed plane distance approaches or crosses zero outside the window rectangle.
+ */
+export function computeDistanceToBoundedWindow(headPos, winCenter, winRight, winUp, halfW, halfH) {
+  const gx = (v) => (Array.isArray(v) ? Number(v[0] || 0) : Number(v?.x || 0));
+  const gy = (v) => (Array.isArray(v) ? Number(v[1] || 0) : Number(v?.y || 0));
+  const gz = (v) => (Array.isArray(v) ? Number(v[2] || 0) : Number(v?.z || 0));
+
+  let rx = gx(winRight), ry = gy(winRight), rz = gz(winRight);
+  const rLen = Math.hypot(rx, ry, rz);
+  if (rLen > 1e-6) {
+    rx /= rLen; ry /= rLen; rz /= rLen;
+  } else {
+    rx = 1; ry = 0; rz = 0;
+  }
+
+  let ux = gx(winUp), uy = gy(winUp), uz = gz(winUp);
+  const uLen = Math.hypot(ux, uy, uz);
+  if (uLen > 1e-6) {
+    ux /= uLen; uy /= uLen; uz /= uLen;
+  } else {
+    ux = 0; uy = 1; uz = 0;
+  }
+
+  // Right-handed normal: winRight x winUp
+  let nx = ry * uz - rz * uy;
+  let ny = rz * ux - rx * uz;
+  let nz = rx * uy - ry * ux;
+  const nLen = Math.hypot(nx, ny, nz);
+  if (nLen > 1e-6) {
+    nx /= nLen; ny /= nLen; nz /= nLen;
+  } else {
+    nx = 0; ny = 0; nz = 1;
+  }
+
+  const dx = gx(headPos) - gx(winCenter);
+  const dy = gy(headPos) - gy(winCenter);
+  const dz = gz(headPos) - gz(winCenter);
+
+  const localX = dx * rx + dy * ry + dz * rz;
+  const localY = dx * ux + dy * uy + dz * uz;
+  const localZ = dx * nx + dy * ny + dz * nz;
+
+  const hw = Number.isFinite(halfW) ? Math.max(0.0, Number(halfW)) : 0.0;
+  const hh = Number.isFinite(halfH) ? Math.max(0.0, Number(halfH)) : 0.0;
+
+  const ex = localX - clampNum(localX, -hw, hw);
+  const ey = localY - clampNum(localY, -hh, hh);
+  return Math.hypot(ex, ey, localZ);
+}
+
+/**
+ * True 1:1 close-up walk-in & natural pass-through near-field optics controller (v2.3.25).
+ * Eliminates the legacy 0.42m / 0.52m air wall: preserves physical `headPos` strictly 1:1
+ * all the way up to `dMin = 0.04m` and allows natural pass-through without bouncing or clamping
+ * backwards (`dPhys === raw`), keeping constant perspective FOV (`macroZoom === 1.0`) and
+ * dynamically tightening `zNearM` down to `0.005m` inside `0.12m` for crisp close inspection.
  */
 export function computeNearFieldCushion(dRaw, { isSbs = false, isBulletScene = false } = {}) {
-  const dKnee = isSbs ? 0.52 : (isBulletScene ? 0.36 : 0.42);
-  const dMin = isSbs ? 0.34 : (isBulletScene ? 0.20 : 0.24);
-  const raw = Number.isFinite(dRaw) ? dRaw : dKnee;
-  const span = Math.max(0.02, dKnee - dMin);
-  let dEff = raw;
-  let excessM = 0.0;
-  if (raw < dKnee) {
-    excessM = dKnee - raw;
-    dEff = dMin + span * Math.exp(-excessM / span);
+  const dMin = 0.04;
+  const dKnee = isSbs ? 0.14 : (isBulletScene ? 0.10 : 0.12);
+  const raw = Number.isFinite(dRaw) ? dRaw : 1.0;
+  const absRaw = Math.abs(raw);
+  const dPhys = raw; // Strict 1:1 physical head position — NEVER bounces or clamps backwards!
+  const dEff = Math.max(dMin, absRaw);
+  const excessM = Math.max(0.0, dKnee - raw);
+  const closeFrac = cubicSmoothstep01(0.45, dMin, absRaw);
+  // Dynamic near plane: tightens smoothly down to 0.005m when distToWindow < 0.12m
+  let zNearM;
+  if (absRaw <= dMin) {
+    zNearM = 0.005;
+  } else if (absRaw < 0.12) {
+    const t = (absRaw - dMin) / (0.12 - dMin);
+    zNearM = 0.005 + (0.0144 - 0.005) * t;
+  } else {
+    zNearM = clampNum(absRaw * 0.12, 0.0144, 0.045);
   }
-  const closeFrac = cubicSmoothstep01(dKnee + 0.18, dMin + 0.04, dEff);
-  const zNearM = clampNum(dEff * 0.15, 0.008, 0.045);
   return {
     dEff,
-    dPhys: dEff,
+    dPhys,
     closeFrac,
     zNearM,
     macroZoom: 1.0,
@@ -773,23 +960,22 @@ export function computeNearFieldCushion(dRaw, { isSbs = false, isBulletScene = f
 }
 
 /**
- * Percival / Shibata dioptric VAC comfort controller for VR SBS stereo baseline (Eq. 2).
- * Preserves 100% physical IPD for `dEff >= 0.72 m`, and bounds vergence-accommodation
- * mismatch within ZCSBV comfort zone at ultra-close inspection.
+ * Percival / Shibata dioptric VAC comfort controller for VR SBS stereo baseline (v2.3.25).
+ * Preserves 100% physical IPD all the way down to `0.30 m` (was `0.72 m`), easing gently
+ * only inside `0.30 m -> 0.08 m` down to a floor of `0.45 * ipdM` so close stereo detail stays natural.
  */
 export function computePercivalComfortIpd(
   ipdM,
   dEff,
-  { zFocal = 1.80, dVergMin = 0.586, dVacKnee = 0.72, rMin = 0.42 } = {}
+  { zFocal = 1.80, dVacKnee = 0.30, dVacFloor = 0.08, rMin = 0.45 } = {}
 ) {
   const baseIpd = positiveFiniteOr(ipdM, 0.063);
-  if (!Number.isFinite(dEff) || dEff >= dVacKnee) {
+  const absD = Number.isFinite(dEff) ? Math.abs(dEff) : dVacKnee;
+  if (absD >= dVacKnee) {
     return baseIpd;
   }
-  const safeDVergMin = positiveFiniteOr(dVergMin, 1.0 / (1.0 / positiveFiniteOr(zFocal, 1.80) + 1.15));
-  const smooth = cubicSmoothstep01(0.28, dVacKnee, dEff);
-  const vergRatio = Math.min(1.0, Math.max(0.0, dEff) / safeDVergMin);
-  const r = clampNum(rMin + (1.0 - rMin) * smooth * vergRatio, rMin, 1.0);
+  const smooth = cubicSmoothstep01(dVacFloor, dVacKnee, absD);
+  const r = clampNum(rMin + (1.0 - rMin) * smooth, rMin, 1.0);
   return baseIpd * r;
 }
 

@@ -109,6 +109,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     this.meshes = [];
     this._portalStencilOn = false;
     this._debugCoverageOn = false;
+    this._bgRemoved = false;
 
     const layerRects = validateLayerRects(config.layer_rects);
     const decode12Bit = config.decode_12bit === false ? 0 : 1;
@@ -201,6 +202,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       uBgSepBoost: { value: 1.0 },
       uViewReliefAtten: { value: 1.0 },
       uInternalReliefAtten: { value: 1.0 },
+      uObliqueCos: { value: 1.0 },
       uPortalPlaneZ: { value: depthAnchorZ },
       uFgReliefIso: { value: 1.0 },
       uL1MaxDeltaZ: { value: 0.0 },
@@ -393,6 +395,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     viewReliefAttenBg = null,
     bgFlatZ = 0.0,
     internalReliefAtten = 1.0,
+    obliqueCos = 1.0,
     portalPlaneZ = 0.65,
     fgReliefIso = 1.0,
     bgPlaneZ = 0.0,
@@ -412,6 +415,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     const pOp = Number.isFinite(portalOpacity) ? Math.max(0.0, Math.min(1.0, portalOpacity)) : 1.0;
     const rAtt = Number.isFinite(viewReliefAtten) ? Math.max(0.0, Math.min(1.0, viewReliefAtten)) : 1.0;
     const iAtt = Number.isFinite(internalReliefAtten) ? Math.max(0.0, Math.min(1.0, internalReliefAtten)) : rAtt;
+    const oCos = Number.isFinite(obliqueCos) ? Math.max(0.0, Math.min(1.0, obliqueCos)) : 1.0;
     const fLvl = Number.isFinite(frostLevel) ? Math.max(0.0, Math.min(0.65, frostLevel)) : 0.0;
     const frF = Number.isFinite(frustumFeather) ? Math.max(0.0, Math.min(0.18, frustumFeather)) : 0.0;
     const fgIso = Number.isFinite(fgReliefIso) ? Math.max(1.0, Math.min(1.68, fgReliefIso)) : 1.0;
@@ -437,6 +441,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       u.uViewReliefAttenBg.value = Number.isFinite(viewReliefAttenBg) ? Math.max(0.0, Math.min(1.0, viewReliefAttenBg)) : rAtt;
       u.uBgFlatZ.value = Number.isFinite(bgFlatZ) && bgFlatZ > 0.05 ? Math.min(25.0, bgFlatZ) : 0.0;
       u.uInternalReliefAtten.value = iAtt;
+      if (u.uObliqueCos) u.uObliqueCos.value = oCos;
       if (Number.isFinite(portalPlaneZ) && portalPlaneZ > 0.05) {
         u.uPortalPlaneZ.value = portalPlaneZ;
       }
@@ -574,9 +579,19 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     }
   }
 
+  setBgRemoved(enabled) {
+    const next = Boolean(enabled);
+    this._bgRemoved = next;
+    if (this.meshes[0]) {
+      this.meshes[0].visible = !next;
+    }
+    this._syncL1TwoPassState();
+    return this._bgRemoved;
+  }
+
   setLayerVisible(idx, visible) {
     if (this.meshes[idx]) {
-      this.meshes[idx].visible = visible;
+      this.meshes[idx].visible = (idx === 0 && this._bgRemoved) ? false : visible;
     }
     if (idx === 1) {
       this._syncL1TwoPassState();

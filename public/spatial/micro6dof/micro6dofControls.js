@@ -44,9 +44,11 @@ export function bindMicro6dofControls(ctx) {
     onToggleBulletTime,
     isBulletActive,
     isDragPlaceActive,
+    getDragMode,
     onDragPlaceRotate,
     onDragPlacePan,
     onDragPlaceEnd,
+    onPlacementChange,
     onBulletDragDelta,
     onBulletDragState,
     onBulletPinchScale,
@@ -70,6 +72,14 @@ export function bindMicro6dofControls(ctx) {
   let lastPinchDist = 0;
   let lastPinchMidX = 0;
   let lastPinchMidY = 0;
+
+  const isPlaceModeActive = () => (
+    (typeof isDragPlaceActive === 'function' && Boolean(isDragPlaceActive()))
+    || (typeof getDragMode === 'function' && getDragMode() === 'place')
+    || dragMode === 'place'
+    || dragMode === 'place_rotate'
+    || dragMode === 'place_pan'
+  );
 
   const cancelLongPress = () => {
     if (longPressTimer) {
@@ -160,14 +170,17 @@ export function bindMicro6dofControls(ctx) {
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
         const midX = 0.5 * (pts[0].x + pts[1].x);
         const midY = 0.5 * (pts[0].y + pts[1].y);
-        if (typeof isDragPlaceActive === 'function' && isDragPlaceActive()) {
+        if (isPlaceModeActive()) {
+          const rect = canvas.getBoundingClientRect();
+          const minDim = Math.max(240, Math.min(rect.width, rect.height));
+          const dxM = ((midX - lastPinchMidX) / minDim) * 1.15;
+          const dyM = -((midY - lastPinchMidY) / minDim) * 1.15;
+          const dzM = (lastPinchDist > 12 && dist > 12) ? Math.log(dist / lastPinchDist) * 0.65 : 0;
           if (typeof onDragPlacePan === 'function') {
-            const rect = canvas.getBoundingClientRect();
-            const minDim = Math.max(240, Math.min(rect.width, rect.height));
-            const dxM = ((midX - lastPinchMidX) / minDim) * 1.15;
-            const dyM = -((midY - lastPinchMidY) / minDim) * 1.15;
-            const dzM = (lastPinchDist > 12 && dist > 12) ? Math.log(dist / lastPinchDist) * 0.55 : 0;
             onDragPlacePan(dxM, dyM, dzM);
+          }
+          if (typeof onPlacementChange === 'function' && (Math.abs(dxM) > 1e-5 || Math.abs(dyM) > 1e-5 || Math.abs(dzM) > 1e-5)) {
+            onPlacementChange({ dxM, dyM, dzM, placeZDelta: dzM, source: 'pinch' });
           }
           lastPinchMidX = midX;
           lastPinchMidY = midY;
@@ -268,9 +281,18 @@ export function bindMicro6dofControls(ctx) {
     'wheel',
     (ev) => {
       ev.preventDefault();
-      const dz = (ev.deltaY < 0 ? 1 : -1) * 0.025;
-      if (typeof isDragPlaceActive === 'function' && isDragPlaceActive() && typeof onDragPlacePan === 'function') {
-        onDragPlacePan(0, 0, dz * 1.6);
+      const rawDy = Number.isFinite(ev.deltaY) ? ev.deltaY : 0;
+      const dz = (rawDy < 0 ? 1 : -1) * 0.025;
+      if (isPlaceModeActive()) {
+        const placeDz = Math.abs(rawDy) > 1
+          ? Math.max(-0.14, Math.min(0.14, -rawDy * 0.0009))
+          : (dz * 1.6);
+        if (typeof onDragPlacePan === 'function') {
+          onDragPlacePan(0, 0, placeDz);
+        }
+        if (typeof onPlacementChange === 'function' && Math.abs(placeDz) > 1e-5) {
+          onPlacementChange({ dxM: 0, dyM: 0, dzM: placeDz, placeZDelta: placeDz, source: 'wheel' });
+        }
         if (typeof onDragPlaceEnd === 'function') onDragPlaceEnd();
         return;
       }
