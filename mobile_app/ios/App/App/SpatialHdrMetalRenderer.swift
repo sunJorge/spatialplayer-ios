@@ -2022,6 +2022,55 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return out;
     }
 
+    vertex QuadVsOut portalDepthClearVertexMain(uint vid [[vertex_id]]) {
+        float2 positions[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
+        float2 uvs[3]       = { float2(0.0f, 1.0f),   float2(2.0f, 1.0f),  float2(0.0f, -1.0f) };
+        QuadVsOut out;
+        // Exact far-plane depth = 1.0f in Metal NDC [0..1] (1:1 parity with WebGL2 Pass C DEPTH_CLEAR_VS)
+        out.pos = float4(positions[vid], 1.0f, 1.0f);
+        out.uv = uvs[vid];
+        return out;
+    }
+
+    fragment float4 portalDepthClearFragmentMain(
+        QuadVsOut in [[stage_in]],
+        constant RoomBackdropUniforms& u [[buffer(0)]]
+    ) {
+        // u.panoParams: (portalEdgePolish, v2TightPortalFlag, usePortalStencilEff, 0)
+        // When usePortalStencilEff > 0.5, clear depth to 1.0 strictly inside the Apple Vision portal aperture
+        // so 3D room shell walls/floors/furniture behind the floating window NEVER clip deep L0/L1 portal video!
+        if (u.panoParams.z > 0.5f) {
+            float3 eyeW = u.eyeWorldAndFloor.xyz;
+            float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
+            if (rayOrigin.z > 0.002f) {
+                float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
+                float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
+                float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
+                float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
+                float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
+                float3 rayDirW = normalize(farW - nearW);
+                float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
+                if (rayDirL.z >= -1e-4f) {
+                    discard_fragment();
+                }
+                float tHit = -rayOrigin.z / rayDirL.z;
+                if (tHit <= 0.0f || tHit >= 48.0f) {
+                    discard_fragment();
+                }
+                float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
+                float feather = max(u.portalParams.w, 0.010f);
+                float padM = (u.panoParams.y > 0.5f) ? 0.0f : max(0.035f, feather + 0.014f);
+                float2 expHalf = u.portalParams.xy + float2(padM + 0.004f);
+                float sdRect = sdRoundedBox(winPlaneXy, expHalf, u.portalParams.z + ((u.panoParams.y > 0.5f) ? 0.004f : 0.019f));
+                float sd = u.panoParams.x > 0.5f ? mix(sdRect, sdSquirclePortalMtl(winPlaneXy, expHalf), 0.65f) : sdRect;
+                if (sd > 0.0f) {
+                    discard_fragment();
+                }
+            }
+        }
+        return float4(0.0f);
+    }
+
     fragment float4 sbsDistortFragmentMain(
         QuadVsOut in [[stage_in]],
         constant DistortUniforms& du [[buffer(0)]],
@@ -3247,6 +3296,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatResolvePipeline: MTLRenderPipelineState?
     private var roomBackdropPipeline: MTLRenderPipelineState?
     private var roomShellPipeline: MTLRenderPipelineState?
+    private var portalDepthClearPipeline: MTLRenderPipelineState?
     private var roomMeshPipeline: MTLRenderPipelineState?
     private var roomPropPipeline: MTLRenderPipelineState?
     private var floorShadowPipeline: MTLRenderPipelineState?
@@ -3257,6 +3307,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatResolveFloat16Pipeline: MTLRenderPipelineState?
     private var roomBackdropFloat16Pipeline: MTLRenderPipelineState?
     private var roomShellFloat16Pipeline: MTLRenderPipelineState?
+    private var portalDepthClearFloat16Pipeline: MTLRenderPipelineState?
     private var roomMeshFloat16Pipeline: MTLRenderPipelineState?
     private var roomMeshDepthPipeline: MTLRenderPipelineState?
     private var roomPropFloat16Pipeline: MTLRenderPipelineState?
@@ -3268,6 +3319,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var depthStateWrite: MTLDepthStencilState?
     private var depthStateReadOnly: MTLDepthStencilState?
     private var depthStateAlways: MTLDepthStencilState?
+    private var depthStateAlwaysWrite: MTLDepthStencilState?
     private var textureCache: CVMetalTextureCache?
     private var dummyPanoTex: MTLTexture?
     private var dummyWhiteTex: MTLTexture?
@@ -3755,6 +3807,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             dsAlways.isDepthWriteEnabled = false
             self.depthStateAlways = dev.makeDepthStencilState(descriptor: dsAlways)
 
+            let dsAlwaysWrite = MTLDepthStencilDescriptor()
+            dsAlwaysWrite.depthCompareFunction = .always
+            dsAlwaysWrite.isDepthWriteEnabled = true
+            self.depthStateAlwaysWrite = dev.makeDepthStencilState(descriptor: dsAlwaysWrite)
+
             ensureGridGeometry(device: dev, srcW: 1080, srcH: 1920)
             self.isMetalReady = true
         } catch {
@@ -3797,6 +3854,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
               let roomFs = lib.makeFunction(name: "spatialRoomBackdropFragmentMain"),
               let shellVs = lib.makeFunction(name: "roomShellVertexMain"),
               let shellFs = lib.makeFunction(name: "roomShellFragmentMain"),
+              let pdcVs = lib.makeFunction(name: "portalDepthClearVertexMain"),
+              let pdcFs = lib.makeFunction(name: "portalDepthClearFragmentMain"),
               let meshVs = lib.makeFunction(name: "roomMeshVertexMain"),
               let meshFs = lib.makeFunction(name: "roomMeshFragmentMain"),
               let wQuadVs = lib.makeFunction(name: "worldQuadVertexMain"),
@@ -3870,6 +3929,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         shellDesc.colorAttachments[0].pixelFormat = layerPixelFormat
         shellDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomShellPipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
+
+        let pdcDesc = MTLRenderPipelineDescriptor()
+        pdcDesc.vertexFunction = pdcVs
+        pdcDesc.fragmentFunction = pdcFs
+        pdcDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        pdcDesc.colorAttachments[0].writeMask = []
+        pdcDesc.depthAttachmentPixelFormat = .depth32Float
+        self.portalDepthClearPipeline = try dev.makeRenderPipelineState(descriptor: pdcDesc)
 
         let meshDesc = MTLRenderPipelineDescriptor()
         meshDesc.vertexFunction = meshVs
@@ -3967,6 +4034,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
               let roomFs = lib.makeFunction(name: "spatialRoomBackdropFragmentMain"),
               let shellVs = lib.makeFunction(name: "roomShellVertexMain"),
               let shellFs = lib.makeFunction(name: "roomShellFragmentMain"),
+              let pdcVs = lib.makeFunction(name: "portalDepthClearVertexMain"),
+              let pdcFs = lib.makeFunction(name: "portalDepthClearFragmentMain"),
               let meshVs = lib.makeFunction(name: "roomMeshVertexMain"),
               let meshFs = lib.makeFunction(name: "roomMeshFragmentMain"),
               let wQuadVs = lib.makeFunction(name: "worldQuadVertexMain"),
@@ -4032,6 +4101,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         shellDesc.colorAttachments[0].pixelFormat = .rgba16Float
         shellDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomShellFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
+
+        let pdcDesc = MTLRenderPipelineDescriptor()
+        pdcDesc.vertexFunction = pdcVs
+        pdcDesc.fragmentFunction = pdcFs
+        pdcDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        pdcDesc.colorAttachments[0].writeMask = []
+        pdcDesc.depthAttachmentPixelFormat = .depth32Float
+        self.portalDepthClearFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: pdcDesc)
 
         let meshDesc = MTLRenderPipelineDescriptor()
         meshDesc.vertexFunction = meshVs
@@ -6988,6 +7065,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeWallPipe: MTLRenderPipelineState? = useFloat16Pipes ? (frustumWallFloat16Pipeline ?? frustumWallPipeline) : frustumWallPipeline
         let activeRoomPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomBackdropFloat16Pipeline ?? roomBackdropPipeline) : roomBackdropPipeline
         let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
+        let activePortalDepthClearPipe: MTLRenderPipelineState? = useFloat16Pipes ? (portalDepthClearFloat16Pipeline ?? portalDepthClearPipeline) : portalDepthClearPipeline
         let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
         let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
         let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
@@ -7119,6 +7197,34 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 )
             }
 
+            let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
+
+            // 2.8. Apple Vision Spatial Portal Depth-Clear (1:1 parity with WebGL2 Pass B+C!):
+            // In framed portal mode (`!videoBgRemoved`), reset depth to 1.0 strictly inside the rounded-rect/squircle
+            // portal aperture (without touching RGB color) so 3D room shell walls/floors/furniture behind the floating
+            // window NEVER cut across deep L0/L1 spatial video layers! Skipped in `videoBgRemoved` mode so cutout
+            // subjects hardware depth-test naturally against room walls & 3D furniture.
+            if !videoBgRemoved && use3dRoomShell,
+               let pdcPipe = activePortalDepthClearPipe,
+               let dsAlwaysW = depthStateAlwaysWrite {
+                var pdcu = RoomBackdropUniforms(
+                    invViewProj: simd_inverse(vp),
+                    winInvMat: winInv,
+                    portalParams: portalParams,
+                    modeFlags: .zero,
+                    eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, roomFloorY),
+                    panoParams: SIMD4<Float>(portalEdgePolish, v2TightPortalFlag, usePortalStencilEff ? 1.0 : 0.0, 0.0),
+                    hdrHarmony0: .zero,
+                    hdrHarmony1: .zero,
+                    winCenterAndBounce: .zero
+                )
+                enc.setRenderPipelineState(pdcPipe)
+                enc.setDepthStencilState(dsAlwaysW)
+                enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+                enc.setFragmentBytes(&pdcu, length: MemoryLayout<RoomBackdropUniforms>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+
             enc.setRenderPipelineState(activeLdiPipe)
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(uvTex, index: 1)
@@ -7126,7 +7232,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             let srcAndDepth = SIMD4<Float>(srcW, srcH, invDepthScale, maxDepth)
             let reliefParams = SIMD4<Float>(zFgRef, bgPlaneZ, depthRelief, decode12Bit ? 1.0 : 0.0)
-            let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
             let texSizePad = SIMD4<Float>(vidW, vidH, sceneHiSmooth, sceneMidSmooth)
             let reliefBudgets = SIMD4<Float>(l1MaxDeltaZ, l0MaxDeltaZ, fgReliefIso, cliffGuardMin)
             let viewAttenParams = SIMD4<Float>(effViewReliefAtten, effViewReliefAttenBg, effInternalReliefAtten, portalPlaneZ)
