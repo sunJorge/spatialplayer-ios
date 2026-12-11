@@ -85,18 +85,17 @@
         <button id="btn-replay" class="pill-btn" type="button" aria-pressed="false" title="6DoF 轨迹演示回放">6DoF演示</button>
         <button id="btn-server-cfg" class="pill-btn" type="button" title="App 远程服务器地址配置">服务器</button>
       </div>
-      <div class="hud-row">
+      <div class="hud-row mono-nudge-row" aria-label="视角位置微调（短按步进，长按无级连续移动）">
         <label class="z-control" for="slider-z">
-          <span>Depth Z</span>
+          <span>远近</span>
           <input id="slider-z" type="range" min="-0.50" max="1.95" step="0.01" value="0.00" />
         </label>
-        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="0">CTR</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="0.30" data-dy="0" data-dz="0">+X</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="-0.30" data-dy="0" data-dz="0">-X</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0.30" data-dz="0">+Y</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="-0.30" data-dz="0">-Y</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="0.30">+Z</button>
-        <button class="pill-btn preset-btn" type="button" data-dx="0" data-dy="0" data-dz="-0.30">-Z</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="-1" data-nudge-y="0" data-nudge-z="0" title="向左平移（短按微调 / 长按无级连续移动）">左</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="1" data-nudge-y="0" data-nudge-z="0" title="向右平移（短按微调 / 长按无级连续移动）">右</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="0" data-nudge-y="1" data-nudge-z="0" title="向上移动（短按微调 / 长按无级连续移动）">上</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="0" data-nudge-y="-1" data-nudge-z="0" title="向下移动（短按微调 / 长按无级连续移动）">下</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="0" data-nudge-y="0" data-nudge-z="1" title="向前拉近（短按微调 / 长按无级连续移动）">前</button>
+        <button class="pill-btn preset-btn nudge-btn" type="button" data-nudge-x="0" data-nudge-y="0" data-nudge-z="-1" title="向后拉远（短按微调 / 长按无级连续移动）">后</button>
       </div>
     </div>
     <div class="hud-row hud-primary-row">

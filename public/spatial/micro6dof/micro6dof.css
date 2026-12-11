@@ -461,6 +461,23 @@ body.is-bullet-time .bottom-hud {
   color: var(--text-muted);
 }
 
+.nudge-btn {
+  min-width: 34px;
+  padding: 0 9px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.nudge-btn.is-holding {
+  background: rgba(56, 189, 248, 0.42);
+  border-color: rgba(125, 211, 252, 0.85);
+  color: #ffffff;
+  transform: scale(0.95);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.36);
+}
+
 #slider-z {
   width: clamp(96px, 22vw, 185px);
   accent-color: var(--accent);

@@ -406,12 +406,139 @@ export function bindMicro6dofControls(ctx) {
   if (btnBulletTime && onToggleBulletTime) btnBulletTime.addEventListener('click', () => onToggleBulletTime());
 
   if (presetButtons) {
+    const HOLD_DELAY_MS = 110;
+    const TAP_STEP_M = 0.05;
+    const BASE_SPEED_MPS = 0.36;
+    const MAX_SPEED_MPS = 0.78;
+    const RAMP_MS = 550;
+    let activeStopHold = null;
+
+    const cancelActiveHold = () => {
+      if (typeof activeStopHold === 'function') {
+        activeStopHold(false);
+      }
+    };
+    window.addEventListener('blur', cancelActiveHold);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) cancelActiveHold();
+    });
+
     for (const btn of presetButtons) {
-      btn.addEventListener('click', () => {
-        const px = Number(btn.dataset.dx ?? 0);
-        const py = Number(btn.dataset.dy ?? 0);
-        const pz = Number(btn.dataset.dz ?? 0);
-        onSetPose(px, py, pz);
+      const hasNudge = btn.dataset.nudgeX !== undefined
+        || btn.dataset.nudgeY !== undefined
+        || btn.dataset.nudgeZ !== undefined;
+
+      if (!hasNudge) {
+        btn.addEventListener('click', () => {
+          const px = Number(btn.dataset.dx ?? 0);
+          const py = Number(btn.dataset.dy ?? 0);
+          const pz = Number(btn.dataset.dz ?? 0);
+          onSetPose(px, py, pz);
+        });
+        continue;
+      }
+
+      const dirX = Number(btn.dataset.nudgeX ?? 0) || 0;
+      const dirY = Number(btn.dataset.nudgeY ?? 0) || 0;
+      const dirZ = Number(btn.dataset.nudgeZ ?? 0) || 0;
+
+      const applyRelativeStep = (distM) => {
+        if (!Number.isFinite(distM) || distM <= 0) return;
+        const panScale = (dirZ === 0 && typeof getPanScale === 'function')
+          ? Math.max(0.24, Math.min(1.0, Number(getPanScale()) || 1.0))
+          : 1.0;
+        const s = distM * panScale;
+        onPoseDelta(dirX * s, dirY * s, dirZ * s);
+      };
+
+      let holdRaf = 0;
+      let holding = false;
+      let holdPointerId = null;
+      let holdStartMs = 0;
+      let lastTickMs = 0;
+      let continuousMoved = false;
+      let lastPointerStopMs = -1e9;
+
+      const stopHold = (allowTapStep = true) => {
+        if (!holding) return;
+        holding = false;
+        lastPointerStopMs = performance.now();
+        if (holdRaf) {
+          cancelAnimationFrame(holdRaf);
+          holdRaf = 0;
+        }
+        btn.classList.remove('is-holding');
+        if (holdPointerId !== null && typeof btn.releasePointerCapture === 'function') {
+          try {
+            if (btn.hasPointerCapture?.(holdPointerId)) {
+              btn.releasePointerCapture(holdPointerId);
+            }
+          } catch (_) {}
+        }
+        holdPointerId = null;
+        if (activeStopHold === stopHold) activeStopHold = null;
+        if (allowTapStep && !continuousMoved) {
+          applyRelativeStep(TAP_STEP_M);
+        }
+      };
+
+      const tickHold = (nowMs) => {
+        if (!holding) return;
+        const heldMs = Math.max(0, nowMs - holdStartMs);
+        const dtSec = Math.min(0.05, Math.max(0.004, (nowMs - lastTickMs) / 1000));
+        lastTickMs = nowMs;
+        if (heldMs >= HOLD_DELAY_MS) {
+          continuousMoved = true;
+          const rampT = Math.min(1.0, (heldMs - HOLD_DELAY_MS) / RAMP_MS);
+          const smoothT = rampT * rampT * (3.0 - 2.0 * rampT);
+          const speedMps = BASE_SPEED_MPS + (MAX_SPEED_MPS - BASE_SPEED_MPS) * smoothT;
+          applyRelativeStep(speedMps * dtSec);
+        }
+        holdRaf = requestAnimationFrame(tickHold);
+      };
+
+      btn.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+      btn.addEventListener('pointerdown', (ev) => {
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        ev.preventDefault();
+        cancelActiveHold();
+        holding = true;
+        holdPointerId = ev.pointerId;
+        holdStartMs = performance.now();
+        lastTickMs = holdStartMs;
+        continuousMoved = false;
+        btn.classList.add('is-holding');
+        if (typeof btn.setPointerCapture === 'function') {
+          try {
+            btn.setPointerCapture(ev.pointerId);
+          } catch (_) {}
+        }
+        activeStopHold = stopHold;
+        holdRaf = requestAnimationFrame(tickHold);
+      });
+
+      btn.addEventListener('pointerup', (ev) => {
+        if (holdPointerId !== null && ev.pointerId !== holdPointerId) return;
+        stopHold(true);
+      });
+
+      btn.addEventListener('pointercancel', (ev) => {
+        if (holdPointerId !== null && ev.pointerId !== holdPointerId) return;
+        stopHold(false);
+      });
+
+      btn.addEventListener('lostpointercapture', () => {
+        stopHold(false);
+      });
+
+      btn.addEventListener('click', (ev) => {
+        if (holding || (performance.now() - lastPointerStopMs) < 300) {
+          lastPointerStopMs = -1e9;
+          return;
+        }
+        ev.preventDefault();
+        applyRelativeStep(TAP_STEP_M);
       });
     }
   }

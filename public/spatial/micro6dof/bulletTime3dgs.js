@@ -294,25 +294,18 @@ vec4 encodePremulSrgbCas(vec4 premulLin, float outerMask, float rimGlow, float t
   return finishPremulSrgb(encodeBulletDisplayRgb(lin0), a, rimGlow, topFactor);
 }
 
-// Full-scene hole fill: runs strictly on genuine uncovered gaps (c.a < 0.52) with tight local rings (3/11/28px)
-// so close-up micro-gaps between splats NEVER smear fine skin/eye/hair detail into a watercolor wash!
+// Full-scene hole fill: tight local micro-gap healer (2px + 5px rings ONLY; zero long-range 11px/28px silhouette cloning!)
+// Runs strictly inside the VisionOS squircle portal on genuine uncovered gaps (c.a < 0.36).
 vec4 fillFullHole(vec4 c) {
   vec4 acc = vec4(0.0);
   for (int k = 0; k < 6; k++) {
     float ang = float(k) * 1.0472;
     vec2 d = vec2(cos(ang), sin(ang)) * uTexel;
-    acc += tapRt(vUv + d * 3.0) + 0.55 * tapRt(vUv + d.yx * vec2(-1.0, 1.0) * 11.0);
+    acc += tapRt(vUv + d * 2.0) + 0.45 * tapRt(vUv + d.yx * vec2(-1.0, 1.0) * 5.0);
   }
-  if (acc.a < 0.90) {
-    // Large occlusion void only: one wider 28px ring when local rings found little coverage.
-    for (int k = 0; k < 6; k++) {
-      float ang = 0.5236 + float(k) * 1.0472;
-      acc += 0.38 * tapRt(vUv + vec2(cos(ang), sin(ang)) * uTexel * 28.0);
-    }
-  }
-  if (acc.a < 0.05) return c;
+  if (acc.a < 0.18) return c;
   vec3 fillLin = acc.rgb / acc.a;
-  float support = clamp(acc.a / 1.8, 0.0, 1.0);
+  float support = clamp((acc.a - 0.18) / 2.2, 0.0, 1.0);
   return c + (1.0 - c.a) * vec4(fillLin, 1.0) * support;
 }
 
@@ -345,7 +338,7 @@ void main() {
     vec2 n8 = n4 * n4;
     float sqR = sqrt(sqrt(sqrt(max(n8.x + n8.y, 1e-12))));
     if (sqR >= 1.0) discard;
-    if (holeFill && c.a < 0.52) {
+    if (holeFill && c.a < 0.36) {
       c = fillFullHole(c);
       if (c.a <= 0.002) discard;
     }

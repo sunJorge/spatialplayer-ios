@@ -870,6 +870,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private struct SplatResolveUniforms {
         var invViewProj: simd_float4x4   // inv(proj * view) for exact world ray
+        var clipToAnchor: simd_float4x4  // inv(anchorWorldMat) * inv(proj * view) for VisionOS squircle portal ray
         var uvRect: SIMD4<Float>         // (uOff, 0, uScale, 1)
         var uvClamp: SIMD4<Float>        // (uMin, vMin, uMax, vMax)
         var texelAndSharp: SIMD4<Float>  // (1/rtW, 1/rtH, macroSharpen, holeFill)
@@ -878,7 +879,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var hdrTuning: SIMD4<Float>      // (brightness, contrast, shadowLift, peakStrength)
         var eyeWorldAndFloor: SIMD4<Float> // (eyeW.x, eyeW.y, eyeW.z, floorY)
         var anchorAndShadow: SIMD4<Float>  // (anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
-        var panoParams: SIMD4<Float>     // (uCenterOffset, exposure, 0, 0)
+        var panoParams: SIMD4<Float>     // (uCenterOffset, exposure, isBgra8Out, portalFeatherFrac)
+        var portalBounds: SIMD4<Float>   // (portalCenterX, portalCenterY, portalHalfW, portalHalfH) in anchor local space
     }
 
     private struct FrustumWallUniforms {
@@ -2030,6 +2032,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     struct SplatResolveUniforms {
         float4x4 invViewProj;      // inv(proj * view)
+        float4x4 clipToAnchor;     // inv(anchorWorldMat) * inv(proj * view)
         float4 uvRect;             // (uOff, 0, uScale, 1)
         float4 uvClamp;            // (uMin, vMin, uMax, vMax)
         float4 texelAndSharp;      // (1/rtW, 1/rtH, macroSharpen, holeFill)
@@ -2038,7 +2041,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 hdrTuning;          // (brightness, contrast, shadowLift, peakStrength)
         float4 eyeWorldAndFloor;   // (eyeW.x, eyeW.y, eyeW.z, floorY)
         float4 anchorAndShadow;    // (anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
-        float4 panoParams;         // (uCenterOffset, exposure, 0, 0)
+        float4 panoParams;         // (uCenterOffset, exposure, isBgra8Out, portalFeatherFrac)
+        float4 portalBounds;       // (portalCenterX, portalCenterY, portalHalfW, portalHalfH)
     };
 
     struct SplatVsOut {
@@ -2195,6 +2199,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return splatTex.sample(s, clamp(uv, uvClamp.xy, uvClamp.zw), level(0.0f));
     }
 
+    // Tight local micro-gap healer (2px + 5px rings ONLY; zero long-range 11px/28px silhouette cloning!)
     inline float4 fillFullHoleMtl(
         texture2d<float> splatTex,
         sampler s,
@@ -2207,20 +2212,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         for (int k = 0; k < 6; ++k) {
             float ang = float(k) * 1.0472f;
             float2 d = float2(cos(ang), sin(ang)) * texel;
-            acc += tapSplatRt(splatTex, s, uv + d * 3.0f, uvClamp)
-                 + 0.55f * tapSplatRt(splatTex, s, uv + float2(-d.y, d.x) * 11.0f, uvClamp);
+            acc += tapSplatRt(splatTex, s, uv + d * 2.0f, uvClamp)
+                 + 0.45f * tapSplatRt(splatTex, s, uv + float2(-d.y, d.x) * 5.0f, uvClamp);
         }
-        if (acc.a < 0.90f) {
-            for (int k = 0; k < 6; ++k) {
-                float ang = 0.5236f + float(k) * 1.0472f;
-                acc += 0.38f * tapSplatRt(splatTex, s, uv + float2(cos(ang), sin(ang)) * texel * 28.0f, uvClamp);
-            }
-        }
-        if (acc.a < 0.05f) {
+        if (acc.a < 0.18f) {
             return c;
         }
         float3 fillLin = acc.rgb / acc.a;
-        float support = clamp(acc.a / 1.8f, 0.0f, 1.0f);
+        float support = clamp((acc.a - 0.18f) / 2.2f, 0.0f, 1.0f);
         return c + (1.0f - c.a) * float4(fillLin, 1.0f) * support;
     }
 
@@ -2264,36 +2263,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         bool holeFill = u.texelAndSharp.w > 0.5f;
         bool isFullMode = u.modeFlags.x > 0.5f;
 
-        float4 c = tapSplatRt(splatTex, linSamp, uv, u.uvClamp);
-
-        if (isFullMode) {
-            if (holeFill && c.a < 0.52f) {
-                c = fillFullHoleMtl(splatTex, linSamp, uv, texel, u.uvClamp, c);
-            }
-            float3 obsidian = float3(0.004f, 0.005f, 0.008f);
-            if (c.a <= 0.002f) {
-                return float4(encodeMetalOutputColor(obsidian, in.pos.xy, u.panoParams.z), 1.0f);
-            }
-            float3 lin0 = clamp(c.rgb / max(c.a, 1e-4f), 0.0f, 1.0f);
-            if (macroSharpen > 0.01f && c.a >= 0.85f) {
-                float4 cL = tapSplatRt(splatTex, linSamp, uv + float2(-texel.x,  0.0f), u.uvClamp);
-                float4 cR = tapSplatRt(splatTex, linSamp, uv + float2( texel.x,  0.0f), u.uvClamp);
-                float4 cU = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f, -texel.y), u.uvClamp);
-                float4 cD = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f,  texel.y), u.uvClamp);
-                lin0 = applyBulletCasMtl(lin0, cL, cR, cU, cD, macroSharpen);
-            }
-            float3 edrP3 = gradeLinearRec709ToDisplayP3Edr(
-                lin0,
-                u.edrParams.x,
-                u.edrParams.y,
-                u.edrParams.z,
-                u.hdrTuning
-            );
-            float3 outP3 = mix(obsidian, edrP3, clamp(c.a, 0.0f, 1.0f));
-            return float4(encodeMetalOutputColor(outP3, in.pos.xy, u.panoParams.z), 1.0f);
-        }
-
-        // Scene ("主体置入") mode: 360 spatial environment backdrop + grounded contact shadow + EDR subject
+        // Compute 360 spatial environment backdrop FIRST for BOTH `full` ("融入") and `scene` ("主体置入") modes
         float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
         float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
         float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
@@ -2342,7 +2312,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             backdropP3 = linearRec709ToDisplayP3(srgbToLinear(clamp(skySrgb, 0.0f, 1.0f)));
         }
 
-        // Grounded floor plane intersection: cinema stage floor + soft contact AO shadow + dark-cinema subtle ring
+        // Grounded floor plane intersection: cinema stage floor in both modes; contact AO shadow + ring in scene mode only
         float3 eyeW = u.eyeWorldAndFloor.xyz;
         float floorY = u.eyeWorldAndFloor.w;
         if (rayDirW.y < -1e-4f) {
@@ -2355,16 +2325,100 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     float3 stageSrgb = mix(float3(0.015f, 0.018f, 0.028f), float3(0.022f, 0.028f, 0.044f), clamp(distFade + 0.15f, 0.0f, 1.0f));
                     backdropP3 = linearRec709ToDisplayP3(srgbToLinear(stageSrgb));
                 }
-                float shadowR = max(u.anchorAndShadow.w, 0.25f);
-                float r = length(hitW.xz - u.anchorAndShadow.xz) / shadowR;
-                if (r < 1.8f) {
-                    float aoShadow = exp(-r * r * 3.6f) * mix(0.28f, 0.34f, daylight);
-                    float rd = (r - 0.72f) / 0.06f;
-                    float ring = exp(-(rd * rd)) * (1.0f - daylight) * 0.09f;
-                    backdropP3 *= (1.0f - clamp(aoShadow, 0.0f, 0.60f));
-                    backdropP3 += linearRec709ToDisplayP3(float3(0.145f, 0.505f, 0.945f)) * ring;
+                if (!isFullMode) {
+                    float shadowR = max(u.anchorAndShadow.w, 0.25f);
+                    float r = length(hitW.xz - u.anchorAndShadow.xz) / shadowR;
+                    if (r < 1.8f) {
+                        float aoShadow = exp(-r * r * 3.6f) * mix(0.28f, 0.34f, daylight);
+                        float rd = (r - 0.72f) / 0.06f;
+                        float ring = exp(-(rd * rd)) * (1.0f - daylight) * 0.09f;
+                        backdropP3 *= (1.0f - clamp(aoShadow, 0.0f, 0.60f));
+                        backdropP3 += linearRec709ToDisplayP3(float3(0.145f, 0.505f, 0.945f)) * ring;
+                    }
                 }
             }
+        }
+
+        float4 c = tapSplatRt(splatTex, linSamp, uv, u.uvClamp);
+
+        if (isFullMode) {
+            // True 3D World-Space VisionOS n=8 squircle portal clip & C3 quintic dissolve into the 360 spatial backdrop
+            float outerMask = 1.0f;
+            float rimGlow = 0.0f;
+            float topFactor = 0.5f;
+            bool hasPortalClip = (u.portalBounds.z > 0.01f && u.portalBounds.w > 0.01f);
+            if (hasPortalClip) {
+                float4 nearL = u.clipToAnchor * float4(ndc, -1.0f, 1.0f);
+                float4 farL  = u.clipToAnchor * float4(ndc,  1.0f, 1.0f);
+                float nw = max(abs(nearL.w), 1e-5f) * (nearL.w < 0.0f ? -1.0f : 1.0f);
+                float fw = max(abs(farL.w),  1e-5f) * (farL.w  < 0.0f ? -1.0f : 1.0f);
+                float3 roL = nearL.xyz / nw;
+                float3 rdL = (farL.xyz / fw) - roL;
+                float denom = abs(rdL.z) > 1e-5f ? rdL.z : -1e-5f;
+                float tHit = -roL.z / denom;
+                if (tHit <= 0.0f) {
+                    return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
+                }
+                float2 hitLocal = roL.xy + rdL.xy * tHit - u.portalBounds.xy;
+                float2 halfB = max(u.portalBounds.zw, float2(0.05f));
+                float2 n = abs(hitLocal) / halfB;
+                topFactor = clamp(hitLocal.y / halfB.y * 0.5f + 0.5f, 0.0f, 1.0f);
+                float2 n2 = n * n;
+                float2 n4 = n2 * n2;
+                float2 n8 = n4 * n4;
+                float sqR = sqrt(sqrt(sqrt(max(n8.x + n8.y, 1e-12f))));
+                if (sqR >= 1.0f) {
+                    return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
+                }
+                if (holeFill && c.a < 0.36f) {
+                    c = fillFullHoleMtl(splatTex, linSamp, uv, texel, u.uvClamp, c);
+                }
+                if (c.a <= 0.002f) {
+                    return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
+                }
+                float fSpan = clamp(u.panoParams.w, 0.06f, 0.22f);
+                float fRaw = clamp((1.0f - sqR) / fSpan, 0.0f, 1.0f);
+                float fC3 = fRaw * fRaw * fRaw * (fRaw * (fRaw * 6.0f - 15.0f) + 10.0f);
+                float densityGuard = mix(smoothstep(0.18f, 0.72f, c.a), 1.0f, smoothstep(0.28f, 0.78f, fRaw));
+                outerMask = fC3 * densityGuard;
+                if (outerMask <= 0.003f) {
+                    return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
+                }
+                rimGlow = smoothstep(0.05f, 0.44f, fRaw) * (1.0f - smoothstep(0.44f, 0.96f, fRaw));
+            } else {
+                if (holeFill && c.a < 0.36f) {
+                    c = fillFullHoleMtl(splatTex, linSamp, uv, texel, u.uvClamp, c);
+                }
+                if (c.a <= 0.002f) {
+                    return float4(encodeMetalOutputColor(backdropP3, in.pos.xy, u.panoParams.z), 1.0f);
+                }
+            }
+
+            float3 lin0 = clamp(c.rgb / max(c.a, 1e-4f), 0.0f, 1.0f);
+            if (macroSharpen > 0.01f && c.a >= 0.85f) {
+                float4 cL = tapSplatRt(splatTex, linSamp, uv + float2(-texel.x,  0.0f), u.uvClamp);
+                float4 cR = tapSplatRt(splatTex, linSamp, uv + float2( texel.x,  0.0f), u.uvClamp);
+                float4 cU = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f, -texel.y), u.uvClamp);
+                float4 cD = tapSplatRt(splatTex, linSamp, uv + float2( 0.0f,  texel.y), u.uvClamp);
+                lin0 = applyBulletCasMtl(lin0, cL, cR, cU, cD, macroSharpen);
+            }
+            float3 edrP3 = gradeLinearRec709ToDisplayP3Edr(
+                lin0,
+                u.edrParams.x,
+                u.edrParams.y,
+                u.edrParams.z,
+                u.hdrTuning
+            );
+            if (rimGlow > 0.002f) {
+                float3 darkMistP3 = linearRec709ToDisplayP3(srgbToLinear(float3(0.36f, 0.48f, 0.66f)));
+                float3 dayMistP3  = linearRec709ToDisplayP3(srgbToLinear(float3(0.86f, 0.91f, 0.96f)));
+                float3 mistP3 = mix(darkMistP3, dayMistP3, daylight);
+                float mistAmt = rimGlow * mix(0.12f, 0.18f, daylight) * (0.68f + 0.32f * topFactor);
+                edrP3 = mix(edrP3, max(edrP3, mistP3), mistAmt);
+            }
+            float compA = clamp(c.a * outerMask * clamp(u.edrParams.w, 0.0f, 1.0f), 0.0f, 1.0f);
+            float3 outP3 = mix(backdropP3, edrP3, compA);
+            return float4(encodeMetalOutputColor(outP3, in.pos.xy, u.panoParams.z), 1.0f);
         }
 
         // Micro-crack healer + fringe AA matching BULLET_EDGE_AA_FS
@@ -3121,9 +3175,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         activeSplatPlacementMode = placementMode
         activeSplatEnvId = envId
         splatFrameRendered = false
-        if placementMode != "full" {
-            ensurePanoTextureForEnv(envId)
-        }
+        ensurePanoTextureForEnv(envId)
         renderMode = .splat3dgs
         isActive = true
         isHidden = false
@@ -3171,8 +3223,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let capturedInitCamLocal = initCamLocal
         let capturedUsedRealCam = usedRealCamLocal
-        let needPanoName: String? = (placementMode != "full") ? SpzCodec.normalizeEnvSpec(envId).panoName : nil
-        let existingPanoKey = activePanoKey
+        let needPanoName: String? = SpzCodec.normalizeEnvSpec(envId).panoName
+        let existingPanoKey = (activePanoTex != nil) ? activePanoKey : ""
 
         splatLoadQueue.async { [weak self] in
             do {
@@ -3279,9 +3331,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatRtTex = nil
         splatRtW = 0
         splatRtH = 0
-        activePanoTex = nil
-        activePanoKey = ""
-        loadingPanoKey = ""
+        if !keepVideoActive {
+            activePanoTex = nil
+            activePanoKey = ""
+            loadingPanoKey = ""
+        }
         sortShared.reset()
         let scratch = sorterScratch
         splatSortQueue.async {
@@ -3564,9 +3618,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         frameDeltasMs.removeAll(keepingCapacity: true)
         droppedFrameCount = 0
         applyLayerPixelFormat(hdrRequested: hdrOutputEnabled)
-        if v2BulletMode == "scene" {
-            ensurePanoTextureForEnv(v2EnvId)
-        }
+        ensurePanoTextureForEnv(v2EnvId)
         emitPlayerStateIfNeeded(force: true)
     }
 
@@ -3654,9 +3706,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let bm = bulletMode {
             v2BulletMode = (bm == "scene") ? "scene" : "full"
             activeSplatPlacementMode = v2BulletMode
-            if v2BulletMode == "scene" {
-                ensurePanoTextureForEnv(v2EnvId)
-            }
+            ensurePanoTextureForEnv(v2EnvId)
         }
         if let he = hdrEnabled {
             hdrOutputEnabled = he
@@ -4784,6 +4834,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var clearHy: Float = 0.35
         var clearHz: Float = 0.20
         var shadowRadiusM: Float = 0.55 * bScale
+        var portalCx: Float = 0.0
+        var portalCy: Float = 0.0
+        var portalZCore: Float = 0.90
+        var subMaxDx: Float = 0.0
+        var subMaxDy: Float = 0.0
 
         if let sub = subDict, let centroidGl = parseVec3Any(sub["centroid_gl"]) {
             let rawH = max(0.20, floatParam(sub, "height_m", 0.88))
@@ -4803,6 +4858,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let cy: Float = (bMinCv != nil && bMaxCv != nil) ? (-0.5 * (bMinCv!.y + bMaxCv!.y)) : centroidGl.y
             let cz = (abs(centroidGl.z) > 1e-4) ? centroidGl.z : -0.53
             let zCore = max(0.20, abs(cz))
+            portalCx = cx
+            portalCy = cy
+            portalZCore = zCore
+            if let mn = bMinCv, let mx = bMaxCv {
+                subMaxDx = max(abs(mn.x), abs(mx.x))
+                subMaxDy = max(abs(mn.y), abs(mx.y))
+            }
 
             let frontHalfD: Float = (bMinCv != nil)
                 ? min(max(zCore - bMinCv!.z, 0.08), 0.65)
@@ -4841,6 +4903,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 ? 0.0
                 : (isOpenCv ? (-0.5 * (splatBoundsMin.y + splatBoundsMax.y)) : (0.5 * (splatBoundsMin.y + splatBoundsMax.y)))
             let czGl: Float = -zCore
+            portalCx = cxGl
+            portalCy = cyGl
+            portalZCore = zCore
             if isOpenCv {
                 splatLocalMat.columns.1.y = -1.0
                 splatLocalMat.columns.2.z = -1.0
@@ -4850,6 +4915,19 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             clearHx = max(0.08, min(1.20, sceneWinW * 0.45 * bScale))
             clearHy = max(0.10, min(1.20, sceneWinH * 0.45 * bScale))
             clearHz = max(0.08, min(0.60, zCore * 0.40 * effScale))
+        }
+
+        let momentWVal: Float = (activeMomentDict != nil) ? floatParam(activeMomentDict!, "width", 0.0) : 0.0
+        let momentHVal: Float = (activeMomentDict != nil) ? floatParam(activeMomentDict!, "height", 0.0) : 0.0
+        let momentW: Float = (momentWVal >= 64.0) ? momentWVal : max(64.0, srcW)
+        let momentH: Float = (momentHVal >= 64.0) ? momentHVal : max(64.0, srcH)
+        let fPxVal: Float = (activeMomentDict != nil) ? floatParam(activeMomentDict!, "f_px", 0.0) : 0.0
+        let fPx: Float = (fPxVal >= 100.0) ? fPxVal : max(momentW, momentH) * 0.95
+        let rawHalfW: Float = (0.5 * momentW / fPx) * portalZCore
+        let rawHalfH: Float = (0.5 * momentH / fPx) * portalZCore
+        if v2BulletMode == "full" {
+            clearHx = max(clearHx, min(1.20, rawHalfW * 0.92 * effScale))
+            clearHy = max(clearHy, min(1.20, rawHalfH * 0.92 * effScale))
         }
 
         var scaleMat = matrix_identity_float4x4
@@ -4873,8 +4951,40 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
         var splatRigid = simd_float4x4(qSplat)
         splatRigid.columns.3 = SIMD4<Float>(splatAnchorPos.x, splatAnchorPos.y, splatAnchorPos.z, 1.0)
-        let splatModel = splatRigid * scaleMat * splatLocalMat
+        let anchorWorldMat = splatRigid * scaleMat
+        let splatModel = anchorWorldMat * splatLocalMat
+
+        // Compute exact anchor-local VisionOS squircle portal bounds matching bulletTime3dgs.js (_updateFullPortalBounds)
+        let worldToAnchorP = simd_inverse(anchorWorldMat)
+        let camLocalP4 = worldToAnchorP * SIMD4<Float>(effHeadPos, 1.0)
+        let safeCzP = max(0.20, abs(camLocalP4.z))
+        let relYawDeg = (-atan2f(camLocalP4.x, safeCzP) * 180.0) / .pi
+        let relPitchDeg = (atan2f(camLocalP4.y, safeCzP) * 180.0) / .pi
+        let absYaw = abs(relYawDeg)
+        let absPitch = abs(relPitchDeg)
+        let macroFrac = min(max((sceneWinDistM - cushion.effDistM) / max(0.30, sceneWinDistM - 0.35), 0.0), 1.0)
+        let macroExpand = macroFrac * max(0.0, 1.0 - absYaw / 8.0) * 0.036
+        let yawInset = min(0.150, absYaw * 0.0090)
+        let yawVertInset = min(0.058, absYaw * 0.0044)
+        let pitchInset = min(0.088, absPitch * 0.0055)
+        let maxCleanHalfW = rawHalfW * min(0.985, 0.952 - yawInset + macroExpand)
+        let maxCleanHalfH = rawHalfH * min(0.985, 0.956 - pitchInset - yawVertInset + macroExpand)
+        let baseHalfW = rawHalfW * min(0.980, 0.940 - yawInset + macroExpand)
+        let baseHalfH = rawHalfH * min(0.980, 0.946 - pitchInset - yawVertInset + macroExpand)
+        let portalHalfW = max(0.12, min(maxCleanHalfW, max(baseHalfW, subMaxDx * 1.02)))
+        let portalHalfH = max(0.10, min(maxCleanHalfH, max(baseHalfH, subMaxDy * 1.02)))
+        let yawSign: Float = (relYawDeg > 0.0) ? 1.0 : ((relYawDeg < 0.0) ? -1.0 : 0.0)
+        let pitchSign: Float = (relPitchDeg > 0.0) ? 1.0 : ((relPitchDeg < 0.0) ? -1.0 : 0.0)
+        let yawCenterShiftX = -yawSign * min(0.068, absYaw * 0.0045) * rawHalfW
+        let pitchCenterShiftY = pitchSign * min(0.048, absPitch * 0.0034) * rawHalfH
+        let portalCenterX = -portalCx + yawCenterShiftX
+        let portalCenterY = -portalCy + pitchCenterShiftY
+
         out["splatModelMat"] = matArr(splatModel)
+        out["anchorWorldMat"] = matArr(anchorWorldMat)
+        out["portalCenterLocal"] = [NSNumber(value: portalCenterX), NSNumber(value: portalCenterY)]
+        out["portalHalfLocal"] = [NSNumber(value: portalHalfW), NSNumber(value: portalHalfH)]
+        out["portalFeatherFrac"] = NSNumber(value: Float(0.092))
         out["splatAnchorPos"] = [NSNumber(value: splatAnchorPos.x), NSNumber(value: splatAnchorPos.y), NSNumber(value: splatAnchorPos.z)]
         out["splatShadowRadiusM"] = NSNumber(value: shadowRadiusM)
 
@@ -5587,10 +5697,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             activeSplatEnvId = envStr
         }
         let envSpec = SpzCodec.normalizeEnvSpec(envStr)
-        if !isFullMode {
-            ensurePanoTextureForEnv(envStr)
-        }
-        let hasPano = !isFullMode && (envSpec.panoName != nil) && (activePanoKey == envSpec.panoName) && (activePanoTex != nil)
+        ensurePanoTextureForEnv(envStr)
+        let hasPano = (envSpec.panoName != nil) && (activePanoKey == envSpec.panoName) && (activePanoTex != nil)
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPano) : dummyPano
 
         let daylightMode = floatParam(state, "daylightMode", envSpec.defaultDaylight)
@@ -5599,6 +5707,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ?? parseVec3(state["anchorPos"])
             ?? SIMD3<Float>(splatModel.columns.3.x, splatModel.columns.3.y, splatModel.columns.3.z)
         let shadowRadiusM = floatParam(state, "splatShadowRadiusM", floatParam(state, "shadowRadiusM", 0.55))
+        let anchorWorldMat = parseMat4(state["anchorWorldMat"])
+            ?? parseMat4(state["splatAnchorWorldMat"])
+            ?? splatModel
+        let worldToAnchor = simd_inverse(anchorWorldMat)
+        let portalCenter = parseVec2(state["portalCenterLocal"]) ?? SIMD2<Float>(0.0, 0.0)
+        let portalHalf = parseVec2(state["portalHalfLocal"]) ?? SIMD2<Float>(0.0, 0.0)
+        let portalFeatherFrac = min(max(floatParam(state, "portalFeatherFrac", 0.092), 0.06), 0.22)
+        let portalBoundsVec = SIMD4<Float>(portalCenter.x, portalCenter.y, portalHalf.x, portalHalf.y)
 
         guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
@@ -5674,7 +5790,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             )
             let edrParams = SIMD4<Float>(liveHeadroom, splatSceneHi, splatSceneMid, splatOpacity)
             let anchorAndShadow = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
-            let panoParams = SIMD4<Float>(envSpec.uCenterOffset, envSpec.exposure, resolveBgraFlag, 0.0)
+            let panoParams = SIMD4<Float>(envSpec.uCenterOffset, envSpec.exposure, resolveBgraFlag, portalFeatherFrac)
 
             func encodeResolveEye(
                 viewMat: simd_float4x4,
@@ -5689,8 +5805,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc2.setViewport(MTLViewport(originX: Double(ox), originY: 0, width: Double(w), height: Double(h), znear: 0, zfar: 1))
                 enc2.setScissorRect(MTLScissorRect(x: ox, y: 0, width: w, height: h))
                 let vp = projMat * viewMat
+                let invVp = simd_inverse(vp)
                 var ru = SplatResolveUniforms(
-                    invViewProj: simd_inverse(vp),
+                    invViewProj: invVp,
+                    clipToAnchor: worldToAnchor * invVp,
                     uvRect: SIMD4<Float>(uOff, 0.0, uScale, 1.0),
                     uvClamp: SIMD4<Float>(uOff + halfTx, halfTy, uOff + uScale - halfTx, 1.0 - halfTy),
                     texelAndSharp: texelAndSharp,
@@ -5699,7 +5817,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     hdrTuning: hdrTuningVec,
                     eyeWorldAndFloor: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, floorY),
                     anchorAndShadow: anchorAndShadow,
-                    panoParams: panoParams
+                    panoParams: panoParams,
+                    portalBounds: portalBoundsVec
                 )
                 enc2.setFragmentBytes(&ru, length: MemoryLayout<SplatResolveUniforms>.stride, index: 0)
                 enc2.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -6147,6 +6266,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let b = dict[key] as? Bool { return b }
         if let n = dict[key] as? NSNumber { return n.boolValue }
         return fallback
+    }
+
+    private func parseVec2(_ raw: Any?) -> SIMD2<Float>? {
+        guard let arr = raw as? [NSNumber], arr.count >= 2 else { return nil }
+        return SIMD2<Float>(arr[0].floatValue, arr[1].floatValue)
     }
 
     private func parseVec3(_ raw: Any?) -> SIMD3<Float>? {
