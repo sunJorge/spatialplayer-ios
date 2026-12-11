@@ -2052,38 +2052,39 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         constant RoomBackdropUniforms& u [[buffer(0)]]
     ) {
         // u.panoParams: (portalEdgePolish, v2TightPortalFlag, usePortalStencilEff, 0)
-        // When usePortalStencilEff > 0.5, clear depth to 1.0 strictly inside the Apple Vision portal aperture
-        // so 3D room shell walls/floors/furniture behind the floating window NEVER clip deep L0/L1 portal video!
-        if (u.panoParams.z <= 0.5f) {
-            discard_fragment();
-        }
-        float3 eyeW = u.eyeWorldAndFloor.xyz;
-        float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
-        if (rayOrigin.z <= 0.002f) {
-            discard_fragment();
-        }
-        float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
-        float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
-        float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
-        float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
-        float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
-        float3 rayDirW = normalize(farW - nearW);
-        float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
-        if (rayDirL.z >= -1e-4f) {
-            discard_fragment();
-        }
-        float tHit = -rayOrigin.z / rayDirL.z;
-        if (tHit <= 0.0f || tHit >= 48.0f) {
-            discard_fragment();
-        }
-        float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
-        float feather = max(u.portalParams.w, 0.010f);
-        float padM = (u.panoParams.y > 0.5f) ? 0.0f : max(0.035f, feather + 0.014f);
-        float2 expHalf = u.portalParams.xy + float2(padM + 0.004f);
-        float sdRect = sdRoundedBox(winPlaneXy, expHalf, u.portalParams.z + ((u.panoParams.y > 0.5f) ? 0.004f : 0.019f));
-        float sd = u.panoParams.x > 0.5f ? mix(sdRect, sdSquirclePortalMtl(winPlaneXy, expHalf), 0.65f) : sdRect;
-        if (sd > 0.0f) {
-            discard_fragment();
+        // Exact 1:1 parity with WebGL2 Pass B+C + `else if (!bgRemoved) r.clear(false, true, false)`:
+        // - When usePortalStencilEff <= 0.5 (immersiveTheater / dissolved glass / non-stencil framed mode)
+        //   or viewer stepped through the glass plane (rayOrigin.z <= 0.002), clear full-screen depth to 1.0
+        //   (colorWriteMask = []) so 3D room shell floors/walls never chop across deep L0/L1 spatial video!
+        // - When usePortalStencilEff > 0.5, clear depth strictly inside the Apple Vision portal aperture.
+        if (u.panoParams.z > 0.5f) {
+            float3 eyeW = u.eyeWorldAndFloor.xyz;
+            float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
+            if (rayOrigin.z > 0.002f) {
+                float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
+                float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
+                float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
+                float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
+                float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
+                float3 rayDirW = normalize(farW - nearW);
+                float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
+                if (rayDirL.z >= -1e-4f) {
+                    discard_fragment();
+                }
+                float tHit = -rayOrigin.z / rayDirL.z;
+                if (tHit <= 0.0f || tHit >= 48.0f) {
+                    discard_fragment();
+                }
+                float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
+                float feather = max(u.portalParams.w, 0.010f);
+                float padM = (u.panoParams.y > 0.5f) ? 0.0f : max(0.035f, feather + 0.014f);
+                float2 expHalf = u.portalParams.xy + float2(padM + 0.004f);
+                float sdRect = sdRoundedBox(winPlaneXy, expHalf, u.portalParams.z + ((u.panoParams.y > 0.5f) ? 0.004f : 0.019f));
+                float sd = u.panoParams.x > 0.5f ? mix(sdRect, sdSquirclePortalMtl(winPlaneXy, expHalf), 0.65f) : sdRect;
+                if (sd > 0.0f) {
+                    discard_fragment();
+                }
+            }
         }
         return float4(0.0f);
     }
@@ -7344,11 +7345,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
 
-            // 2.8. Apple Vision Spatial Portal Depth-Clear (1:1 parity with WebGL2 Pass B+C!):
-            // In framed portal mode (`!videoBgRemoved && usePortalStencilEff`), reset depth to 1.0 strictly inside the
-            // rounded-rect/squircle portal aperture (without touching RGB color) so 3D room shell walls/floors/furniture
-            // behind the floating window NEVER cut across deep L0/L1 spatial video layers!
-            if !videoBgRemoved && use3dRoomShell && usePortalStencilEff,
+            // 2.8. Apple Vision Spatial Portal Depth-Clear (1:1 parity with WebGL2 Pass B+C & `!bgRemoved` clear!):
+            // In framed/immersive video mode (`!videoBgRemoved`), reset depth to 1.0 inside the portal aperture
+            // (when `usePortalStencilEff`) or across the full frame (when glass is dissolved / passed through)
+            // without touching RGB color, so 3D room shell walls/floors/furniture never chop across deep L0/L1 video!
+            // Strictly skipped in `videoBgRemoved` mode so 3D cutout subjects depth-test against room walls & furniture.
+            if !videoBgRemoved && use3dRoomShell,
                let pdcPipe = activePortalDepthClearPipe,
                let dsAlwaysW = depthStateAlwaysWrite {
                 var pdcu = RoomBackdropUniforms(
