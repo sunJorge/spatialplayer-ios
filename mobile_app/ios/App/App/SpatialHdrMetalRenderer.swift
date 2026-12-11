@@ -824,6 +824,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var extraFlags: SIMD4<Float>     // (isFullRange, isBgra8Out, renderDither, v2TightPortal)
         var obliqueParams: SIMD4<Float>  // (absCosTheta, videoBgRemoved, 0, 0)
         var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
+        var clipHarmonyParams: SIMD4<Float> // (exposureGain, shadowLift, satScale, strength)
     }
 
     private struct RoomShellUniforms {
@@ -983,6 +984,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 extraFlags;
         float4 obliqueParams;
         float4 roomAmbientTint;
+        float4 clipHarmonyParams;
     };
 
     struct RoomShellVertex {
@@ -1648,12 +1650,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float sceneHiIn,
         float sceneMidIn,
         float4 hdrTuning,
-        float4 roomAmbientTint
+        float4 roomAmbientTint,
+        float4 clipHarmonyParams
     ) {
         float roomStrength = clamp(roomAmbientTint.w, 0.0f, 0.55f);
         float3 roomTint = (roomStrength > 0.001f)
             ? mix(float3(1.0f), clamp(roomAmbientTint.xyz, float3(0.84f), float3(1.18f)), roomStrength)
             : float3(1.0f);
+        float hStr = clamp(clipHarmonyParams.w, 0.0f, 1.0f);
+        float hExp = (hStr > 0.001f) ? mix(1.0f, clamp(clipHarmonyParams.x, 0.80f, 1.25f), hStr * 0.75f) : 1.0f;
+        float hShLift = (hStr > 0.001f) ? (clamp(clipHarmonyParams.y, 0.0f, 0.03f) * hStr) : 0.0f;
+        float hSat = (hStr > 0.001f) ? mix(1.0f, clamp(clipHarmonyParams.z, 0.84f, 1.15f), hStr) : 1.0f;
         float3 linP3;
         if (isHlgBt2020) {
             float3 c = clamp(rgb, 0.0f, 1.0f);
@@ -1674,9 +1681,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 -0.06529745f * lin2020.r + 1.07578792f * lin2020.g - 0.01049047f * lin2020.b,
                  0.00282179f * lin2020.r - 0.01959849f * lin2020.g + 1.01677671f * lin2020.b
             ));
-            linP3 *= roomTint;
+            linP3 *= roomTint * hExp;
         } else {
-            float3 lin7 = srgbToLinear(rgb) * roomTint;
+            float3 lin7 = srgbToLinear(rgb) * roomTint * hExp;
+            if (hStr > 0.001f) {
+                float y7 = dot(max(lin7, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+                lin7 = float3(y7) + (lin7 - float3(y7)) * hSat;
+                if (hShLift > 0.0001f) {
+                    float shW = smoothstep(0.0002f, 0.004f, y7) * (1.0f - smoothstep(0.0f, 0.25f, y7));
+                    lin7 += roomTint * (hShLift * shW);
+                }
+            }
             linP3 = linearRec709ToDisplayP3(lin7);
         }
         return gradeLinearDisplayP3Edr(linP3, edrPeak, sceneHiIn, sceneMidIn, hdrTuning, isHlgBt2020);
@@ -1920,7 +1935,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float3 rtB = sampleVideoRgb(yTex, uvTex, linSamp, glToMetalUv(rtUvB), isHlg, is10Bit, isFullRange);
             rgb = mix(rgb, 0.5f * (rtA + rtB), fringeRgbAaW);
         }
-        float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning, u.roomAmbientTint);
+        float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning, u.roomAmbientTint, u.clipHarmonyParams);
         float3 encodedP3 = encodeMetalOutputColor(linP3Edr, in.position.xy, u.extraFlags.y);
         float outA = alpha * winMask * clamp(u.portalFlags.w, 0.0f, 1.0f);
         return float4(encodedP3 * outA, outA);
@@ -2039,34 +2054,36 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         // u.panoParams: (portalEdgePolish, v2TightPortalFlag, usePortalStencilEff, 0)
         // When usePortalStencilEff > 0.5, clear depth to 1.0 strictly inside the Apple Vision portal aperture
         // so 3D room shell walls/floors/furniture behind the floating window NEVER clip deep L0/L1 portal video!
-        if (u.panoParams.z > 0.5f) {
-            float3 eyeW = u.eyeWorldAndFloor.xyz;
-            float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
-            if (rayOrigin.z > 0.002f) {
-                float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
-                float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
-                float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
-                float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
-                float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
-                float3 rayDirW = normalize(farW - nearW);
-                float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
-                if (rayDirL.z >= -1e-4f) {
-                    discard_fragment();
-                }
-                float tHit = -rayOrigin.z / rayDirL.z;
-                if (tHit <= 0.0f || tHit >= 48.0f) {
-                    discard_fragment();
-                }
-                float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
-                float feather = max(u.portalParams.w, 0.010f);
-                float padM = (u.panoParams.y > 0.5f) ? 0.0f : max(0.035f, feather + 0.014f);
-                float2 expHalf = u.portalParams.xy + float2(padM + 0.004f);
-                float sdRect = sdRoundedBox(winPlaneXy, expHalf, u.portalParams.z + ((u.panoParams.y > 0.5f) ? 0.004f : 0.019f));
-                float sd = u.panoParams.x > 0.5f ? mix(sdRect, sdSquirclePortalMtl(winPlaneXy, expHalf), 0.65f) : sdRect;
-                if (sd > 0.0f) {
-                    discard_fragment();
-                }
-            }
+        if (u.panoParams.z <= 0.5f) {
+            discard_fragment();
+        }
+        float3 eyeW = u.eyeWorldAndFloor.xyz;
+        float3 rayOrigin = (u.winInvMat * float4(eyeW, 1.0f)).xyz;
+        if (rayOrigin.z <= 0.002f) {
+            discard_fragment();
+        }
+        float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
+        float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
+        float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
+        float3 nearW = nearH.xyz / (abs(nearH.w) > 1e-6f ? nearH.w : 1e-6f);
+        float3 farW  = farH.xyz  / (abs(farH.w)  > 1e-6f ? farH.w  : 1e-6f);
+        float3 rayDirW = normalize(farW - nearW);
+        float3 rayDirL = normalize((u.winInvMat * float4(rayDirW, 0.0f)).xyz);
+        if (rayDirL.z >= -1e-4f) {
+            discard_fragment();
+        }
+        float tHit = -rayOrigin.z / rayDirL.z;
+        if (tHit <= 0.0f || tHit >= 48.0f) {
+            discard_fragment();
+        }
+        float2 winPlaneXy = rayOrigin.xy + rayDirL.xy * tHit;
+        float feather = max(u.portalParams.w, 0.010f);
+        float padM = (u.panoParams.y > 0.5f) ? 0.0f : max(0.035f, feather + 0.014f);
+        float2 expHalf = u.portalParams.xy + float2(padM + 0.004f);
+        float sdRect = sdRoundedBox(winPlaneXy, expHalf, u.portalParams.z + ((u.panoParams.y > 0.5f) ? 0.004f : 0.019f));
+        float sd = u.panoParams.x > 0.5f ? mix(sdRect, sdSquirclePortalMtl(winPlaneXy, expHalf), 0.65f) : sdRect;
+        if (sd > 0.0f) {
+            discard_fragment();
         }
         return float4(0.0f);
     }
@@ -2769,9 +2786,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if (macroSharpen > 0.01f && c.a >= 0.85f) {
             lin0 = applyBulletCasMtl(lin0, nL, nR, nU, nD, macroSharpen);
         }
-        float sceneRoomStrength = clamp(u.roomAmbientTint.w, 0.0f, 0.25f);
+        float sceneRoomStrength = clamp(u.roomAmbientTint.w, 0.0f, 0.55f);
         if (sceneRoomStrength > 0.001f) {
-            lin0 *= mix(float3(1.0f), clamp(u.roomAmbientTint.xyz, float3(0.90f), float3(1.10f)), sceneRoomStrength);
+            lin0 *= mix(float3(1.0f), clamp(u.roomAmbientTint.xyz, float3(0.84f), float3(1.18f)), sceneRoomStrength);
         }
         float3 edrSubject = gradeLinearRec709ToDisplayP3Edr(
             lin0,
@@ -3634,6 +3651,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2WindowScale: Float = 1.00
     private var v2WindowDistOverride: Float? = nil
     private var v2WindowScaleOverride: Float? = nil
+    private var v2SmartPhysicalHeightM: Float? = nil
+    private var v2SmartDistM: Float? = nil
+    private var v2SmartBaseYOffsetM: Float? = nil
+    private var v2SmartHarmonyTint: SIMD3<Float>? = nil
+    private var v2SmartHarmonyParams: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
     private var v2FovDeg: Float = 92.0
     private var v2LockHalfScreen: Bool = false
     private var v2ImmersiveTheater: Bool = false
@@ -4805,7 +4827,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     public func onNativeTrackingReset(reason: String, mode: String) {
-        poseFusion.reset(reason: reason, mode: mode, isolateEval: false)
+        let shouldPreserve = (reason == "recenter" || reason == "sensor_on" || reason == "enter_vr" || reason == "orientation" || reason == "posture")
+        poseFusion.reset(reason: reason, mode: mode, isolateEval: false, preserveManualOffset: shouldPreserve)
         gazeZoneIdx = -1
         gazeDwellStartSec = 0.0
         gazeFiredForZone = false
@@ -4852,6 +4875,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if clipChanged {
             v2WindowDistOverride = nil
             v2WindowScaleOverride = nil
+            v2SmartPhysicalHeightM = nil
+            v2SmartDistM = nil
+            v2SmartBaseYOffsetM = nil
+            v2SmartHarmonyTint = nil
+            v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -4924,6 +4952,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if clipChanged {
             v2WindowDistOverride = nil
             v2WindowScaleOverride = nil
+            v2SmartPhysicalHeightM = nil
+            v2SmartDistM = nil
+            v2SmartBaseYOffsetM = nil
+            v2SmartHarmonyTint = nil
+            v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -4963,6 +4996,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if clipChanged {
             v2WindowDistOverride = nil
             v2WindowScaleOverride = nil
+            v2SmartPhysicalHeightM = nil
+            v2SmartDistM = nil
+            v2SmartBaseYOffsetM = nil
+            v2SmartHarmonyTint = nil
+            v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -4995,6 +5033,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         frameLock: Bool?,
         windowDistM: Float? = nil,
         windowScale: Float? = nil,
+        windowDistExplicit: Bool? = nil,
+        windowScaleExplicit: Bool? = nil,
+        smartSceneMatch: [String: Any]? = nil,
         fovDeg: Float? = nil,
         lockHalfScreen: Bool? = nil,
         immersiveTheater: Bool? = nil,
@@ -5086,12 +5127,48 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let wd = windowDistM, wd.isFinite {
             let clamped = min(max(wd, 0.65), 2.50)
             v2WindowDistM = clamped
-            v2WindowDistOverride = clamped
+            v2WindowDistOverride = (windowDistExplicit == false) ? nil : clamped
         }
         if let ws = windowScale, ws.isFinite {
-            let clamped = min(max(ws, 0.60), 2.00)
+            let clamped = min(max(ws, 0.45), 2.00)
             v2WindowScale = clamped
-            v2WindowScaleOverride = clamped
+            v2WindowScaleOverride = (windowScaleExplicit == false) ? nil : clamped
+        }
+        if let sm = smartSceneMatch {
+            if let ph = SpatialHdrMetalView.numericFloat(sm["physicalHeightM"]), ph.isFinite && ph > 0.25 {
+                v2SmartPhysicalHeightM = min(max(ph, 0.45), 2.20)
+            } else {
+                v2SmartPhysicalHeightM = nil
+            }
+            if let sd = SpatialHdrMetalView.numericFloat(sm["smartDistM"]), sd.isFinite && sd > 0.60 {
+                v2SmartDistM = min(max(sd, 0.80), 2.40)
+            } else {
+                v2SmartDistM = nil
+            }
+            if let by = SpatialHdrMetalView.numericFloat(sm["baseYOffsetM"]), by.isFinite {
+                v2SmartBaseYOffsetM = min(max(by, -0.75), 0.35)
+            } else {
+                v2SmartBaseYOffsetM = nil
+            }
+            if let lh = sm["lightingHarmony"] as? [String: Any] {
+                if let arr = lh["tintRgb"] as? [NSNumber], arr.count >= 3 {
+                    v2SmartHarmonyTint = SIMD3<Float>(
+                        min(max(arr[0].floatValue, 0.84), 1.18),
+                        min(max(arr[1].floatValue, 0.84), 1.18),
+                        min(max(arr[2].floatValue, 0.84), 1.18)
+                    )
+                } else {
+                    v2SmartHarmonyTint = nil
+                }
+                let expG = min(max(floatParam(lh, "exposureGain", 1.0), 0.80), 1.25)
+                let shL = min(max(floatParam(lh, "shadowLift", 0.0), 0.0), 0.03)
+                let satS = min(max(floatParam(lh, "satScale", 1.0), 0.84), 1.15)
+                let strH = min(max(floatParam(lh, "strength", 0.0), 0.0), 1.0)
+                v2SmartHarmonyParams = SIMD4<Float>(expG, shL, satS, strH)
+            } else {
+                v2SmartHarmonyTint = nil
+                v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+            }
         }
         if let fd = fovDeg, fd.isFinite {
             v2FovDeg = min(max(fd, 74.0), 110.0)
@@ -5301,7 +5378,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let pm = postureMode {
             v2PostureMode = NativePoseFusionEngine.normalizePostureMode(pm)
         }
-        let defaultPreserve = !isolateEval && (reason == "recenter" || reason == "sensor_on" || reason == "orientation")
+        let defaultPreserve = !isolateEval && (reason == "recenter" || reason == "sensor_on" || reason == "enter_vr" || reason == "orientation" || reason == "posture")
         let shouldPreserve = preserveManualOffset ?? defaultPreserve
         poseFusion.reset(
             reason: reason,
@@ -5853,25 +5930,42 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
+    private func currentManifestEntryForEnv(_ canonicalEnvId: String) -> RoomManifestEntry? {
+        roomAssetLock.lock()
+        let entry = parsedRoomManifest[canonicalEnvId]
+        roomAssetLock.unlock()
+        return entry ?? SpzCodec.defaultRoomManifestEntries()[canonicalEnvId]
+    }
+
     private static func smartClipSceneHarmonyTint(
         envSpec: SplatEnvSpec,
         spatialMeta: [String: Any],
-        isCutout: Bool
+        isCutout: Bool,
+        manifestEntry: RoomManifestEntry? = nil,
+        overrideTint: SIMD3<Float>? = nil
     ) -> SIMD4<Float> {
         let base = roomAmbientTintForEnv(envSpec, isCutout: isCutout)
         guard envSpec.isRoomShellEnv else { return base }
+        if let ot = overrideTint {
+            let effStr: Float = isCutout ? 0.42 : 0.24
+            return SIMD4<Float>(ot.x, ot.y, ot.z, effStr)
+        }
         let roomAmb: SIMD3<Float>
-        switch envSpec.canonicalId {
-        case "cozy_pink_bedroom":
-            roomAmb = SIMD3<Float>(1.2015, 0.9934, 0.8051)
-        case "seaside_villa_suite":
-            roomAmb = SIMD3<Float>(1.1728, 1.0050, 0.8222)
-        case "alpine_terrace":
-            roomAmb = SIMD3<Float>(0.8155, 1.0456, 1.1389)
-        case "sky_lounge":
-            roomAmb = SIMD3<Float>(0.8126, 0.9051, 1.2500)
-        default:
-            roomAmb = SIMD3<Float>(base.x, base.y, base.z)
+        if let ma = manifestEntry?.ambientRgb {
+            roomAmb = ma
+        } else {
+            switch envSpec.canonicalId {
+            case "cozy_pink_bedroom":
+                roomAmb = SIMD3<Float>(1.2015, 0.9934, 0.8051)
+            case "seaside_villa_suite":
+                roomAmb = SIMD3<Float>(1.1728, 1.0050, 0.8222)
+            case "alpine_terrace":
+                roomAmb = SIMD3<Float>(0.8155, 1.0456, 1.1389)
+            case "sky_lounge":
+                roomAmb = SIMD3<Float>(0.8126, 0.9051, 1.2500)
+            default:
+                roomAmb = SIMD3<Float>(base.x, base.y, base.z)
+            }
         }
         var clipTint = SIMD3<Float>(1.0, 1.0, 1.0)
         if let sl = spatialMeta["scene_lighting"] as? [String: Any],
@@ -5897,20 +5991,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private static func computeRoomShellComfortOffset(
         eyeW: SIMD3<Float>,
         canonicalEnvId: String,
-        floorY: Float
+        floorY: Float,
+        manifestEntry: RoomManifestEntry? = nil
     ) -> SIMD3<Float> {
         let safeR: Float
         let ceilY: Float
-        switch canonicalEnvId {
-        case "cozy_pink_bedroom":
-            safeR = 0.628
-            ceilY = 1.351
-        case "seaside_villa_suite":
-            safeR = 0.716
-            ceilY = 1.368
-        default:
-            safeR = 1.35
-            ceilY = 3.50
+        if let me = manifestEntry, me.safeWalkRadiusM > 0.30 && me.ceilY > floorY + 1.0 {
+            safeR = me.safeWalkRadiusM
+            ceilY = me.ceilY
+        } else {
+            switch canonicalEnvId {
+            case "cozy_pink_bedroom":
+                safeR = 0.628
+                ceilY = 1.351
+            case "seaside_villa_suite":
+                safeR = 0.716
+                ceilY = 1.368
+            default:
+                safeR = 1.35
+                ceilY = 3.50
+            }
         }
         let rFree = min(0.36, safeR * 0.55)
         let rCap = max(0.14, safeR * 0.85 - rFree)
@@ -5949,7 +6049,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomFloorY: Float = -1.35,
         videoBgRemoved: Bool = false,
         placementPitchDeg: Float = 0.0,
-        placementRollDeg: Float = 0.0
+        placementRollDeg: Float = 0.0,
+        smartPhysicalHeightM: Float? = nil,
+        smartDistM: Float? = nil,
+        smartBaseYOffsetM: Float? = nil,
+        isIndoorRoom: Bool = false,
+        frontWallDistM: Float? = nil
     ) -> (winDistM: Float, winW: Float, winH: Float, winHalfW: Float, winHalfH: Float, baseYOffsetM: Float) {
         let winDict = spatialMeta["window"] as? [String: Any] ?? [:]
         let vwDict = spatialMeta["vision_window"] as? [String: Any] ?? [:]
@@ -6037,13 +6142,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? min(max(rsoRefDistRaw, 1.05), 2.00)
             : ((metaBaseDistRaw.isFinite && metaBaseDistRaw > 0.0) ? min(max(metaBaseDistRaw, 0.85), 2.00) : 1.40)
 
+        let isUprightPlacement = abs(placementPitchDeg) <= 12.0 && abs(placementRollDeg) <= 12.0
+        var effWinDistM = winDistM
+        if isIndoorRoom && !immersiveTheater && winDistOverride == nil, let sd = smartDistM, sd.isFinite && sd > 0.65 {
+            let maxInside = (frontWallDistM != nil && frontWallDistM! > 0.85) ? (frontWallDistM! - 0.18) : sd
+            if effWinDistM > maxInside {
+                effWinDistM = min(max(sd, 0.80), 2.40)
+            }
+        }
+        var effBaseYOffsetM = baseYOffsetM
+        if isRealRoom && !immersiveTheater && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
+            effBaseYOffsetM = min(max(sby, -0.75), 0.35)
+        }
+
         let winW: Float
         let winH: Float
         if isRealRoom && !immersiveTheater {
             // Depth-invariant physical world height (meters) matched to real room architecture & furniture!
             // Moving winDistM / offsetZ farther away obeys true perspective instead of inflating into giants.
             let basePhysH: Float
-            if targetFrameHRaw.isFinite && targetFrameHRaw > 0.35 {
+            if let sph = smartPhysicalHeightM, sph.isFinite && sph > 0.35 {
+                basePhysH = sph
+            } else if targetFrameHRaw.isFinite && targetFrameHRaw > 0.35 {
                 basePhysH = targetFrameHRaw
             } else if framingKind == "portrait_closeup" {
                 basePhysH = 0.86
@@ -6054,10 +6174,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else {
                 basePhysH = aspect >= 1.0 ? 1.12 : 1.32
             }
-            var clampedH = min(max(basePhysH, 0.68), 1.75) * scale
+            var clampedH = min(max(basePhysH, 0.68), 1.85) * scale
             var clampedW = clampedH * aspect
-            if clampedW > 2.15 {
-                clampedW = 2.15
+            if clampedW > 2.35 {
+                clampedW = 2.35
                 clampedH = clampedW / aspect
             }
             winH = min(max(clampedH, 0.32), 2.40)
@@ -6068,11 +6188,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
             winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
         } else {
-            let longEdgeM = 2.0 * winDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
+            let longEdgeM = 2.0 * effWinDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
             winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
             winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
         }
-        return (winDistM, winW, winH, winW * 0.5, winH * 0.5, baseYOffsetM)
+        return (effWinDistM, winW, winH, winW * 0.5, winH * 0.5, effBaseYOffsetM)
     }
 
     private static func computeMonoWideFovTanY(
@@ -6232,6 +6352,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let decode12Bit = boolParam(v2SpatialMeta, "decode_12bit", boolParam(v2SpatialMeta, "decode12Bit", true))
 
         let envSpec = resolveEnvSpec(v2EnvId)
+        let manifestEntry = currentManifestEntryForEnv(envSpec.canonicalId)
+        let isIndoorRoom = envSpec.isRoomShellEnv && !(manifestEntry?.isOutdoor ?? (envSpec.canonicalId == "alpine_terrace" || envSpec.canonicalId == "sky_lounge"))
         let effectiveRoomFloorY: Float = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
         let videoBgRemovedEarly = (!is3dgs) && v2VideoBgRemoved
         let winMetrics = SpatialHdrMetalView.computeWindowWorldMetrics(
@@ -6245,7 +6367,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomFloorY: effectiveRoomFloorY,
             videoBgRemoved: videoBgRemovedEarly,
             placementPitchDeg: v2PlacementPitchDeg,
-            placementRollDeg: v2PlacementRollDeg
+            placementRollDeg: v2PlacementRollDeg,
+            smartPhysicalHeightM: v2SmartPhysicalHeightM,
+            smartDistM: v2SmartDistM,
+            smartBaseYOffsetM: v2SmartBaseYOffsetM,
+            isIndoorRoom: isIndoorRoom,
+            frontWallDistM: manifestEntry?.frontWallDistM
         )
         let winDistM = winMetrics.winDistM
         let winHalfW = winMetrics.winHalfW
@@ -6416,7 +6543,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let zNearRaw = posFloat(boxDict, "z_near_m", zFgRef * 0.88)
         let zNearPortal = min(zFgRef, max(0.15, zNearRaw))
         let zWinMeta = posFloat(winDict, "z_win_m", zFgRef)
-        let zPortalVal = max(0.15, min(max(zNearPortal * 0.92, zNearPortal - 0.10), max(zFgRef * 0.84, zFgRef - 0.17), zWinMeta))
+        let zPortalVal: Float = videoBgRemovedEarly
+            ? max(0.15, zFgRef)
+            : max(0.15, min(max(zNearPortal * 0.92, zNearPortal - 0.10), max(zFgRef * 0.84, zFgRef - 0.17), zWinMeta))
         let cropX0 = floatParam(winDict, "crop_x0", 0.0)
         let cropY0 = floatParam(winDict, "crop_y0", 0.0)
         let cropX1Raw = floatParam(winDict, "crop_x1", srcW)
@@ -6562,7 +6691,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomFloorY: effectiveRoomFloorY,
             videoBgRemoved: (v2BulletMode == "scene"),
             placementPitchDeg: v2PlacementPitchDeg,
-            placementRollDeg: v2PlacementRollDeg
+            placementRollDeg: v2PlacementRollDeg,
+            smartPhysicalHeightM: v2SmartPhysicalHeightM,
+            smartDistM: v2SmartDistM,
+            smartBaseYOffsetM: v2SmartBaseYOffsetM,
+            isIndoorRoom: isIndoorRoom,
+            frontWallDistM: manifestEntry?.frontWallDistM
         )
         let sceneWinDistM = min(max(humanMetrics.winDistM, 0.90), 1.80)
         let sceneWinW = humanMetrics.winW
@@ -7028,11 +7162,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? internalReliefAtten
             : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
         let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, 0.0, 0.0)
+        let activeManifestEntry = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
             spatialMeta: v2SpatialMeta,
-            isCutout: videoBgRemoved
+            isCutout: videoBgRemoved,
+            manifestEntry: activeManifestEntry,
+            overrideTint: envSpec.isRoomShellEnv ? v2SmartHarmonyTint : nil
         )
+        let clipHarmonyParamsVec: SIMD4<Float> = envSpec.isRoomShellEnv
+            ? v2SmartHarmonyParams
+            : SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
 
         // HDR Unified Room <-> Video Lighting, Dynamic Range & Color Harmony (Native Apple XDR EDR)
         let hdrActiveNow = isHdrActiveNow()
@@ -7086,25 +7226,30 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 ? SpatialHdrMetalView.computeRoomShellComfortOffset(
                     eyeW: eyeW,
                     canonicalEnvId: envSpec.canonicalId,
-                    floorY: roomFloorY
+                    floorY: roomFloorY,
+                    manifestEntry: activeManifestEntry
                 )
                 : .zero
-            let vpShell = use3dRoomShell ? (vp * SpatialHdrMetalView.shellTranslationMatrix(shellOff)) : vp
+            let shellTrans = use3dRoomShell ? SpatialHdrMetalView.shellTranslationMatrix(shellOff) : matrix_identity_float4x4
+            let vpShell = use3dRoomShell ? (vp * shellTrans) : vp
+            let winInvShell = use3dRoomShell ? (winInv * shellTrans) : winInv
             let eyeRel = eyeW - shellOff
+            let winCenterShell = winCenterWorld - shellOff
+            let roomWinCenterAndBounceShell = SIMD4<Float>(winCenterShell.x, winCenterShell.y, winCenterShell.z, bounceStrengthEff)
 
             // 1. True 6DoF Depth-Displaced 3D Room Shell (depthWrite = true) OR non-room Cinema/Void backdrop
             if use3dRoomShell, let sPipe = activeShellPipe, let pTex = boundPanoTex,
                let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
                 var rsu = RoomShellUniforms(
                     viewProj: vpShell,
-                    winInvMat: winInv,
+                    winInvMat: winInvShell,
                     portalParams: SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM),
                     eyeWorldAndFloor: SIMD4<Float>(eyeRel.x, eyeRel.y, eyeRel.z, roomFloorY),
                     modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, preDistortBgraFlag),
                     panoParams: SIMD4<Float>(roomExposure, usePortalStencilEff ? 1.0 : 0.0, boxFrameBoostEff, 0.0),
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
-                    winCenterAndBounce: roomWinCenterAndBounce
+                    winCenterAndBounce: roomWinCenterAndBounceShell
                 )
                 enc.setRenderPipelineState(sPipe)
                 enc.setDepthStencilState(dsWrite)
@@ -7164,7 +7309,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         dsRead: dsRead,
                         vp: vp,
                         centerX: winCenterWorld.x,
-                        floorY: roomFloorY + 0.006,
+                        floorY: roomFloorY + shellOff.y + 0.006,
                         centerZ: winCenterWorld.z,
                         radiusX: subShadowR,
                         radiusZ: subShadowR * 0.78,
@@ -7193,18 +7338,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     isBgra8Out: preDistortBgraFlag,
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
-                    winCenterAndBounce: roomWinCenterAndBounce
+                    winCenterAndBounce: roomWinCenterAndBounceShell
                 )
             }
 
             let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
 
             // 2.8. Apple Vision Spatial Portal Depth-Clear (1:1 parity with WebGL2 Pass B+C!):
-            // In framed portal mode (`!videoBgRemoved`), reset depth to 1.0 strictly inside the rounded-rect/squircle
-            // portal aperture (without touching RGB color) so 3D room shell walls/floors/furniture behind the floating
-            // window NEVER cut across deep L0/L1 spatial video layers! Skipped in `videoBgRemoved` mode so cutout
-            // subjects hardware depth-test naturally against room walls & 3D furniture.
-            if !videoBgRemoved && use3dRoomShell,
+            // In framed portal mode (`!videoBgRemoved && usePortalStencilEff`), reset depth to 1.0 strictly inside the
+            // rounded-rect/squircle portal aperture (without touching RGB color) so 3D room shell walls/floors/furniture
+            // behind the floating window NEVER cut across deep L0/L1 spatial video layers!
+            if !videoBgRemoved && use3dRoomShell && usePortalStencilEff,
                let pdcPipe = activePortalDepthClearPipe,
                let dsAlwaysW = depthStateAlwaysWrite {
                 var pdcu = RoomBackdropUniforms(
@@ -7264,7 +7408,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     portalFlags: portalFlags,
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
-                    roomAmbientTint: roomAmbientTintVec
+                    roomAmbientTint: roomAmbientTintVec,
+                    clipHarmonyParams: clipHarmonyParamsVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -7297,7 +7442,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     portalFlags: portalFlags,
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
-                    roomAmbientTint: roomAmbientTintVec
+                    roomAmbientTint: roomAmbientTintVec,
+                    clipHarmonyParams: clipHarmonyParamsVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -7357,7 +7503,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     portalFlags: portalFlags,
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
-                    roomAmbientTint: roomAmbientTintVec
+                    roomAmbientTint: roomAmbientTintVec,
+                    clipHarmonyParams: clipHarmonyParamsVec
                 )
                 enc.setDepthBias(-1.0, slopeScale: -0.35, clamp: 0.0)
                 enc.setDepthStencilState(dsRead)
@@ -7448,7 +7595,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
+        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && !vrOverlayEnabled && (captures.isEmpty || captures.contains(where: { $0.0 })),
            let hPipe = gazeHudPipeline {
             let poseSnap = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock)
             let gaze = updateGazeDwell(headQuat: poseSnap.headQuat, isSbs: isSbs, nowSec: CACurrentMediaTime())
@@ -8899,10 +9046,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, splatProbeLuma, hdrTuningVec.x)
         let roomHdrHarmony1 = SIMD4<Float>(splatAvgTint.x, splatAvgTint.y, splatAvgTint.z, 0.0)
         let roomWinCenterAndBounce = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
+        let activeManifestEntry3d = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
             spatialMeta: v2SpatialMeta,
-            isCutout: !isFullMode
+            isCutout: !isFullMode,
+            manifestEntry: activeManifestEntry3d,
+            overrideTint: envSpec.isRoomShellEnv ? v2SmartHarmonyTint : nil
         )
 
         let headQuatFrame: simd_quatf
@@ -9036,11 +9186,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     ? SpatialHdrMetalView.computeRoomShellComfortOffset(
                         eyeW: eyeW,
                         canonicalEnvId: envSpec.canonicalId,
-                        floorY: floorY
+                        floorY: floorY,
+                        manifestEntry: activeManifestEntry3d
                     )
                     : .zero
                 let vpShell3d = (externalBackdropFlag > 0.5) ? (vp * SpatialHdrMetalView.shellTranslationMatrix(shellOff3d)) : vp
                 let eyeRel3d = eyeW - shellOff3d
+                let anchorShell3d = anchorPos - shellOff3d
+                let roomWinCenterAndBounce3d = SIMD4<Float>(anchorShell3d.x, anchorShell3d.y, anchorShell3d.z, bounceStrengthEff)
 
                 // 2a. True 6DoF Depth-Displaced 3D Room Shell (both `full` and `scene` modes!)
                 if externalBackdropFlag > 0.5, let shPipe = activeShellPipe,
@@ -9054,7 +9207,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         panoParams: SIMD4<Float>(roomExposure, 0.0, 0.0, 0.0),
                         hdrHarmony0: roomHdrHarmony0,
                         hdrHarmony1: roomHdrHarmony1,
-                        winCenterAndBounce: roomWinCenterAndBounce
+                        winCenterAndBounce: roomWinCenterAndBounce3d
                     )
                     enc2.setRenderPipelineState(shPipe)
                     enc2.setDepthStencilState(dsWrite)
@@ -9094,7 +9247,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                                 dsRead: dsRead,
                                 vp: vp,
                                 centerX: anchorPos.x,
-                                floorY: floorY + 0.005,
+                                floorY: floorY + shellOff3d.y + 0.005,
                                 centerZ: anchorPos.z,
                                 radiusX: max(shadowRadiusM, 0.25),
                                 radiusZ: max(shadowRadiusM, 0.25),
@@ -9123,7 +9276,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             isBgra8Out: resolveBgraFlag,
                             hdrHarmony0: roomHdrHarmony0,
                             hdrHarmony1: roomHdrHarmony1,
-                            winCenterAndBounce: roomWinCenterAndBounce
+                            winCenterAndBounce: roomWinCenterAndBounce3d
                         )
                     }
 
@@ -9227,7 +9380,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && (captures.isEmpty || captures.contains(where: { $0.0 })),
+        if vrOverlaySnap == nil && isSbs && v2NativeGazeHudEnabled && boolParam(state, "nativeGazeHud", v2NativeGazeHudEnabled) && !vrOverlayEnabled && (captures.isEmpty || captures.contains(where: { $0.0 })),
            let hPipe = gazeHudPipeline {
             let poseSnap = poseFusion.evaluate(nowSec: CACurrentMediaTime(), frameLock: v2FrameLock)
             let gaze = updateGazeDwell(headQuat: poseSnap.headQuat, isSbs: isSbs, nowSec: CACurrentMediaTime())
@@ -9910,6 +10063,11 @@ private struct RoomManifestEntry: Sendable {
     let exposure: Float
     let props: [RoomPropSpec]
     let meshes: [RoomMeshSpec]
+    var ceilY: Float = 1.65
+    var safeWalkRadiusM: Float = 1.35
+    var frontWallDistM: Float = 3.0
+    var isOutdoor: Bool = false
+    var ambientRgb: SIMD3<Float>? = nil
 }
 
 private struct ParsedRoomManifest: Sendable {
@@ -11041,9 +11199,14 @@ private enum SpzCodec {
                         pos: SIMD3<Float>(0.02, -1.35, -1.86),
                         yawDeg: 0.0,
                         scale: 0.78,
-                        shadowRadiusM: 0.56
+                        shadowRadiusM: 0.47
                     )
-                ]
+                ],
+                ceilY: 1.351,
+                safeWalkRadiusM: 0.628,
+                frontWallDistM: 2.498,
+                isOutdoor: false,
+                ambientRgb: SIMD3<Float>(1.2015, 0.9934, 0.8051)
             ),
             "seaside_villa_suite": RoomManifestEntry(
                 id: "seaside_villa_suite",
@@ -11101,7 +11264,12 @@ private enum SpzCodec {
                         scale: 0.54,
                         shadowRadiusM: 0.39
                     )
-                ]
+                ],
+                ceilY: 1.368,
+                safeWalkRadiusM: 0.716,
+                frontWallDistM: 1.341,
+                isOutdoor: false,
+                ambientRgb: SIMD3<Float>(1.1728, 1.0050, 0.8222)
             ),
             "alpine_terrace": RoomManifestEntry(
                 id: "alpine_terrace",
@@ -11114,7 +11282,12 @@ private enum SpzCodec {
                 uCenterOffset: 0.56,
                 exposure: 0.98,
                 props: [],
-                meshes: []
+                meshes: [],
+                ceilY: 3.50,
+                safeWalkRadiusM: 1.35,
+                frontWallDistM: 32.735,
+                isOutdoor: true,
+                ambientRgb: SIMD3<Float>(0.8155, 1.0456, 1.1389)
             ),
             "sky_lounge": RoomManifestEntry(
                 id: "sky_lounge",
@@ -11127,7 +11300,12 @@ private enum SpzCodec {
                 uCenterOffset: 0.72,
                 exposure: 0.96,
                 props: [],
-                meshes: []
+                meshes: [],
+                ceilY: 3.50,
+                safeWalkRadiusM: 1.35,
+                frontWallDistM: 38.54,
+                isOutdoor: true,
+                ambientRgb: SIMD3<Float>(0.8126, 0.9051, 1.2500)
             )
         ]
     }
@@ -11386,6 +11564,15 @@ private enum SpzCodec {
                 }
             }
 
+            let rmDict = rd["roomMetrics"] as? [String: Any] ?? [:]
+            let isDefaultOutdoor = (roomId == "alpine_terrace" || roomId == "sky_lounge")
+            let isOutdoor = manifestBool(rmDict, ["isOutdoor", "is_outdoor"]) ?? isDefaultOutdoor
+            let ceilY = manifestFloat(rmDict, ["ceilY", "ceil_y"], isOutdoor ? 3.50 : 1.36)
+            let safeWalkRadiusM = manifestFloat(rmDict, ["safeWalkRadiusM", "safe_walk_radius_m"], isOutdoor ? 1.35 : 0.68)
+            let frontWallDistM = manifestFloat(rmDict, ["frontWallDistM", "front_wall_dist_m"], isOutdoor ? 30.0 : 2.20)
+            let ltDict = rd["lighting"] as? [String: Any] ?? [:]
+            let ambientRgb = manifestVec3(ltDict["ambientRgb"] ?? ltDict["ambient_rgb"])
+
             result[roomId] = RoomManifestEntry(
                 id: roomId,
                 version: roomVersion,
@@ -11397,7 +11584,12 @@ private enum SpzCodec {
                 uCenterOffset: uCenterOffset,
                 exposure: exposure,
                 props: props,
-                meshes: meshes
+                meshes: meshes,
+                ceilY: ceilY,
+                safeWalkRadiusM: safeWalkRadiusM,
+                frontWallDistM: frontWallDistM,
+                isOutdoor: isOutdoor,
+                ambientRgb: ambientRgb
             )
         }
         return ParsedRoomManifest(rev: effectiveRootRev, contentHash: contentHash, rooms: result)

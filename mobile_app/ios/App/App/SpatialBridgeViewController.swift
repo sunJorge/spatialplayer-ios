@@ -78,7 +78,17 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     }
 
     public func syncHdrMetalViewGeometry() {
-        guard let mv = hdrMetalView, let wv = webView, let host = wv.superview, mv.superview === host else { return }
+        guard let mv = hdrMetalView, let wv = webView, let host = wv.superview, host !== wv else { return }
+        if mv.superview !== host {
+            mv.removeFromSuperview()
+            host.insertSubview(mv, belowSubview: wv)
+        } else {
+            let mvIdx = host.subviews.firstIndex(of: mv) ?? Int.max
+            let wvIdx = host.subviews.firstIndex(of: wv) ?? 0
+            if mvIdx > wvIdx {
+                host.insertSubview(mv, belowSubview: wv)
+            }
+        }
         // CRITICAL: On UIKit orientation changes, rootViewController.view (=== webView in Capacitor 8)
         // carries a non-identity rotation transform + landscape bounds + window center.
         // Setting `mv.frame = wv.frame` when `transform != .identity` produces corrupted Metal bounds/rotation!
@@ -151,6 +161,11 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
                 if hadPrev {
                     // Cleanly re-anchor ARKit/IMU 6DoF origin for the new interface orientation while preserving tuned offset
                     self.hdrMetalView?.recenterOriginPreservingManualOffset()
+                    let activeStr = (newOri == .landscapeLeft) ? "landscape_left" : "landscape_right"
+                    self.displayPlugin?.notifyDisplayOrientationChanged(
+                        mode: Self.lockedOrientationMode,
+                        activeOrientation: activeStr
+                    )
                 }
             }
         })
@@ -184,14 +199,19 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
             if let winScene = view.window?.windowScene
                 ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
                 let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: mask)
-                winScene.requestGeometryUpdate(prefs) { _ in }
+                winScene.requestGeometryUpdate(prefs) { [weak self] _ in
+                    DispatchQueue.main.async {
+                        self?.syncHdrMetalViewGeometry()
+                        self?.posePlugin?.refreshInterfaceOrientationNow()
+                    }
+                }
             }
         } else {
             let target: UIInterfaceOrientation = (Self.lockedOrientationMode == "landscape_left") ? .landscapeLeft : .landscapeRight
             UIDevice.current.setValue(target.rawValue, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) { [weak self] in
             self?.isProgrammaticOrientationUpdate = false
         }
     }
@@ -201,11 +221,23 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         let norm = Self.normalizeOrientationMode(mode)
         Self.lockedOrientationMode = norm
         requestLockedOrientationGeometryIfNeeded()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self] in
             guard let self = self else { return }
             self.syncHdrMetalViewGeometry()
             self.posePlugin?.refreshInterfaceOrientationNow()
-            self.hdrMetalView?.recenterOriginPreservingManualOffset()
+            let curOri = self.view.window?.windowScene?.interfaceOrientation ?? .unknown
+            if curOri != .unknown && curOri != self.lastSyncedInterfaceOrientation {
+                let hadPrev = (self.lastSyncedInterfaceOrientation != .unknown)
+                self.lastSyncedInterfaceOrientation = curOri
+                if hadPrev {
+                    self.hdrMetalView?.recenterOriginPreservingManualOffset()
+                    let activeStr = (curOri == .landscapeLeft) ? "landscape_left" : "landscape_right"
+                    self.displayPlugin?.notifyDisplayOrientationChanged(
+                        mode: Self.lockedOrientationMode,
+                        activeOrientation: activeStr
+                    )
+                }
+            }
         }
         let activeOri = view.window?.windowScene?.interfaceOrientation
         let activeStr: String

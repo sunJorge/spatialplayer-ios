@@ -81,8 +81,8 @@ export const FOLDED_BADGE_DWELL_SEC = 0.65;
 export const FOLDED_BADGE_REST_ALPHA = 0.0;
 export const FOLDED_BADGE_REVEAL_ALPHA = 0.52;
 export const FOLDED_BADGE_HOVER_ALPHA = 0.96;
-export const FOLDED_DOT_REVEAL_START_DEG = -48;
-export const FOLDED_DOT_REVEAL_FULL_DEG = -60;
+export const FOLDED_DOT_REVEAL_START_DEG = -54;
+export const FOLDED_DOT_REVEAL_FULL_DEG = -64;
 // Folded-dock non-interactive toast strip just below gaze so loading / auto-align / error notices are always visible.
 export const NOTICE_SCALE = 0.42;
 export const NOTICE_PITCH_BELOW_DEG = 13;
@@ -923,10 +923,15 @@ export class Micro6dofVrBoxUi {
     this.calib = sanitizeVrCalib({ ...this.calib, ...(partial || {}) }, this.calib);
     if (this._syncInputs) this._syncInputs();
     this._lastDrawDrawerSig = '';
+    const nextMeta = {
+      ...(meta && typeof meta === 'object' ? meta : {}),
+      keys: partial && typeof partial === 'object' ? Object.keys(partial) : [],
+      persist: Boolean(persist),
+    };
     if (persist) {
-      this._saveCalib(meta);
+      this._saveCalib(nextMeta);
     } else if (this.onCalibChange) {
-      this.onCalibChange(this.calib, meta);
+      this.onCalibChange(this.calib, nextMeta);
     }
     return { ...this.calib };
   }
@@ -2947,8 +2952,11 @@ export class Micro6dofVrBoxUi {
 
     const wr = metaState.winRightW;
     const wu = metaState.winUpW;
+    // Account for the folded dot's own angular visual radius (~0.055m at 0.66m -> ~4.8°) so even its
+    // outer soft halo NEVER touches the clip window border!
+    const dotRadiusM = 0.055;
     if (wr && wr.length >= 3 && wu && wu.length >= 3) {
-      // Exact 3D ray-vs-oriented-window-rectangle test with 1.12x safety border so the VR dot NEVER overlaps clip pixels
+      // Exact 3D ray-vs-oriented-window-rectangle test with dot angular radius + safety border
       const nx = wr[1] * wu[2] - wr[2] * wu[1];
       const ny = wr[2] * wu[0] - wr[0] * wu[2];
       const nz = wr[0] * wu[1] - wr[1] * wu[0];
@@ -2964,7 +2972,8 @@ export class Micro6dofVrBoxUi {
           const pz = headPos[2] + dz * t - wc[2];
           const lx = px * wr[0] + py * wr[1] + pz * wr[2];
           const ly = px * wu[0] + py * wu[1] + pz * wu[2];
-          if (Math.abs(lx) <= halfW * 1.14 && Math.abs(ly) <= halfH * 1.14) {
+          const dotPadM = (dotRadiusM / Math.max(0.25, rLen)) * t;
+          if (Math.abs(lx) <= halfW * 1.14 + dotPadM && Math.abs(ly) <= halfH * 1.14 + dotPadM) {
             return true;
           }
         }
@@ -2972,15 +2981,15 @@ export class Micro6dofVrBoxUi {
       return false;
     }
 
-    // Fallback when winRightW/winUpW aren't supplied: conservative cone around clip center
+    // Fallback when winRightW/winUpW aren't supplied: conservative cone around clip center + dot angular radius
     const cx = wc[0] - headPos[0];
     const cy = wc[1] - headPos[1];
     const cz = wc[2] - headPos[2];
     const cLen = Math.hypot(cx, cy, cz);
     if (cLen < 0.08) return false;
     const cosAng = (dx * cx + dy * cy + dz * cz) / cLen;
-    const clipAng = Math.atan2(Math.hypot(halfW, halfH) * 1.10, cLen);
-    return cosAng > Math.cos(clipAng);
+    const clipAng = Math.atan2(Math.hypot(halfW, halfH) * 1.10, cLen) + Math.atan2(dotRadiusM, Math.max(0.25, rLen));
+    return cosAng > Math.cos(Math.min(Math.PI * 0.49, clipAng));
   }
 
   _computeFoldedDotReveal(headPos, headPitchDeg, st, metaState = {}) {

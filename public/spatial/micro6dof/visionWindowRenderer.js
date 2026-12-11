@@ -3258,6 +3258,13 @@ export class VisionWindowRenderer {
     const isIndoorArchRoom = inRealRoom && !roomMeta?.roomMetrics?.isOutdoor;
     const useSmartPhysicalH = inRealRoom && !effImmersive && !this.captureMode
       && (isIndoorArchRoom || Boolean(cooptOptics?.hasRealScaleOptics));
+    const clampIndoorDist = (d) => {
+      if (!isIndoorArchRoom || userCustomDist || effImmersive || this.captureMode) return d;
+      if (!Number.isFinite(smartMatch?.smartDistM)) return d;
+      const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
+      const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
+      return d > maxInsideM ? smartMatch.smartDistM : d;
+    };
     const refDistForLock = Number.isFinite(cooptOptics?.recommendedWindowDistM)
       ? cooptOptics.recommendedWindowDistM
       : ((scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
@@ -3267,7 +3274,7 @@ export class VisionWindowRenderer {
     // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
     // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
     this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: humanDistM,
+      windowDistM: clampIndoorDist(humanDistM),
       windowScale: effWindowScale,
       longEdgeDeg: humanLongEdgeDeg,
       featherOverride: this.featherOverride,
@@ -3279,9 +3286,10 @@ export class VisionWindowRenderer {
 
     const inRealRoomImmersive = inRealRoom && effImmersive && !userCustomDist && !userCustomScale;
     const winAspectPx = (this.meta.winSpec?.winW || 576) / Math.max(1, this.meta.winSpec?.winH || 1024);
-    const finalWindowDistM = (scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
+    const rawFinalWindowDistM = (scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
       ? scaleAdj.windowDistM
       : (inRealRoomImmersive ? Math.max(effWindowDistM, 1.88) : effWindowDistM);
+    const finalWindowDistM = clampIndoorDist(rawFinalWindowDistM);
     const finalLongEdgeDeg = (scaleAdj.active && Number.isFinite(scaleAdj.longEdgeDeg))
       ? scaleAdj.longEdgeDeg
       : (inRealRoomImmersive ? (winAspectPx >= 1.2 ? 74.0 : 64.0) : undefined);
@@ -3304,7 +3312,11 @@ export class VisionWindowRenderer {
     const p = this.placementPose || DEFAULT_PLACEMENT_POSE;
     const wx = p.offsetX || 0;
     const isUpright = Math.abs(p.pitchDeg || 0) <= 12 && Math.abs(p.rollDeg || 0) <= 12;
-    const baseYOffsetM = (scaleAdj.active && isUpright) ? (scaleAdj.baseYOffsetM || 0.0) : 0.0;
+    const baseYOffsetM = (isUpright && !effImmersive && !this.captureMode)
+      ? (useSmartPhysicalH && Number.isFinite(smartMatch?.baseYOffsetM)
+          ? smartMatch.baseYOffsetM
+          : (scaleAdj.active ? (scaleAdj.baseYOffsetM || 0.0) : 0.0))
+      : 0.0;
     let wy = (p.offsetY || 0) + baseYOffsetM;
     const wz = -m.winDistM + (p.offsetZ || 0);
     this._winEuler.set((p.pitchDeg || 0) * DEG2RAD, (p.yawDeg || 0) * DEG2RAD, (p.rollDeg || 0) * DEG2RAD, 'YXZ');
@@ -4331,7 +4343,13 @@ export class VisionWindowRenderer {
       ? this._shotZfgSmooth
       : (box.z_fg_m || 0.718);
     const zNear = (Number.isFinite(box.z_near_m) && box.z_near_m > 0.15) ? Math.min(zFg, box.z_near_m) : (zFg * 0.88);
-    const zPortal = Math.min(Math.max(zNear * 0.92, zNear - 0.10), Math.max(zFg * 0.84, zFg - 0.17), ws.zWin);
+    // In framed portal mode, place virtual glass plane strictly in front of nearest foreground (`zNear`)
+    // so hands/arms NEVER poke out in front of the glass; in VR background-removed cutout mode (no glass),
+    // anchor the cutout subject directly at `zFg` on `winCenterWorld` so it stands flush on its floor contact
+    // shadow, matches exact 1:1 physical height, and never gets pushed backward into indoor walls (e.g. villa glass door)!
+    const zPortal = this._videoBgRemoved
+      ? Math.max(0.15, zFg)
+      : Math.min(Math.max(zNear * 0.92, zNear - 0.10), Math.max(zFg * 0.84, zFg - 0.17), ws.zWin);
     const xL = ((ws.x0 - intr.cx) / intr.fx) * zPortal;
     const xR = ((ws.x1 - intr.cx) / intr.fx) * zPortal;
     const yB = ((intr.cy - ws.y1) / intr.fy) * zPortal;

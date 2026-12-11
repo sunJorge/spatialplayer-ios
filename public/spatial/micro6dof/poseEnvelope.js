@@ -896,13 +896,13 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
       // Head/shoulders bust sits naturally at seated/standing eye level instead of sinking into floor
       baseYOffsetM = -0.06;
     } else {
-      // Ground feet/bottom of bbox near floorY (+0.04m cushion)
+      // Ground feet/bottom of bbox near floorY (+0.04m cushion), matching computeRealRoomScaleAdjust [-0.52, -0.05]
       const bottomNorm = Array.isArray(rso?.subject_bbox_norm) ? rso.subject_bbox_norm[3] : 0.98;
       const footLocalY = (0.5 - clampNum(bottomNorm, 0.65, 1.0)) * physicalHeightM;
-      baseYOffsetM = clampNum(floorY - footLocalY + 0.04, -0.58, -0.04);
+      baseYOffsetM = clampNum(floorY - footLocalY + 0.04, -0.52, -0.05);
     }
   } else if (isRealRoom) {
-    baseYOffsetM = aspect < 0.85 ? -0.06 : 0.0;
+    baseYOffsetM = aspect < 0.85 ? -0.08 : 0.0;
   }
 
   // 4. Smart clip-to-scene lighting, white-balance & color harmony

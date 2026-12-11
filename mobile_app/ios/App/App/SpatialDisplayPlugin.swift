@@ -1138,6 +1138,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let nativeGazeHud = call.getBool("nativeGazeHud")
         let windowDistM = call.getFloat("windowDistM")
         let windowScale = call.getFloat("windowScale")
+        let windowDistExplicit = call.getBool("windowDistExplicit")
+        let windowScaleExplicit = call.getBool("windowScaleExplicit")
+        let smartSceneMatch = call.getObject("smartSceneMatch")
         let fovDeg = call.getFloat("fovDeg")
         let lockHalfScreen = call.getBool("lockHalfScreen")
         let immersiveTheater = call.getBool("immersiveTheater")
@@ -1173,6 +1176,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 frameLock: frameLock,
                 windowDistM: windowDistM,
                 windowScale: windowScale,
+                windowDistExplicit: windowDistExplicit,
+                windowScaleExplicit: windowScaleExplicit,
+                smartSceneMatch: smartSceneMatch,
                 fovDeg: fovDeg,
                 lockHalfScreen: lockHalfScreen,
                 immersiveTheater: immersiveTheater,
@@ -1300,6 +1306,16 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             UIApplication.shared.isIdleTimerDisabled = keepScreenOn || enabled
             let metrics = self.buildDisplayMetricsDictionaryOnMain(immersiveOverride: enabled)
             call.resolve(metrics)
+        }
+    }
+
+    public func notifyDisplayOrientationChanged(mode: String, activeOrientation: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.hasListeners("displayOrientationChanged") else { return }
+            self.notifyListeners("displayOrientationChanged", data: [
+                "mode": mode,
+                "activeOrientation": activeOrientation
+            ])
         }
     }
 

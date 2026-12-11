@@ -1129,12 +1129,12 @@ export class SixDofPoseController {
     return this.postureMode;
   }
 
-  setPostureMode(mode, { recenterNow = true } = {}) {
+  setPostureMode(mode, { recenterNow = true, preserveManualOffset = false } = {}) {
     const next = normalizePostureMode(mode, 'upright');
     this.postureMode = next;
     this._lieDownRecenter = next !== 'upright';
     if (recenterNow) {
-      this.recenter({ postureMode: next, lieDown: this._lieDownRecenter });
+      this.recenter({ postureMode: next, lieDown: this._lieDownRecenter, preserveManualOffset });
     }
     return this.postureMode;
   }
