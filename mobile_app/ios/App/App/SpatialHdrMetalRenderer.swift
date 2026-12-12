@@ -57,13 +57,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 maxMeshAlbedoSide: 1024,
                 maxMeshNormalSide: 1024,
                 maxMeshOrmSide: 512,
-                forwardBufferSec: isFlagship ? 2.5 : 2.0,
+                // 4K 10-bit P010 = 24.9 MB/frame: cap VideoToolbox lookahead to ~4-5 frames (0.18s / 0.15s)
+                // instead of 2.5s (60 frames = 1.5 GB!) so hardware playback stays well under 550 MB total RAM!
+                forwardBufferSec: isFlagship ? 0.18 : 0.15,
                 softMemoryCeilingMb: isFlagship ? 512.0 : 420.0
             )
         }
     }
 
-    public static func readProcessFootprintMb() -> Double {
+    public static func readProcessFootprintBreakdown() -> [String: Double] {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.stride / MemoryLayout<natural_t>.stride)
         let kr = withUnsafeMutablePointer(to: &info) { ptr -> kern_return_t in
@@ -71,8 +73,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
             }
         }
-        guard kr == KERN_SUCCESS else { return 0.0 }
-        return (Double(info.phys_footprint) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
+        guard kr == KERN_SUCCESS else {
+            return ["physFootprintMb": 0.0]
+        }
+        let invMb = 1.0 / (1024.0 * 1024.0)
+        @inline(__always) func r2(_ bytes: UInt64) -> Double {
+            return (Double(bytes) * invMb * 100.0).rounded() / 100.0
+        }
+        return [
+            "physFootprintMb": r2(info.phys_footprint),
+            "internalMb": r2(info.`internal`),
+            "externalMb": r2(info.external),
+            "compressedMb": r2(info.compressed),
+            "purgeableVolatileMb": r2(info.purgeable_volatile_pmap &+ info.purgeable_volatile_resident),
+            "reusableMb": r2(info.reusable),
+            "residentMb": r2(info.resident_size)
+        ]
+    }
+
+    public static func readProcessFootprintMb() -> Double {
+        return readProcessFootprintBreakdown()["physFootprintMb"] ?? 0.0
     }
 
     // MARK: - Device Tiering & Native Pose Fusion
@@ -2028,15 +2048,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float absCos = clamp(u.obliqueParams.x, 0.05f, 1.0f);
         if (portalPlaneZ > 0.05f) {
             float flatTarget = isOpaque ? max(portalPlaneZ + 0.005f, bgFlatZ) : portalPlaneZ;
-            // Smooth slope-gated mid-oblique (20 deg..72 deg) + steep grazing depth-cliff guard:
-            // Keeps frontal views (absCos >= 0.94) 100% sculptural while preventing internal foreground cliffs
+            // Smooth slope-gated mid-oblique (15 deg..72 deg) + steep grazing depth-cliff guard:
+            // Keeps frontal views (absCos >= 0.965) 100% sculptural while preventing internal foreground cliffs
             // (e.g., held objects over torso or jawline over collar) from tearing into horizontal streaks in 6DoF rooms!
             float obliqueAngleW = 1.0f - smoothstep(0.30f, 0.94f, absCos);
+            float midOblBoost = 1.0f - smoothstep(0.65f, 0.965f, absCos);
+            float effOblW = max(obliqueAngleW, midOblBoost);
             float obliqueFactor = 1.0f - smoothstep(0.18f, 0.72f, absCos);
-            if (obliqueAngleW > 0.001f) {
-                float cliffRamp = smoothstep(0.0045f, 0.018f, dSlope);
+            if (effOblW > 0.001f) {
+                float cliffRamp = smoothstep(0.0032f, 0.014f, dSlope);
                 float fgTarget = isOpaque ? flatTarget : ((zFgRef > 0.05f) ? zFgRef : flatTarget);
-                float dampAmt = clamp(cliffRamp * mix(0.55f * obliqueAngleW, 0.88f, obliqueFactor), 0.0f, 0.88f);
+                float dampAmt = clamp(cliffRamp * mix(0.82f * effOblW, 0.92f, obliqueFactor), 0.0f, 0.92f);
                 z = mix(z, fgTarget, dampAmt);
             }
             if (viewAtt < 0.9999f) {
@@ -2379,12 +2401,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 discard_fragment();
             }
             float midOblW = 1.0f - smoothstep(0.32f, 0.94f, absCos);
-            if (midOblW > 0.02f) {
-                // Mid-oblique (20 deg+) hyper-stretched L1 depth-cliff discard: prevents held objects & jawlines
-                // from smearing into horizontal ribbons while opaque L0 cleanly fills behind in framed mode!
-                float slopeLim = videoBgRemoved ? mix(34.0f, 13.0f, midOblW) : mix(24.0f, 8.5f, midOblW);
-                float jumpLim = videoBgRemoved ? mix(0.28f, 0.12f, midOblW) : mix(0.19f, 0.075f, midOblW);
-                if (stretchSlope > slopeLim && obliqueDepthJump > jumpLim) {
+            float effMidOblW = max(midOblW, 1.0f - smoothstep(0.65f, 0.965f, absCos));
+            if (effMidOblW > 0.02f) {
+                // Mid-oblique (15 deg+) scale-invariant world-slope L1 depth-cliff discard:
+                // Gates strictly on `stretchSlope = (|dz/duv| / z)` (NOT per-pixel `fwidth(depth)`, which shrinks on
+                // wide 60px stretched ribbons!) so held mugs & jawlines never smear while smooth anatomy stays intact!
+                float slopeLim = videoBgRemoved ? mix(34.0f, 13.0f, effMidOblW) : mix(16.0f, 5.8f, effMidOblW);
+                if (stretchSlope > slopeLim) {
                     discard_fragment();
                 }
             }
@@ -2469,13 +2492,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
             float midOblW2 = 1.0f - smoothstep(0.28f, 0.94f, absCos);
-            float effStretch = stretchSlope * mix(1.0f, obliqueInvCos, midOblW2);
-            if (effStretch > 18.0f) {
-                a *= 1.0f - smoothstep(18.0f, 48.0f, effStretch) * (1.0f - smoothstep(0.65f, 0.94f, aRaw));
+            float effMidOblW2 = max(midOblW2, 1.0f - smoothstep(0.65f, 0.965f, absCos));
+            float effStretch = stretchSlope * mix(1.0f, obliqueInvCos, effMidOblW2);
+            float fringeSlopeLo = videoBgRemoved ? 18.0f : mix(16.0f, 7.2f, effMidOblW2);
+            float fringeSlopeHi = videoBgRemoved ? 44.0f : mix(36.0f, 16.0f, effMidOblW2);
+            if (effStretch > fringeSlopeLo) {
+                float coreKeep = videoBgRemoved ? smoothstep(0.65f, 0.94f, aRaw) : (smoothstep(0.75f, 0.96f, aRaw) * (1.0f - effMidOblW2));
+                a *= 1.0f - smoothstep(fringeSlopeLo, fringeSlopeHi, effStretch) * (1.0f - coreKeep);
             }
-            if (midOblW2 > 0.02f) {
-                float jLo = mix(0.26f, 0.12f, midOblW2);
-                float jHi = mix(0.46f, 0.28f, midOblW2);
+            if (effMidOblW2 > 0.02f) {
+                float jLo = mix(0.26f, 0.12f, effMidOblW2);
+                float jHi = mix(0.46f, 0.28f, effMidOblW2);
                 if (obliqueDepthJump > jLo) {
                     a *= 1.0f - smoothstep(jLo, jHi, obliqueDepthJump);
                 }
@@ -4245,6 +4272,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var displayLink: CADisplayLink?
     private var currentVideoUrl: String = ""
     private var lastPixelBuffer: CVPixelBuffer?
+    private var cachedPbRef: CVPixelBuffer?
+    private var cachedCvY: CVMetalTexture?
+    private var cachedCvUV: CVMetalTexture?
     private var isActive: Bool = false
     private var isHlgStream: Bool = true
     private var sceneHiSmooth: Float = 0.95
@@ -5405,6 +5435,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let urlStr = url, !urlStr.isEmpty, urlStr != currentVideoUrl {
             setupPlayer(urlString: urlStr, seekSec: currentTimeSec, playing: playing, muted: muted, volume: volume)
         } else if let p = player {
+            p.currentItem?.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
             p.isMuted = muted
             p.volume = volume
             if playing { applyPlayWithDesiredRate(p) } else { p.pause() }
@@ -5413,6 +5444,38 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         isHidden = false
         setNeedsLayout()
         startDisplayLink()
+    }
+
+    private func releaseCachedVideoTextures(clearPixelBuffer: Bool, flushCache: Bool) {
+        cachedCvY = nil
+        cachedCvUV = nil
+        cachedPbRef = nil
+        if clearPixelBuffer {
+            lastPixelBuffer = nil
+        }
+        if flushCache, let cache = textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+    }
+
+    private func teardownCurrentPlayer() {
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        if let oldPlayer = player {
+            oldPlayer.pause()
+            if let oldItem = oldPlayer.currentItem {
+                if let oldOut = videoOutput {
+                    oldItem.remove(oldOut)
+                }
+                (oldItem.asset as? AVURLAsset)?.cancelLoading()
+            }
+            oldPlayer.replaceCurrentItem(with: nil)
+        }
+        player = nil
+        videoOutput = nil
+        releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
     }
 
     public func activateLoaded3dgsIfSameUrl(
@@ -5429,6 +5492,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             return nil
         }
         player?.pause()
+        player?.currentItem?.preferredForwardBufferDuration = 0.04
+        releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
         activeSplatPlacementMode = placementMode
         activeSplatEnvId = envId
         splatFrameRendered = false
@@ -5554,6 +5619,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             return
                         }
                         self.player?.pause()
+                        self.player?.currentItem?.preferredForwardBufferDuration = 0.04
+                        self.releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
                         self.splatBuffer = sBuf
                         self.splatCount = unpacked.numPoints
                         self.splatSceneHi = unpacked.sceneHi
@@ -5890,6 +5957,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             setupPlayer(urlString: videoUrl, seekSec: clampedSec, playing: playing, muted: muted, volume: clampedVol)
             effectiveTime = clampedSec
         } else if let p = player {
+            p.currentItem?.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
             p.isMuted = muted
             p.volume = clampedVol
             let curSec = currentPlaybackTimeSec()
@@ -6496,17 +6564,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         isHidden = true
         displayLink?.invalidate()
         displayLink = nil
-        if let obs = endObserver {
-            NotificationCenter.default.removeObserver(obs)
-            endObserver = nil
-        }
-        player?.pause()
-        player = nil
-        videoOutput = nil
-        lastPixelBuffer = nil
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
+        teardownCurrentPlayer()
         stereoColorTex = nil
         stereoDepthTex = nil
         evalCaptureTex = nil
@@ -6531,15 +6589,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func setupPlayer(urlString: String, seekSec: Double, playing: Bool, muted: Bool, volume: Float) {
-        if let obs = endObserver {
-            NotificationCenter.default.removeObserver(obs)
-            endObserver = nil
-        }
-        player?.pause()
-        lastPixelBuffer = nil
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
+        teardownCurrentPlayer()
         var seedHi: Float = 0.95
         var seedMid: Float = 0.22
         var seedProbeLuma: Float = 0.32
@@ -6591,6 +6641,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let p = AVPlayer(playerItem: item)
         p.actionAtItemEnd = .none
+        p.automaticallyWaitsToMinimizeStalling = false
         p.isMuted = muted
         p.volume = volume
         self.player = p
@@ -8068,9 +8119,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             splatLocalMat.columns.1.y = -1.0
             splatLocalMat.columns.2.z = -1.0
             splatLocalMat.columns.3 = SIMD4<Float>(-cx, -cy, -cz, 1.0)
-            if envSpec.isRoomShellEnv && v2BulletMode == "scene" && abs(v2PlacementPitchDeg) <= 12.0 && abs(v2PlacementRollDeg) <= 12.0 {
+            let rsoDict3d = v2SpatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
+            let framingKind3d = (rsoDict3d["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let isBustOrCloseup3d = (framingKind3d == "portrait_closeup")
+                || (!isPortraitSubject && framingKind3d != "full_body")
+                || isCloseOrLandscape
+            let isUprightScene3d = envSpec.isRoomShellEnv
+                && v2BulletMode == "scene"
+                && abs(v2PlacementPitchDeg) <= 12.0
+                && abs(v2PlacementRollDeg) <= 12.0
+            if isUprightScene3d && !isBustOrCloseup3d {
                 let subHalfH = 0.5 * rawH * effScale
                 baseAnchorY = min(max(effectiveRoomFloorY + subHalfH + 0.06, -0.52), -0.05)
+            } else if isUprightScene3d {
+                // Close-up bust / upper-body / landscape subject in a real 6DoF room: keep natural eye-level height
+                // matching videoBgRemoved so the subject sits cleanly above foreground benches/beds without clipping!
+                baseAnchorY = min(max(humanMetrics.baseYOffsetM, -0.14), 0.06)
             } else {
                 baseAnchorY = isPortraitSubject
                     ? -0.02
@@ -8345,13 +8409,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let uvW = CVPixelBufferGetWidthOfPlane(pb, 1)
         let uvH = CVPixelBufferGetHeightOfPlane(pb, 1)
 
-        var cvY: CVMetalTexture?
-        var cvUV: CVMetalTexture?
-        let stY = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &cvY)
-        let stUV = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &cvUV)
-        guard stY == kCVReturnSuccess, stUV == kCVReturnSuccess,
-              let yTex = cvY.flatMap({ CVMetalTextureGetTexture($0) }),
-              let uvTex = cvUV.flatMap({ CVMetalTextureGetTexture($0) }) else {
+        // Cache zero-copy CVMetalTexture wrappers per CVPixelBuffer identity and flush cache strictly on main thread
+        // on frame swap (eliminates 120/sec redundant texture wrapper churn and background-queue flush race!)
+        let needRebuildCvTex = gotNewFrame || cachedCvY == nil || cachedCvUV == nil || (cachedPbRef !== pb)
+        if needRebuildCvTex {
+            cachedCvY = nil
+            cachedCvUV = nil
+            cachedPbRef = nil
+            CVMetalTextureCacheFlush(cache, 0)
+            var newCvY: CVMetalTexture?
+            var newCvUV: CVMetalTexture?
+            let stY = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, yFmt, yW, yH, 0, &newCvY)
+            let stUV = CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, cache, pb, nil, uvFmt, uvW, uvH, 1, &newCvUV)
+            guard stY == kCVReturnSuccess, stUV == kCVReturnSuccess, newCvY != nil, newCvUV != nil else {
+                return
+            }
+            cachedCvY = newCvY
+            cachedCvUV = newCvUV
+            cachedPbRef = pb
+        }
+        guard let cvY = cachedCvY, let cvUV = cachedCvUV,
+              let yTex = CVMetalTextureGetTexture(cvY),
+              let uvTex = CVMetalTextureGetTexture(cvUV) else {
             return
         }
 
@@ -8688,7 +8767,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let reliefBudgets = SIMD4<Float>(l1MaxDeltaZ, l0MaxDeltaZ, fgReliefIso, cliffGuardMin)
             let viewAttenParams = SIMD4<Float>(effViewReliefAtten, effViewReliefAttenBg, effInternalReliefAtten, portalPlaneZ)
             let bgExpandParams = SIMD4<Float>(bgDepthExpand, bgSepBoost, bgFlatZ, depthAnchorZ)
-            let portalFlags = SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, frustumFeather, portalOpacity)
+            let frustumFeatherEff: Float = videoBgRemoved ? 0.0 : frustumFeather
+            let portalFlags = SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, frustumFeatherEff, portalOpacity)
             let eyeLocalPacked = SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, physicalDepth ? 1.0 : 0.0)
             let hlgFlag: Float = isHlgStream ? 1.0 : 0.0
             let bit10Flag: Float = is10Bit ? 1.0 : 0.0
@@ -8933,11 +9013,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
 
         textureCacheFlushTick &+= 1
-        if gotNewFrame || (textureCacheFlushTick % 16 == 0) {
-            let cacheRef = cache
-            cmdBuf.addCompletedHandler { _ in
-                CVMetalTextureCacheFlush(cacheRef, 0)
-            }
+        if textureCacheFlushTick % 60 == 0 {
+            CVMetalTextureCacheFlush(cache, 0)
         }
         cmdBuf.present(drawable)
         cmdBuf.commit()
@@ -11269,7 +11346,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     strongSelf.evalReadbackBytes = 0
                     strongSelf.evalReadbackBpr = 0
                 }
-                let footprintNowMb = SpatialHdrMetalView.readProcessFootprintMb()
+                let memBreakdown = SpatialHdrMetalView.readProcessFootprintBreakdown()
+                let footprintNowMb = memBreakdown["physFootprintMb"] ?? 0.0
                 switch encoded {
                 case .success(let tuple):
                     var metrics: [String: Any] = [
@@ -11284,7 +11362,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "renderMode": modeStr,
                         "maxP3Luma": tuple.maxLuma,
                         "meanShadowLuma": tuple.meanShadowLuma,
-                        "physFootprintMb": footprintNowMb
+                        "physFootprintMb": footprintNowMb,
+                        "memoryBreakdown": memBreakdown
                     ]
                     for (ok, ov) in opticsSnapCopy {
                         metrics[ok] = ov

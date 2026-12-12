@@ -318,18 +318,20 @@ void main() {
     z = clamp(uDepthAnchorZ + dz * effRelief, 0.16, uMaxDepth);
   }
 
-  // Smooth Apple Vision out-of-cone relief relaxation + slope-gated mid-oblique (20°..72°) depth-cliff guard:
-  // Keeps frontal views (cosTheta >= 0.94) 100% sculptural while preventing internal foreground depth cliffs
+  // Smooth Apple Vision out-of-cone relief relaxation + slope-gated mid-oblique (15°..72°) depth-cliff guard:
+  // Keeps frontal views (cosTheta >= 0.965) 100% sculptural while preventing internal foreground depth cliffs
   // (e.g., held objects over torso or jawline over collar) from tearing into horizontal streaks in 6DoF rooms!
   float absCosV = clamp(uObliqueCos, 0.05, 1.0);
   float obliqueCliffW = 1.0 - smoothstep(0.30, 0.94, absCosV);
-  if (obliqueCliffW > 0.001 && uPortalPlaneZ > 0.05) {
-    float cliffRampV = smoothstep(0.0045, 0.018, dSlope);
+  float midOblBoostV = 1.0 - smoothstep(0.65, 0.965, absCosV);
+  float effOblCliffW = max(obliqueCliffW, midOblBoostV);
+  if (effOblCliffW > 0.001 && uPortalPlaneZ > 0.05) {
+    float cliffRampV = smoothstep(0.0032, 0.014, dSlope);
     float fgCliffTarget = (uOpaqueLayer == 1)
       ? max(uPortalPlaneZ + 0.005, uBgFlatZ)
       : (uBgAnchorZ > 0.05 ? uBgAnchorZ : uPortalPlaneZ);
     float steepObliqueV = 1.0 - smoothstep(0.18, 0.72, absCosV);
-    float dampCliff = clamp(cliffRampV * mix(0.55 * obliqueCliffW, 0.88, steepObliqueV), 0.0, 0.88);
+    float dampCliff = clamp(cliffRampV * mix(0.82 * effOblCliffW, 0.92, steepObliqueV), 0.0, 0.92);
     z = mix(z, fgCliffTarget, dampCliff);
   }
   float viewAtt = clamp(uOpaqueLayer == 1 ? uViewReliefAttenBg : uViewReliefAtten, 0.0, 1.0) * obliqueAtten;
@@ -626,21 +628,20 @@ void main() {
 
   // Oblique-angle anti-stripe fragment depth-gradient discard:
   // 1) Steep grazing placements (cosTheta < 0.38): protect all layers from ribbon stretching.
-  // 2) Mid-oblique 6DoF room viewpoints (cosTheta < 0.94, >20 deg off-axis): discard hyper-stretched L1 depth-cliff
-  //    slivers (backed cleanly by opaque L0 in framed mode) so held objects & jawlines never sawtooth or smear!
+  // 2) Mid-oblique 6DoF room viewpoints (cosTheta < 0.965, >15 deg off-axis): discard hyper-stretched L1 depth-cliff
+  //    slivers strictly via scale-invariant world slope stretchSlopeAll (backed cleanly by opaque L0 in framed mode)
+  //    so wide stretched ribbons around held objects & jawlines vanish cleanly while smooth anatomy stays 100% solid!
+  float effMidObliqueF = max(midObliqueFactor, 1.0 - smoothstep(0.65, 0.965, effCosTheta));
   if (uDebugCoverage == 0 && effCosTheta < 0.38) {
     float stripeLimit = uOpaqueLayer == 1
       ? mix(32.0, 6.5, obliqueFactor)
       : (uSolidOpaquePass == 1 ? mix(24.0, 5.5, obliqueFactor) : mix(22.0, 4.5, obliqueFactor));
     if (stretchSlopeAll > stripeLimit) discard;
-  } else if (uDebugCoverage == 0 && uOpaqueLayer == 0 && midObliqueFactor > 0.02) {
+  } else if (uDebugCoverage == 0 && uOpaqueLayer == 0 && effMidObliqueF > 0.02) {
     float midSlopeLimit = uVideoBgRemoved == 1
-      ? mix(34.0, 13.0, midObliqueFactor)
-      : mix(24.0, 8.5, midObliqueFactor);
-    float midJumpLimit = uVideoBgRemoved == 1
-      ? mix(0.28, 0.12, midObliqueFactor)
-      : mix(0.19, 0.075, midObliqueFactor);
-    if (stretchSlopeAll > midSlopeLimit && obliqueDepthJumpAll > midJumpLimit) discard;
+      ? mix(34.0, 13.0, effMidObliqueF)
+      : mix(16.0, 5.8, effMidObliqueF);
+    if (stretchSlopeAll > midSlopeLimit) discard;
   }
 
   float fFr = 1.0;

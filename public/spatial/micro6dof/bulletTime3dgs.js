@@ -1185,7 +1185,9 @@ export class BulletTime3dgsController {
       const isCloseOrLandscape = (winWidthM > winHeightM * 1.15)
         || (rawD / Math.max(rawH, rawW) < 0.24)
         || (Number(sub.z_core_median_m) > 0 && Number(sub.z_core_median_m) < 0.42);
-      const groundPortraitInRealRoom = isRealRoom && this.placementMode === 'scene' && isPortraitSubject;
+      const framingKind = String(winMetrics?.framingKind || this.moment?.framing_kind || '').trim();
+      const isBustOrCloseup = framingKind === 'portrait_closeup' || (!isPortraitSubject && framingKind !== 'full_body') || isCloseOrLandscape;
+      const groundPortraitInRealRoom = isRealRoom && this.placementMode === 'scene' && isPortraitSubject && !isBustOrCloseup;
       const heightFill = groundPortraitInRealRoom
         ? 0.84
         : (isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84));

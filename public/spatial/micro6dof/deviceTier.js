@@ -19,7 +19,7 @@ export const SOFTWARE_RESOURCE_BUDGETS = Object.freeze({
     maxMeshAlbedoSide: 1024,
     maxMeshNormalSide: 1024,
     maxMeshOrmSide: 512,
-    forwardBufferSec: 2.5,
+    forwardBufferSec: 0.18,
     softMemoryCeilingMb: 512,
   }),
   standard: Object.freeze({
@@ -30,7 +30,7 @@ export const SOFTWARE_RESOURCE_BUDGETS = Object.freeze({
     maxMeshAlbedoSide: 1024,
     maxMeshNormalSide: 1024,
     maxMeshOrmSide: 512,
-    forwardBufferSec: 2.0,
+    forwardBufferSec: 0.15,
     softMemoryCeilingMb: 420,
   }),
   perf: Object.freeze({
@@ -41,7 +41,7 @@ export const SOFTWARE_RESOURCE_BUDGETS = Object.freeze({
     maxMeshAlbedoSide: 1024,
     maxMeshNormalSide: 512,
     maxMeshOrmSide: 512,
-    forwardBufferSec: 1.5,
+    forwardBufferSec: 0.15,
     softMemoryCeilingMb: 320,
   }),
 });

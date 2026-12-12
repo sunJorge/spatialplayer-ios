@@ -108,6 +108,33 @@ public final class SpatialGameLoopRunner {
         func flushReport() {
             let isoFmt = ISO8601DateFormatter()
             isoFmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let finalMem = SpatialHdrMetalView.readProcessFootprintBreakdown()
+            let finalPss = finalMem["physFootprintMb"] ?? readMachFootprintMb()
+            var maxPss = finalPss
+            if let initPss = deviceMeta["initialPssMb"] as? Double {
+                maxPss = max(maxPss, initPss)
+            }
+            for c in clipReports {
+                if let afterPss = c["pssMbAfterClip"] as? Double {
+                    maxPss = max(maxPss, afterPss)
+                }
+                if let scs = c["scenarios"] as? [String: Any] {
+                    for (_, sv) in scs {
+                        guard let sd = sv as? [String: Any] else { continue }
+                        if let nm = sd["nativeMetrics"] as? [String: Any],
+                           let mp = nm["physFootprintMb"] as? Double {
+                            maxPss = max(maxPss, mp)
+                        }
+                        if let byStage = sd["pssMbByStage"] as? [String: Any] {
+                            for (_, bv) in byStage {
+                                if let v = bv as? Double {
+                                    maxPss = max(maxPss, v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             var report: [String: Any] = [
                 "schema": "gcp_real_device_eval/1",
                 "tag": evalTag,
@@ -115,7 +142,9 @@ public final class SpatialGameLoopRunner {
                 "timestampIso": isoFmt.string(from: Date()),
                 "platform": "ios",
                 "device": deviceMeta,
-                "peakPssMb": readMachFootprintMb(),
+                "peakPssMb": maxPss,
+                "finalPssMb": finalPss,
+                "finalMemoryBreakdown": finalMem,
                 "clips": clipReports
             ]
             if let fErr = fatalErrorMsg {
@@ -247,7 +276,9 @@ public final class SpatialGameLoopRunner {
            let gpuObj = try? JSONSerialization.jsonObject(with: gpuData) as? [String: Any] {
             deviceMeta["webgl"] = gpuObj
         }
-        deviceMeta["initialPssMb"] = readMachFootprintMb()
+        let initMem = SpatialHdrMetalView.readProcessFootprintBreakdown()
+        deviceMeta["initialPssMb"] = initMem["physFootprintMb"] ?? readMachFootprintMb()
+        deviceMeta["initialMemoryBreakdown"] = initMem
 
         // 6. Execute 7 scenarios across all staged public clips
         for (idx, cid) in clipIds.enumerated() {
@@ -299,7 +330,9 @@ public final class SpatialGameLoopRunner {
                 clipRec["error"] = err.localizedDescription
                 NSLog("[SpatialGameLoop] Failed clip \(cid): \(err.localizedDescription)")
             }
-            clipRec["pssMbAfterClip"] = readMachFootprintMb()
+            let afterMem = SpatialHdrMetalView.readProcessFootprintBreakdown()
+            clipRec["pssMbAfterClip"] = afterMem["physFootprintMb"] ?? readMachFootprintMb()
+            clipRec["memoryBreakdownAfterClip"] = afterMem
             clipRec["elapsedMs"] = Int((Date().timeIntervalSince(clipStart) * 1000.0).rounded())
             clipReports.append(clipRec)
             flushReport()
@@ -942,6 +975,7 @@ public final class SpatialGameLoopRunner {
             const bedSbsFile = targetClip + '__bedroom_custom_sbs.png';
             const bedSbsUp = await uploadPng(bedSbsFile, bedSbsPng);
             const pssAfterBedroomSbs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterBedroomSbs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
 
             // 9a-2. VR Background Removal (`videoBgRemoved = true`) inside cozy_pink_bedroom (verifies clean silhouette + floor contact shadow + HDR harmony!)
             await api.setViewMode('mono');
@@ -960,6 +994,7 @@ public final class SpatialGameLoopRunner {
             const bedCutoutFile = targetClip + '__bedroom_cutout_mono.png';
             const bedCutoutUp = await uploadPng(bedCutoutFile, bedCutoutPng);
             const pssAfterBedroomCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterBedroomCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({ videoBgRemoved: false });
 
@@ -967,6 +1002,7 @@ public final class SpatialGameLoopRunner {
             let bed3dgsSceneUp = { saved: false };
             const bed3dgsSceneFile = targetClip + '__bedroom_3dgs_scene.png';
             let pssAfterBedroom3dgs = null;
+            let memAfterBedroom3dgs = null;
             try {
               await api.enterBulletTime({ placementMode: 'scene' });
               await api.syncBulletTimeSort();
@@ -982,6 +1018,7 @@ public final class SpatialGameLoopRunner {
               const bed3dgsPng = await captureEvalPngDataUrl();
               bed3dgsSceneUp = await uploadPng(bed3dgsSceneFile, bed3dgsPng);
               pssAfterBedroom3dgs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+              memAfterBedroom3dgs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
               await api.exitBulletTime();
               await settleFrames(4);
             } catch (_btSceneErr) {
@@ -1004,6 +1041,7 @@ public final class SpatialGameLoopRunner {
             const villaMonoFile = targetClip + '__villa_custom_mono.png';
             const villaMonoUp = await uploadPng(villaMonoFile, villaMonoPng);
             const pssAfterVillaMono = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterVillaMono = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
 
             await api.setViewMode('sbs');
             await sd.setViewConfig({
@@ -1028,6 +1066,7 @@ public final class SpatialGameLoopRunner {
             const airWallFile = targetClip + '__villa_airwall.png';
             const airWallUp = await uploadPng(airWallFile, airWallPng);
             const pssAfterAirWall = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAirWall = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
             const rAirSnap = await sd.setViewConfig({ viewMode: 'mono' });
             const awState = (rAirSnap && rAirSnap.poseState && rAirSnap.poseState.airWall) ? rAirSnap.poseState.airWall : null;
 
@@ -1067,6 +1106,13 @@ public final class SpatialGameLoopRunner {
               afterBedroom3dgs: pssAfterBedroom3dgs,
               afterVillaMono: pssAfterVillaMono,
               afterAirWall: pssAfterAirWall
+            };
+            fullRoomRes.memoryBreakdownByStage = {
+              afterBedroomSbs: memAfterBedroomSbs,
+              afterBedroomCutout: memAfterBedroomCutout,
+              afterBedroom3dgs: memAfterBedroom3dgs,
+              afterVillaMono: memAfterVillaMono,
+              afterAirWall: memAfterAirWall
             };
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
