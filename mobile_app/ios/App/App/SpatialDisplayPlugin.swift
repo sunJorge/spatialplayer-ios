@@ -1159,6 +1159,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let bulletOrbitActive = call.getBool("bulletOrbitActive")
         let rawLeverArm = call.getArray("leverArm")
         let leverArmNums: [NSNumber]? = rawLeverArm?.compactMap { $0 as? NSNumber }
+        let roomBoxObj = call.getObject("roomBox")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1200,7 +1201,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 bulletYOffsetM: bulletYOffsetM,
                 bulletOrbitActive: bulletOrbitActive,
                 videoBgRemoved: videoBgRemoved,
-                leverArm: (leverArmNums != nil && leverArmNums!.count >= 3) ? leverArmNums : nil
+                leverArm: (leverArmNums != nil && leverArmNums!.count >= 3) ? leverArmNums : nil,
+                roomBox: roomBoxObj
             )
             call.resolve([
                 "ok": true,

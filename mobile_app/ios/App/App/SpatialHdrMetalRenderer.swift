@@ -87,6 +87,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         private var lastPoseMonoSec: Double = 0.0
         private var lastCapSec: Double = 0.0
         private var lastImuMonoSec: Double = 0.0
+        private var lastRawImuSec: Double = 0.0
+        private var imuEpochOffsetSec: Double = 0.0
+        private var hasImuEpochOffset: Bool = false
         private var lastLinAccHostMs: Double = -1.0
         private var clockOffsetToMediaSec: Double = 0.0
         private var hasClockOffset: Bool = false
@@ -642,14 +645,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             guard currentDof == 6, lastCapSec > 0.0 else {
                 return (pos, 0.0)
             }
-            let rawHorizon = min(max(targetSensorSec - lastCapSec, 0.0), 0.055)
+            let rawHorizon = min(max(targetSensorSec - lastCapSec, 0.0), 0.065)
             // Never extrapolate forward during IMU-confirmed stationary lock
             if lastStationaryConf > 0.85 {
                 return (pos, 0.0)
             }
-            let noiseFloor: Float = 0.015
-            let compFactor: Float = 0.65
-            let maxLpfLag: Float = 0.022
+            let noiseFloor: Float = 0.012
+            let compFactor: Float = 0.85
+            let maxLpfLag: Float = 0.024
             var outV = SIMD3<Float>.zero
             var maxEffH: Float = 0.0
             for ax in 0..<3 {
@@ -659,7 +662,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let vEff = (v > 0 ? 1.0 : -1.0) * (vm - noiseFloor)
                 let fc = max(filtCutoff[ax], 1.0)
                 let lpfLag = min(maxLpfLag, compFactor / (2.0 * Float.pi * fc))
-                let effH = min(Float(0.068), Float(rawHorizon) + (rawHorizon > 0.001 ? lpfLag : 0.0))
+                let effH = min(Float(0.078), Float(rawHorizon) + (rawHorizon > 0.001 ? lpfLag : 0.0))
                 outV[ax] = vEff * effH
                 if effH > maxEffH { maxEffH = effH }
             }
@@ -898,7 +901,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 lastRawRelPos = relPos
                 lastTrustedPos = relPos
 
-                // Filter-Before-Predict crisp adaptive One-Euro smoothing (3.2 Hz XY / 2.6 Hz Z, beta = 26.0)
+                // Motion-adaptive Filter-Before-Predict One-Euro smoothing:
+                // - Stationary: crisp 2.6 Hz jitter lock + 0.35mm deadband
+                // - Moving: high-responsiveness 7.5 Hz XY / 6.5 Hz Z cutoff + 0.0 deadband (eliminates head-sway phase lag!)
                 if dof == 6 && hasFreshImuForJitter && statConfForJitter > 0.90 && deltaPos < 0.0004 {
                     smoothedPos = smoothedPos * 0.96 + relPos * 0.04
                     filtDeriv *= 0.80
@@ -907,24 +912,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     let dtCapF: Float = (lastCapSec > 0 && capSec > lastCapSec)
                         ? Float(min(max(capSec - lastCapSec, 0.004), 0.12))
                         : dtF
-                    let dTau: Float = 1.0 / (2.0 * Float.pi * 1.2)
+                    let dTau: Float = 1.0 / (2.0 * Float.pi * 1.4)
                     let dAlpha: Float = dtCapF / (dtCapF + dTau)
-                    let deadband: Float = 0.0006
+                    let quietBlend: Float = hasFreshImuForJitter
+                        ? NativePoseFusionEngine.smoothstep01((statConfForJitter - 0.50) / 0.40)
+                        : 0.0
+                    let deadband: Float = 0.00035 * quietBlend
                     for ax in 0..<3 {
                         let diff = relPos[ax] - smoothedPos[ax]
                         let effDiff: Float = abs(diff) <= deadband ? 0.0 : (diff - (diff > 0 ? deadband : -deadband))
                         let dv = effDiff / dtCapF
                         filtDeriv[ax] += dAlpha * (dv - filtDeriv[ax])
-                        let minFc: Float = (ax == 2) ? 2.6 : 3.2
+                        let moveMinFc: Float = (ax == 2) ? 6.5 : 7.5
+                        let quietMinFc: Float = (ax == 2) ? 2.6 : 3.2
+                        let minFc: Float = moveMinFc + (quietMinFc - moveMinFc) * quietBlend
                         let fc = minFc + 26.0 * min(abs(filtDeriv[ax]), 2.5)
                         filtCutoff[ax] = fc
                         let tau = 1.0 / max(2.0 * Float.pi * fc, 1e-3)
-                        let a = min(max(dtCapF / (dtCapF + tau), 0.18), 0.96)
+                        let a = min(max(dtCapF / (dtCapF + tau), 0.22), 0.97)
                         smoothedPos[ax] += a * effDiff
                     }
                 }
 
-                // Causal weighted least-squares velocity over trailing 70ms for photon-time translation prediction
+                // Tight 52ms causal weighted least-squares velocity for low-lag photon-time translation prediction
                 if dof == 6 && !absorbedSpike {
                     if predHistory.isEmpty || capSec > predHistory[predHistory.count - 1].tSec + 1e-4 {
                         predHistory.append((tSec: capSec, pos: relPos))
@@ -932,13 +942,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             predHistory.removeFirst(predHistory.count - 10)
                         }
                     }
-                    let win = predHistory.filter { (capSec - $0.tSec) <= 0.075 }
+                    let win = predHistory.filter { (capSec - $0.tSec) <= 0.056 }
                     if win.count >= 3 {
                         var sw: Double = 0.0
                         var mt: Double = 0.0
                         var mp = SIMD3<Double>.zero
                         for h in win {
-                            let w = exp(-(capSec - h.tSec) / 0.045)
+                            let w = exp(-(capSec - h.tSec) / 0.028)
                             sw += w
                             mt += w * h.tSec
                             mp += SIMD3<Double>(Double(h.pos.x), Double(h.pos.y), Double(h.pos.z)) * w
@@ -949,16 +959,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             var stt: Double = 0.0
                             var stp = SIMD3<Double>.zero
                             for h in win {
-                                let w = exp(-(capSec - h.tSec) / 0.045)
+                                let w = exp(-(capSec - h.tSec) / 0.028)
                                 let dtW = h.tSec - mt
                                 stt += w * dtW * dtW
                                 let dp = SIMD3<Double>(Double(h.pos.x), Double(h.pos.y), Double(h.pos.z)) - mp
                                 stp += dp * (w * dtW)
                             }
                             if stt > 1e-9 {
-                                let vAlpha: Float = 0.62
+                                let vAlpha: Float = 0.78
                                 for ax in 0..<3 {
-                                    let v = min(max(Float(stp[ax] / stt), -1.8), 1.8)
+                                    let v = min(max(Float(stp[ax] / stt), -2.0), 2.0)
                                     predVel[ax] += vAlpha * (v - predVel[ax])
                                 }
                                 if zReversalBlockedDir != 0 {
@@ -970,6 +980,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
 
                 // Zero-lag time-aligned ARKit orientation drift correction against 200Hz gyro ring buffer!
+                // Shift all trailing orientHistory entries (> capSec) by qCorr so delayed ARKit frames never
+                // double-apply the same correction (eliminates delayed-feedback rotational rebound/ringing!).
                 var relQuat = simd_normalize(originInvQuat * rawQuat)
                 let hasRecentGyro = (lastImuMonoSec > 0.0) && (abs(nowSec - lastImuMonoSec) < 0.15)
                 if hasRecentGyro, let qHist = sampleOrientHistoryLocked(at: capSec) {
@@ -978,8 +990,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         qErr = simd_quatf(vector: -qErr.vector)
                     }
                     let qId = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-                    let qCorr = simd_normalize(simd_slerp(qId, qErr, 0.14))
+                    let qCorr = simd_normalize(simd_slerp(qId, qErr, 0.16))
                     smoothedQuat = simd_normalize(qCorr * smoothedQuat)
+                    for idx in 0..<orientHistory.count {
+                        if orientHistory[idx].tSec >= capSec {
+                            orientHistory[idx].q = simd_normalize(qCorr * orientHistory[idx].q)
+                        }
+                    }
                 } else {
                     if simd_dot(smoothedQuat.vector, relQuat.vector) < 0 {
                         relQuat = simd_quatf(vector: -relQuat.vector)
@@ -1011,12 +1028,34 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 lock.unlock()
                 return
             }
-            let tSec = tMs * 0.001
+            let rawTSec = tMs * 0.001
             let mediaNowSec = CACurrentMediaTime()
+            // Automatic CoreMotion <-> ARKit/DisplayLink clock-epoch alignment:
+            // When both streams share Mach uptime (< 120ms apart), offset stays exact 0.0;
+            // if post-sleep CoreMotion AOP timestamp diverges by seconds/hours, snap epoch offset cleanly
+            // while preserving exact hardware dtImu deltas so 200Hz gyro fusion NEVER breaks!
+            let refClockSec: Double
             if !isEvalSource {
+                refClockSec = (lastPoseMonoSec > 0.0 && abs(mediaNowSec - lastPoseMonoSec) < 0.25) ? mediaNowSec : mediaNowSec
                 clockOffsetToMediaSec = 0.0
                 hasClockOffset = true
             } else {
+                refClockSec = (lastPoseMonoSec > 0.0) ? lastPoseMonoSec : rawTSec
+            }
+            let candidateSec = rawTSec + imuEpochOffsetSec
+            if !hasImuEpochOffset {
+                if abs(rawTSec - refClockSec) > 0.12 {
+                    imuEpochOffsetSec = refClockSec - rawTSec - (isEvalSource ? 0.0 : 0.003)
+                } else {
+                    imuEpochOffsetSec = 0.0
+                }
+                hasImuEpochOffset = true
+            } else if abs(candidateSec - refClockSec) > 0.25 {
+                imuEpochOffsetSec = refClockSec - rawTSec - (isEvalSource ? 0.0 : 0.003)
+            }
+            let tSec = rawTSec + imuEpochOffsetSec
+            let alignedMs = tSec * 1000.0
+            if isEvalSource {
                 let diff = mediaNowSec - tSec
                 if !hasClockOffset || abs(diff - clockOffsetToMediaSec) > 0.25 {
                     clockOffsetToMediaSec = diff
@@ -1038,9 +1077,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let effOmega: SIMD3<Float> = (corrMag < 0.004) ? .zero : corrOmega
             let effMag = simd_length(effOmega)
 
-            // Direct 200Hz CoreMotion gyro quaternion integration (eliminates 58ms ARKit rotation lag!)
-            if lastImuMonoSec > 0.0 && tSec > lastImuMonoSec && originSet && hasValidSample && !manualOverrideActive {
-                let dtImu = min(max(tSec - lastImuMonoSec, 0.0), 0.025)
+            // Direct 200Hz CoreMotion gyro quaternion integration (using raw hardware dtImu so epoch snaps never spike!)
+            if lastRawImuSec > 0.0 && rawTSec > lastRawImuSec && originSet && hasValidSample && !manualOverrideActive {
+                let dtImu = min(max(rawTSec - lastRawImuSec, 0.0), 0.025)
                 if dtImu > 0.0002 && effMag > 0.0005 && effMag < 12.0 {
                     let angle = effMag * Float(dtImu)
                     let dq = simd_quatf(angle: angle, axis: effOmega / effMag)
@@ -1055,22 +1094,33 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             lastOmega = (effMag < 0.004) ? (lastOmega * 0.5) : effOmega
             lastLinAccMag = accM
+            lastRawImuSec = rawTSec
             lastImuMonoSec = tSec
-            lastLinAccHostMs = tMs
-            imuHistory.append((tMs: tMs, accMag: accM, omegaMag: mag))
+            lastLinAccHostMs = alignedMs
+            imuHistory.append((tMs: alignedMs, accMag: accM, omegaMag: mag))
             if imuHistory.count > 64 {
                 imuHistory.removeFirst(imuHistory.count - 64)
             }
             lock.unlock()
         }
 
-        private static func rotateByHorizontalYaw(_ v: SIMD3<Float>, quat: simd_quatf) -> SIMD3<Float> {
-            // Extract horizontal yaw angle around +Y from manualOffsetQuat so physical 6DoF walking
-            // aligns seamlessly with the user's tuned facing direction!
-            let fwd = quat.act(SIMD3<Float>(0, 0, -1))
+        static func rotateByHorizontalYaw(_ v: SIMD3<Float>, by q: simd_quatf) -> SIMD3<Float> {
+            let fwd = q.act(SIMD3<Float>(0, 0, -1))
             let horizLen = hypotf(fwd.x, fwd.z)
             guard horizLen > 1e-4 else { return v }
             let yaw = atan2f(-fwd.x, -fwd.z)
+            if abs(yaw) < 1e-5 { return v }
+            let c = cosf(yaw)
+            let s = sinf(yaw)
+            return SIMD3<Float>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z)
+        }
+
+        private func rotateByManualYawLocked(_ v: SIMD3<Float>) -> SIMD3<Float> {
+            if manualOffsetExplicitQuat {
+                return Self.rotateByHorizontalYaw(v, by: manualOffsetQuat)
+            }
+            let yaw = manualOffsetYawDeg * Float.pi / 180.0
+            if abs(yaw) < 1e-5 { return v }
             let c = cosf(yaw)
             let s = sinf(yaw)
             return SIMD3<Float>(c * v.x + s * v.z, v.y, -s * v.x + c * v.z)
@@ -1101,6 +1151,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             lastPoseMonoSec = 0.0
             lastCapSec = 0.0
             lastImuMonoSec = 0.0
+            lastRawImuSec = 0.0
+            imuEpochOffsetSec = 0.0
+            hasImuEpochOffset = false
             lastLinAccHostMs = -1.0
             clockOffsetToMediaSec = 0.0
             hasClockOffset = false
@@ -1156,7 +1209,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else if hasValidSample {
                 let latestSec = max(lastPoseMonoSec, lastImuMonoSec)
                 let (predRelPos, _) = predictPositionLocked(targetSensorSec: latestSec)
-                pos = Self.rotateByHorizontalYaw(predRelPos, quat: manualOffsetQuat) + manualOffsetPos
+                pos = rotateByManualYawLocked(predRelPos) + manualOffsetPos
                 quat = composeManualQuatLocked(smoothedQuat)
             } else {
                 pos = manualOffsetPos
@@ -1224,7 +1277,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
             let (predRelPos, predMs) = predictPositionLocked(targetSensorSec: targetSensorSec)
             lastPredHorizonMs = predMs
-            let smoothedPos = Self.rotateByHorizontalYaw(predRelPos, quat: manualOffsetQuat)
+            let smoothedPos = rotateByManualYawLocked(predRelPos)
             if manualOffsetExplicitQuat {
                 return Snapshot(
                     headPos: smoothedPos + manualOffsetPos,
@@ -3364,20 +3417,31 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        // Sleek Apple-Vision-style surface-tangent hairline air-wall shimmer directly on the approached real wall
+        // Sleek Apple-Vision-style orthonormal surface-tangent hairline air-wall shimmer (vertical + horizontal lines on all walls & chamfers)
         float awStr = clamp(u.airWallPos.w, 0.0f, 1.0f);
         if (awStr > 0.005f) {
             float dWall = length(in.worldPos - u.airWallPos.xyz);
             float radial = exp(-(dWall * dWall) / 0.14f);
             float ring = exp(-pow((dWall - 0.28f) / 0.032f, 2.0f)) * 0.42f;
-            float3 surfN = normalize(cross(dfdx(in.worldPos), dfdy(in.worldPos)) + float3(1e-6f));
+            float3 dPdx = dfdx(in.worldPos);
+            float3 dPdy = dfdy(in.worldPos);
+            float3 rawN = cross(dPdx * 1024.0f, dPdy * 1024.0f);
+            float rawNLen = length(rawN);
+            float3 surfN = (rawNLen > 1e-6f) ? (rawN / rawNLen) : float3(0.0f, 0.0f, 1.0f);
             float3 absN = abs(surfN);
-            float2 gridUv = (absN.y > 0.70f)
-                ? in.worldPos.xz
-                : ((absN.x > absN.z) ? in.worldPos.zy : in.worldPos.xy);
-            float2 gCoord = gridUv * 8.0f;
-            float2 gDist = abs(fract(gCoord - 0.5f) - 0.5f) / max(fwidth(gCoord), float2(0.002f));
-            float gridLine = 1.0f - min(min(gDist.x, gDist.y), 1.0f);
+            if (absN.y > 0.96f) { surfN = float3(0.0f, surfN.y >= 0.0f ? 1.0f : -1.0f, 0.0f); }
+            else if (absN.x > 0.96f) { surfN = float3(surfN.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f); }
+            else if (absN.z > 0.96f) { surfN = float3(0.0f, 0.0f, surfN.z >= 0.0f ? 1.0f : -1.0f); }
+            float3 refUp = (abs(surfN.y) > 0.70f) ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+            float3 tanU = normalize(cross(refUp, surfN));
+            float3 tanV = cross(surfN, tanU);
+            float2 gCoord = float2(dot(in.worldPos, tanU), dot(in.worldPos, tanV)) * 8.0f;
+            float2 gFw = float2(
+                (abs(dot(dPdx, tanU)) + abs(dot(dPdy, tanU))) * 8.0f,
+                (abs(dot(dPdx, tanV)) + abs(dot(dPdy, tanV))) * 8.0f
+            );
+            float2 gDist = abs(fract(gCoord - 0.5f) - 0.5f) / max(gFw, float2(0.002f));
+            float gridLine = 1.0f - smoothstep(0.25f, 1.35f, min(gDist.x, gDist.y));
             float cue = clamp(awStr * (radial * (0.08f + 0.30f * gridLine) + ring * 0.18f), 0.0f, 0.36f);
             roomP3 = mix(roomP3, linearRec709ToDisplayP3(float3(0.58f, 0.90f, 1.0f)), cue);
         }
@@ -3866,6 +3930,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var loadingPanoKey: String = ""
     private var roomPanoCache: [String: (tex: MTLTexture, rev: String)] = [:]
     private var roomPanoCacheOrder: [String] = []
+    private var memoryWarningObserver: NSObjectProtocol?
+    private var v2RoomBoxOverrides: [String: RoomBoxSpec] = [:]
 
     // True 6DoF Depth-Displaced 3D Room Shell, Real 3D Volumetric Furniture Meshes & Legacy Layered Props
     private struct LoadedRoomProp {
@@ -4199,6 +4265,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let curEnvSpec = SpzCodec.normalizeEnvSpec(v2EnvId, manifest: snapManifest)
         snap["panoLoaded"] = (activePanoKey == curEnvSpec.canonicalId) && (activePanoTex != nil)
         snap["activePanoKey"] = activePanoKey
+        let curManifestEntry = snapManifest[curEnvSpec.canonicalId] ?? SpzCodec.defaultRoomManifestEntries()[curEnvSpec.canonicalId]
+        let expectedMeshCount = curManifestEntry?.meshes.count ?? 0
+        snap["meshesLoaded"] = (expectedMeshCount == 0) || (activeRoomMeshesEnvId == curEnvSpec.canonicalId && activeRoomMeshesAllLoaded)
+        snap["activeMeshesCount"] = activeRoomMeshes.count
+        snap["expectedMeshesCount"] = expectedMeshCount
         var awDict: [String: Any] = [
             "clamped": lastAirWallClamped,
             "intensity": Double(lastAirWallPos.w),
@@ -4331,7 +4402,138 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let stationaryOccDriftMm = (abs(p4Arr[2]) * 1000.0 * 100.0).rounded() / 100.0
         let stationaryOccDamped = (s4["occluderDampedCount"] as? Int) ?? 0
 
-        let ok = (gyroCount >= 20) && (rotLagDeg < 2.5) && (transLagMm < 15.0) && (leverArmDriftMm < 3.0) && (horizonRollDeg < 0.5) && (stationaryOccDamped >= 2) && (stationaryOccDriftMm < 15.0)
+        // 5. Real human sinusoidal lateral head sway (12cm @ 0.85Hz, 30ms ARKit lag + 22ms OLED scanout)
+        let eng5 = NativePoseFusionEngine()
+        let swayT0: Double = 90000.0
+        let swayFreq: Double = 0.85
+        let swayAmp: Double = 0.12
+        var swaySumSq: Double = 0.0
+        var swayMaxMm: Double = 0.0
+        var swayCnt: Int = 0
+        for step in 0...120 {
+            let tNowMs = swayT0 + Double(step) * 16.6667
+            let tSec = Double(step) * 0.0166667
+            let accX = abs(-swayAmp * (2.0 * Double.pi * swayFreq) * (2.0 * Double.pi * swayFreq) * sin(2.0 * Double.pi * swayFreq * tSec))
+            eng5.ingestImu(tMs: tNowMs, wx: 0, wy: 0, wz: 0, linAccMag: accX, isEvalSource: true)
+            let capAgeSec = max(0.0, tSec - 0.030)
+            let xCap = swayAmp * sin(2.0 * Double.pi * swayFreq * capAgeSec)
+            eng5.ingestPose(
+                monoMs: tNowMs,
+                cameraTimestampMs: swayT0 + capAgeSec * 1000.0,
+                px: xCap, py: 0, pz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+            )
+            if step >= 24 {
+                let evalSec = (tNowMs * 0.001) + 0.022
+                let pred = eng5.evaluate(nowSec: evalSec + (CACurrentMediaTime() - tNowMs * 0.001), frameLock: false)
+                let trueX = swayAmp * sin(2.0 * Double.pi * swayFreq * (tSec + 0.022))
+                let errMm = abs(Double(pred.headPos.x) - trueX) * 1000.0
+                swaySumSq += errMm * errMm
+                if errMm > swayMaxMm { swayMaxMm = errMm }
+                swayCnt += 1
+            }
+        }
+        let swayRmsMm = swayCnt > 0 ? ((sqrt(swaySumSq / Double(swayCnt)) * 100.0).rounded() / 100.0) : 999.0
+        swayMaxMm = (swayMaxMm * 100.0).rounded() / 100.0
+
+        // 6. CoreMotion +500.0s post-sleep clock-epoch offset immunity (gyro fusion must stay locked!)
+        let eng6 = NativePoseFusionEngine()
+        let clkT0: Double = 100000.0
+        let clkShiftMs: Double = 500000.0
+        eng6.ingestPose(
+            monoMs: clkT0, cameraTimestampMs: clkT0,
+            px: 0, py: 0, pz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+            trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+        )
+        eng6.ingestImu(tMs: clkT0 + clkShiftMs, wx: 0, wy: 2.0, wz: 0, linAccMag: 0.35, isEvalSource: true)
+        for ms in stride(from: 5, through: 200, by: 5) {
+            let tNow = clkT0 + Double(ms)
+            eng6.ingestImu(tMs: tNow + clkShiftMs, wx: 0, wy: 2.0, wz: 0, linAccMag: 0.35, isEvalSource: true)
+            if ms % 15 == 0 {
+                let tCap = max(clkT0, tNow - 30.0)
+                let ang = 2.0 * (tCap - clkT0) * 0.001
+                eng6.ingestPose(
+                    monoMs: tNow, cameraTimestampMs: tCap,
+                    px: 0, py: 0, pz: 0, qx: 0, qy: sin(ang * 0.5), qz: 0, qw: cos(ang * 0.5),
+                    trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+                )
+            }
+        }
+        let s6 = eng6.currentStateSnapshot()
+        let q6Arr = (s6["quat"] as? [Double]) ?? [0, 0, 0, 1]
+        let q6 = simd_quatf(ix: Float(q6Arr[0]), iy: Float(q6Arr[1]), iz: Float(q6Arr[2]), r: Float(q6Arr[3]))
+        let e6 = quatToEulerYxzDeg(q6)
+        let clockOffsetRotLagDeg = (abs(expectedYawDeg - e6.yawDeg) * 1000.0).rounded() / 1000.0
+        let clockOffsetGyroCount = (s6["gyroIntegratedCount"] as? Int) ?? 0
+
+        // 7. Delayed-feedback gyro drift correction convergence (2 deg step error, 30ms ARKit lag -> 0 ringing!)
+        let eng7 = NativePoseFusionEngine()
+        let drT0: Double = 120000.0
+        eng7.ingestImu(tMs: drT0, wx: 0, wy: 0, wz: 0, linAccMag: 0.01, isEvalSource: true)
+        eng7.ingestPose(
+            monoMs: drT0, cameraTimestampMs: drT0,
+            px: 0, py: 0, pz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+            trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+        )
+        let targetDriftDeg: Double = 2.0
+        let targetDriftRad = targetDriftDeg * Double.pi / 180.0
+        var driftMaxOvershootDeg: Double = 0.0
+        for ms in stride(from: 5, through: 500, by: 5) {
+            let tNow = drT0 + Double(ms)
+            eng7.ingestImu(tMs: tNow, wx: 0, wy: 0, wz: 0, linAccMag: 0.01, isEvalSource: true)
+            if ms % 15 == 0 {
+                let tCap = max(drT0, tNow - 30.0)
+                let qyD = (tCap >= drT0 + 20.0) ? sin(targetDriftRad * 0.5) : 0.0
+                let qwD = (tCap >= drT0 + 20.0) ? cos(targetDriftRad * 0.5) : 1.0
+                eng7.ingestPose(
+                    monoMs: tNow, cameraTimestampMs: tCap,
+                    px: 0, py: 0, pz: 0, qx: 0, qy: qyD, qz: 0, qw: qwD,
+                    trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+                )
+                let curSnap = eng7.currentStateSnapshot()
+                let curQArr = (curSnap["quat"] as? [Double]) ?? [0, 0, 0, 1]
+                let curQ = simd_quatf(ix: Float(curQArr[0]), iy: Float(curQArr[1]), iz: Float(curQArr[2]), r: Float(curQArr[3]))
+                let curYaw = quatToEulerYxzDeg(curQ).yawDeg
+                if curYaw > targetDriftDeg {
+                    driftMaxOvershootDeg = max(driftMaxOvershootDeg, curYaw - targetDriftDeg)
+                }
+            }
+        }
+        let s7 = eng7.currentStateSnapshot()
+        let q7Arr = (s7["quat"] as? [Double]) ?? [0, 0, 0, 1]
+        let q7 = simd_quatf(ix: Float(q7Arr[0]), iy: Float(q7Arr[1]), iz: Float(q7Arr[2]), r: Float(q7Arr[3]))
+        let driftFinalErrDeg = (abs(targetDriftDeg - quatToEulerYxzDeg(q7).yawDeg) * 1000.0).rounded() / 1000.0
+        driftMaxOvershootDeg = (driftMaxOvershootDeg * 1000.0).rounded() / 1000.0
+
+        // 8. Adversarial concave L-step reflex corner air-wall sweep continuity (seaside_villa_suite z=-0.90)
+        let villaEntry = currentManifestEntryForEnv("seaside_villa_suite")
+        var prevAwPos: SIMD3<Float>? = nil
+        var reflexMaxJumpMm: Double = 0.0
+        var reflexMinWallDistM: Double = 999.0
+        for step in 0...60 {
+            let xTest = Float(-2.40 + Double(step) * 0.02)
+            let awRes = SpatialHdrMetalView.clampHeadPosToRoomAirWall(
+                headPos: SIMD3<Float>(xTest, 0.0, -0.90),
+                canonicalEnvId: "seaside_villa_suite",
+                manifestEntry: villaEntry
+            )
+            if Double(awRes.distToWallM) < reflexMinWallDistM {
+                reflexMinWallDistM = Double(awRes.distToWallM)
+            }
+            if let prev = prevAwPos {
+                let jumpMm = Double(hypotf(awRes.pos.x - prev.x, awRes.pos.z - prev.z)) * 1000.0
+                if jumpMm > reflexMaxJumpMm { reflexMaxJumpMm = jumpMm }
+            }
+            prevAwPos = awRes.pos
+        }
+        reflexMaxJumpMm = (reflexMaxJumpMm * 100.0).rounded() / 100.0
+        reflexMinWallDistM = (reflexMinWallDistM * 10000.0).rounded() / 10000.0
+
+        let ok = (gyroCount >= 20) && (rotLagDeg < 2.5) && (transLagMm < 15.0) && (leverArmDriftMm < 3.0) &&
+            (horizonRollDeg < 0.5) && (stationaryOccDamped >= 2) && (stationaryOccDriftMm < 15.0) &&
+            (swayRmsMm < 10.0) && (clockOffsetRotLagDeg < 2.5) && (clockOffsetGyroCount >= 20) &&
+            (driftFinalErrDeg < 0.25) && (driftMaxOvershootDeg < 0.15) &&
+            (reflexMaxJumpMm < 30.0) && (reflexMinWallDistM >= 0.275)
         return [
             "skipped": false,
             "ok": ok,
@@ -4345,7 +4547,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "leverArmDriftMm": leverArmDriftMm,
             "horizonRollDeg": horizonRollDeg,
             "stationaryOccDriftMm": stationaryOccDriftMm,
-            "stationaryOccDamped": stationaryOccDamped
+            "stationaryOccDamped": stationaryOccDamped,
+            "swayRmsMm": swayRmsMm,
+            "swayMaxMm": swayMaxMm,
+            "clockOffsetRotLagDeg": clockOffsetRotLagDeg,
+            "clockOffsetGyroCount": clockOffsetGyroCount,
+            "driftFinalErrDeg": driftFinalErrDeg,
+            "driftMaxOvershootDeg": driftMaxOvershootDeg,
+            "reflexMaxJumpMm": reflexMaxJumpMm,
+            "reflexMinWallDistM": reflexMinWallDistM
         ]
     }
 
@@ -4376,14 +4586,33 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     deinit {
+        if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+            memoryWarningObserver = nil
+        }
         roomAssetSession?.invalidateAndCancel()
         stop()
+    }
+
+    private func evictIdleRoomCachesForMemoryWarning() {
+        roomAssetLock.lock()
+        let keepKey = activePanoKey
+        roomPanoCache = roomPanoCache.filter { $0.key == keepKey }
+        roomPanoCacheOrder = roomPanoCacheOrder.filter { $0 == keepKey }
+        roomAssetLock.unlock()
     }
 
     private func commonInit() {
         isUserInteractionEnabled = false
         isHidden = true
         backgroundColor = .black
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.evictIdleRoomCachesForMemoryWarning()
+        }
 
         guard let dev = MTLCreateSystemDefaultDevice(),
               let queue = dev.makeCommandQueue() else {
@@ -5707,7 +5936,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         bulletYOffsetM: Float? = nil,
         bulletOrbitActive: Bool? = nil,
         videoBgRemoved: Bool? = nil,
-        leverArm: [NSNumber]? = nil
+        leverArm: [NSNumber]? = nil,
+        roomBox: [String: Any]? = nil
     ) {
         if let vm = viewMode {
             let nextVm = (vm == "sbs") ? "sbs" : "mono"
@@ -5718,6 +5948,49 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let la = leverArm, la.count >= 3 {
             poseFusion.setLeverArm(SIMD3<Float>(la[0].floatValue, la[1].floatValue, la[2].floatValue))
+        }
+        if let rbDict = roomBox {
+            let rbF = floatParam(rbDict, "front", 0.0)
+            let rbB = floatParam(rbDict, "back", 0.0)
+            let rbL = floatParam(rbDict, "left", 0.0)
+            let rbR = floatParam(rbDict, "right", 0.0)
+            let rbFl = floatParam(rbDict, "floorY", activeRoomFloorY)
+            let rbCe = floatParam(rbDict, "ceilY", rbFl + 2.75)
+            let rbYaw = floatParam(rbDict, "yawDeg", 0.0)
+            var rbPoly: [SIMD2<Float>] = []
+            if let rawPoly = rbDict["polygon"] as? [[Any]] {
+                for pt in rawPoly {
+                    if pt.count >= 2,
+                       let px = SpatialHdrMetalView.numericFloat(pt[0]),
+                       let pz = SpatialHdrMetalView.numericFloat(pt[1]),
+                       px.isFinite && pz.isFinite {
+                        rbPoly.append(SIMD2<Float>(px, pz))
+                    }
+                }
+                if rbPoly.count < 4 { rbPoly.removeAll() }
+            }
+            if rbF > 0.45 && rbB > 0.45 && rbL > 0.45 && rbR > 0.45 && rbCe > rbFl + 0.8 {
+                let targetEnvId = environmentId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? environmentId!.trimmingCharacters(in: .whitespacesAndNewlines)
+                    : v2EnvId
+                let targetCanon = resolveEnvSpec(targetEnvId).canonicalId
+                let parsedSpec = RoomBoxSpec(
+                    front: rbF, back: rbB, left: rbL, right: rbR,
+                    floorY: rbFl, ceilY: rbCe, yawDeg: rbYaw, polygon: rbPoly
+                )
+                roomAssetLock.lock()
+                v2RoomBoxOverrides[targetCanon] = parsedSpec
+                roomAssetLock.unlock()
+                if activeRoomShellEnvId == targetCanon, let dev = device,
+                   let boxShell = SpzCodec.buildAnalyticalRoomBoxGeometry(device: dev, roomBox: parsedSpec) {
+                    roomShellVertBuf = boxShell.vb
+                    roomShellIdxBuf = boxShell.ib
+                    roomShellIdxCount = boxShell.idxCount
+                    activeRoomUsesAnalyticalErp = true
+                    activeRoomHasDepthMesh = true
+                    activeRoomFloorY = rbFl
+                }
+            }
         }
         if let bm = bulletMode {
             v2BulletMode = (bm == "scene") ? "scene" : "full"
@@ -6301,6 +6574,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
         let poseSnap = poseFusion.evaluate(nowSec: now, frameLock: v2FrameLock)
+        let emitEnvSpec = resolveEnvSpec(v2EnvId)
+        let emitEntry = currentManifestEntryForEnv(emitEnvSpec.canonicalId)
+        let emitAw = SpatialHdrMetalView.clampHeadPosToRoomAirWall(
+            headPos: poseSnap.headPos,
+            canonicalEnvId: emitEnvSpec.canonicalId,
+            manifestEntry: emitEntry
+        )
+        var awDict: [String: Any] = [
+            "clamped": emitAw.clamped,
+            "intensity": Double(emitAw.intensity),
+            "pos": [Double(emitAw.pos.x), Double(emitAw.pos.y), Double(emitAw.pos.z)],
+            "wallPoint": [Double(emitAw.wallPoint.x), Double(emitAw.wallPoint.y), Double(emitAw.wallPoint.z)]
+        ]
+        if let w = emitAw.wall { awDict["wall"] = w }
+        if emitAw.distToWallM.isFinite { awDict["distToWallM"] = Double(emitAw.distToWallM) }
         var payload: [String: Any] = [
             "currentTime": curTime,
             "currentTimeSec": curTime,
@@ -6321,7 +6609,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "headQuat": [Double(poseSnap.headQuat.imag.x), Double(poseSnap.headQuat.imag.y), Double(poseSnap.headQuat.imag.z), Double(poseSnap.headQuat.real)],
             "dof": poseSnap.dof,
             "trackingState": poseSnap.trackingState,
-            "resetSeq": Int(poseSnap.resetSeq)
+            "resetSeq": Int(poseSnap.resetSeq),
+            "airWall": awDict
         ]
         if !v2ActiveMomentId.isEmpty {
             payload["momentId"] = v2ActiveMomentId
@@ -6595,8 +6884,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private func currentManifestEntryForEnv(_ canonicalEnvId: String) -> RoomManifestEntry? {
         roomAssetLock.lock()
         let entry = parsedRoomManifest[canonicalEnvId]
+        let rbOverride = v2RoomBoxOverrides[canonicalEnvId]
         roomAssetLock.unlock()
-        return entry ?? SpzCodec.defaultRoomManifestEntries()[canonicalEnvId]
+        guard var base = entry ?? SpzCodec.defaultRoomManifestEntries()[canonicalEnvId] else {
+            return nil
+        }
+        if let ov = rbOverride {
+            base.roomBox = ov
+        }
+        return base
     }
 
     private static func smartClipSceneHarmonyTint(
@@ -6753,34 +7049,59 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var nearestPoint = SIMD3<Float>(headPos.x, cy, headPos.z)
 
         if let rb = manifestEntry?.roomBox, rb.polygon.count >= 4 {
+            let poly = rb.polygon
             let yawRad = rb.yawDeg * Float.pi / 180.0
             let cosY = cosf(yawRad)
             let sinY = sinf(yawRad)
             var lx = headPos.x * cosY - headPos.z * sinY
             var lz = headPos.x * sinY + headPos.z * cosY
             let effCush = max(0.04, min(cushion, 0.16))
-            var prevEdgeIdx = -1
-            for iter in 0..<2 {
-                let q = queryRoomPolygon2D(px: lx, pz: lz, poly: rb.polygon)
-                if iter > 0 && q.edgeIdx == prevEdgeIdx { break }
-                prevEdgeIdx = q.edgeIdx
-                let clear = q.signedDist - wallM
-                if clear < effCush {
-                    let over = effCush - clear
-                    let targetClear = effCush - effCush * tanhf(over / effCush)
-                    if q.inside && q.dist > 1e-5 {
-                        let push = targetClear - clear
-                        lx += ((lx - q.wx) / q.dist) * push
-                        lz += ((lz - q.wz) / q.dist) * push
-                    } else {
-                        lx = q.wx + q.inNx * (wallM + targetClear)
-                        lz = q.wz + q.inNz * (wallM + targetClear)
+            let softReq = wallM + effCush
+            let q0 = queryRoomPolygon2D(px: lx, pz: lz, poly: poly)
+            var qFinal = q0
+            if !(q0.inside && q0.signedDist >= softReq) {
+                let r = hypotf(lx, lz)
+                if r > 1e-5 {
+                    let dx = lx / r
+                    let dz = lz / r
+                    // Exact continuous radial bisection onto star-shaped safe interior (zero reflex-corner teleport jump!)
+                    var loS: Float = 0.0
+                    var hiS: Float = r
+                    for _ in 0..<16 {
+                        let mid = 0.5 * (loS + hiS)
+                        let qm = queryRoomPolygon2D(px: dx * mid, pz: dz * mid, poly: poly)
+                        if qm.inside && qm.signedDist >= softReq {
+                            loS = mid
+                        } else {
+                            hiS = mid
+                        }
                     }
-                } else {
-                    break
+                    let rSoft = loS
+                    var loH: Float = rSoft
+                    var hiH: Float = max(r, rSoft + effCush * 3.0)
+                    for _ in 0..<6 {
+                        let qh = queryRoomPolygon2D(px: dx * hiH, pz: dz * hiH, poly: poly)
+                        if !qh.inside || qh.signedDist <= wallM { break }
+                        hiH *= 1.5
+                    }
+                    for _ in 0..<16 {
+                        let mid = 0.5 * (loH + hiH)
+                        let qm = queryRoomPolygon2D(px: dx * mid, pz: dz * mid, poly: poly)
+                        if qm.inside && qm.signedDist >= wallM {
+                            loH = mid
+                        } else {
+                            hiH = mid
+                        }
+                    }
+                    let rHard = loH
+                    let span = max(Float(0.01), rHard - rSoft)
+                    let over = max(Float(0.0), r - rSoft)
+                    let rClamped = rSoft + span * tanhf(over / span)
+                    lx = dx * rClamped
+                    lz = dz * rClamped
+                    qFinal = queryRoomPolygon2D(px: lx, pz: lz, poly: poly)
                 }
             }
-            let qFinal = queryRoomPolygon2D(px: lx, pz: lz, poly: rb.polygon)
             cx = lx * cosY + lz * sinY
             cz = -lx * sinY + lz * cosY
             let wxW = qFinal.wx * cosY + qFinal.wz * sinY
@@ -6840,7 +7161,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let clampedPos = SIMD3<Float>(cx, cy, cz)
         let clamped = abs(cx - headPos.x) > 1e-4 || abs(cy - headPos.y) > 1e-4 || abs(cz - headPos.z) > 1e-4
-        let t = min(max((warnBand - nearestClearance) / warnBand, 0.0), 1.0)
+        let rawT: Float = (nearestClearance <= 1e-3) ? 1.0 : ((warnBand - nearestClearance) / warnBand)
+        let t = min(max(rawT, 0.0), 1.0)
         let intensity = t * t * (3.0 - 2.0 * t)
         return (clampedPos, clamped, intensity, intensity > 0.01 ? nearestSide : nil, max(0.0, nearestClearance + wallM), nearestPoint)
     }
@@ -8573,8 +8895,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if envChanged || roomShellVertBuf == nil || roomShellIdxBuf == nil || roomShellIdxCount == 0 {
             roomAssetLock.lock()
             let instantEntry = parsedRoomManifest[targetKey] ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
+            let instantRbOverride = v2RoomBoxOverrides[targetKey]
             roomAssetLock.unlock()
-            if let rb = instantEntry?.roomBox,
+            if let rb = instantRbOverride ?? instantEntry?.roomBox,
                let boxShell = SpzCodec.buildAnalyticalRoomBoxGeometry(device: dev, roomBox: rb) {
                 roomShellVertBuf = boxShell.vb
                 roomShellIdxBuf = boxShell.ib
@@ -8813,7 +9136,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         self.roomPanoCache[canonicalId] = (tex: loadedErp, rev: roomCacheRev)
                         self.roomPanoCacheOrder.removeAll(where: { $0 == canonicalId })
                         self.roomPanoCacheOrder.append(canonicalId)
-                        while self.roomPanoCacheOrder.count > 2 {
+                        let panoCacheLimit = ProcessInfo.processInfo.physicalMemory < 6_000_000_000 ? 1 : 2
+                        while self.roomPanoCacheOrder.count > panoCacheLimit {
                             let evictKey = self.roomPanoCacheOrder.removeFirst()
                             self.roomPanoCache.removeValue(forKey: evictKey)
                         }
@@ -8824,7 +9148,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             // 3. Build exact 6-plane analytical Manhattan room box (0 ripple, 0 corner warp) when `roomBox` is present,
             //    or fall back to the 160x80 8-bit grayscale depth PNG mesh for open/outdoor environments.
-            if let rb = entry?.roomBox,
+            self.roomAssetLock.lock()
+            let asyncRbOverride = self.v2RoomBoxOverrides[canonicalId]
+            self.roomAssetLock.unlock()
+            if let rb = asyncRbOverride ?? entry?.roomBox,
                let boxShell = SpzCodec.buildAnalyticalRoomBoxGeometry(device: dev, roomBox: rb) {
                 DispatchQueue.main.async {
                     guard self.roomLoadGeneration == myGen else { return }
@@ -10987,7 +11314,17 @@ private struct RoomBoxSpec: Sendable {
         self.floorY = floorY
         self.ceilY = ceilY
         self.yawDeg = yawDeg
-        self.polygon = polygon
+        if polygon.count >= 4 {
+            var area2: Float = 0.0
+            for i in 0..<polygon.count {
+                let a = polygon[i]
+                let b = polygon[(i + 1) % polygon.count]
+                area2 += a.x * b.y - b.x * a.y
+            }
+            self.polygon = (area2 >= 0.0) ? polygon : Array(polygon.reversed())
+        } else {
+            self.polygon = polygon
+        }
     }
 }
 

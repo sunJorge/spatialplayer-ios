@@ -1409,15 +1409,17 @@ export class SixDofPoseController {
 
   setZNearLimit(maxNearM) {
     if (Number.isFinite(maxNearM)) {
-      const roomZNear = this._roomWalkableBounds ? Math.abs(this._roomWalkableBounds.minZ || 0) : 0;
-      this._tetherMaxZNear = clamp(Math.max(Number(maxNearM), roomZNear), 0.22, 8.0);
+      const wb = this._roomWalkableBounds;
+      const roomZSpan = wb ? Math.max(Math.abs(wb.minZ || 0), (wb.maxZ - wb.minZ) + 0.5) : 0;
+      this._tetherMaxZNear = clamp(Math.max(Number(maxNearM), roomZSpan), 0.22, 12.0);
     }
     return this._tetherMaxZNear;
   }
 
   /**
-   * Adapts 6DoF workspace tether limits dynamically to the active spatial room's true architectural bounds
-   * so VR full-room walking stays 1:1 linear everywhere inside the room up to the soft air-wall.
+   * Adapts 6DoF workspace tether limits dynamically to the active spatial room's full architectural span
+   * so starting from a custom Mono coordinate near one wall and walking all the way to the opposite wall
+   * stays strictly 1:1 linear (knee = 0.80 * tetherMax > full room span) with zero premature rubber-banding.
    */
   setRoomWalkableBounds(bounds = null) {
     if (!bounds || typeof bounds !== 'object') {
@@ -1431,11 +1433,14 @@ export class SixDofPoseController {
     const minZ = Number.isFinite(bounds.minZ) ? bounds.minZ : -2.2;
     const maxZ = Number.isFinite(bounds.maxZ) ? bounds.maxZ : 1.8;
     this._roomWalkableBounds = { minX, maxX, minY, maxY, minZ, maxZ, finite: Boolean(bounds.finite) };
-    // Expand workspace tether past true architectural walls so real room air-wall is the sole boundary!
-    this._tetherMaxX = clamp(Math.max(1.25, Math.abs(minX) + 0.5, Math.abs(maxX) + 0.5), 0.40, 8.0);
-    this._tetherMaxY = clamp(Math.max(0.72, Math.abs(minY) + 0.3, Math.abs(maxY) + 0.3), 0.30, 4.0);
-    this._tetherMaxZNear = clamp(Math.max(this._tetherMaxZNear, Math.abs(minZ) + 0.5), 0.22, 8.0);
-    this._tetherMaxZFar = clamp(Math.max(1.25, Math.abs(maxZ) + 0.5), 0.40, 8.0);
+    const spanX = Math.max(0.5, maxX - minX);
+    const spanY = Math.max(0.5, maxY - minY);
+    const spanZ = Math.max(0.5, maxZ - minZ);
+    // Guarantee the 80% linear knee exceeds full wall-to-wall room traversal from ANY custom starting coordinate!
+    this._tetherMaxX = clamp(Math.max(1.25, (spanX + 0.5) / 0.80), 0.40, 12.0);
+    this._tetherMaxY = clamp(Math.max(0.72, (spanY + 0.3) / 0.80), 0.30, 6.0);
+    this._tetherMaxZNear = clamp(Math.max(this._tetherMaxZNear, (spanZ + 0.5) / 0.94), 0.22, 12.0);
+    this._tetherMaxZFar = clamp(Math.max(1.25, (spanZ + 0.5) / 0.80), 0.40, 12.0);
     return { ...this._roomWalkableBounds };
   }
 

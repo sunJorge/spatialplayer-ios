@@ -866,20 +866,21 @@ public final class SpatialGameLoopRunner {
             async function waitRoomReady(envId) {
               api.setEnvironment(envId);
               await sd.setViewConfig({ environmentId: envId });
-              const deadline = Date.now() + 4000;
+              const deadline = Date.now() + 6000;
               while (Date.now() < deadline) {
                 const st = await sd.setViewConfig({ environmentId: envId });
-                if (st && st.poseState && st.poseState.panoLoaded === true) break;
+                const ps = st && st.poseState;
+                if (ps && ps.panoLoaded === true && ps.meshesLoaded !== false) break;
                 await new Promise(r => setTimeout(r, 120));
               }
               await settleFrames(10);
             }
 
-            // 9a. cozy_pink_bedroom custom off-center 6DoF Mono & VR SBS
+            // 9a. cozy_pink_bedroom custom off-center 6DoF Mono -> real VR SBS manualOffset handoff
             await api.setViewMode('mono');
             await waitRoomReady('cozy_pink_bedroom');
             const bedCustom = { x: -1.25, y: -0.05, z: 0.40, yawDeg: 28, pitchDeg: -10, rollDeg: 0 };
-            api.setHeadPose(bedCustom);
+            api.setHeadPose(bedCustom, { saveAsHome: true });
             const rBedMono = await sd.setViewConfig({
               environmentId: 'cozy_pink_bedroom',
               viewMode: 'mono',
@@ -891,7 +892,31 @@ public final class SpatialGameLoopRunner {
             const bedMonoFile = targetClip + '__bedroom_custom_mono.png';
             const bedMonoUp = await uploadPng(bedMonoFile, bedMonoPng);
 
+            // Real Mono -> VR SBS handoff via manualOffset + live VR yaw (+45 deg) replay (verifies 0 Dutch-roll!)
             await api.setViewMode('sbs');
+            const handoffT0 = Date.now();
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'sbs',
+              manualHeadPose: { clear: true },
+              manualOffset: { ...bedCustom },
+              replayPoseSample: { x: 0, y: 0, z: 0, qx: 0, qy: 0, qz: 0, qw: 1, tsMs: handoffT0, cameraTimestampMs: handoffT0, tracking: 'tracking', dof: 6 }
+            });
+            const a45 = 45 * Math.PI / 180;
+            const rVrHandoff = await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'sbs',
+              replayPoseSample: { x: 0, y: 0, z: 0, qx: 0, qy: Math.sin(a45 * 0.5), qz: 0, qw: Math.cos(a45 * 0.5), tsMs: handoffT0 + 16, cameraTimestampMs: handoffT0 + 16, tracking: 'tracking', dof: 6 }
+            });
+            const hPs = (rVrHandoff && rVrHandoff.poseState) ? rVrHandoff.poseState : null;
+            let vrHandoffRollDeg = 999;
+            let vrHandoffPosRetained = false;
+            if (hPs && Array.isArray(hPs.quat) && hPs.quat.length >= 4 && Array.isArray(hPs.pos) && hPs.pos.length >= 3) {
+              const [qx, qy, qz, qw] = hPs.quat;
+              vrHandoffRollDeg = Math.abs(Math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qx * qx + qz * qz)) * 180 / Math.PI);
+              vrHandoffPosRetained = (Math.abs(hPs.pos[0] - bedCustom.x) < 0.08 && Math.abs(hPs.pos[2] - bedCustom.z) < 0.08);
+            }
+
             await sd.setViewConfig({
               environmentId: 'cozy_pink_bedroom',
               viewMode: 'sbs',
@@ -906,7 +931,7 @@ public final class SpatialGameLoopRunner {
             await api.setViewMode('mono');
             await waitRoomReady('seaside_villa_suite');
             const villaCustom = { x: -1.85, y: 0.0, z: 0.75, yawDeg: 35, pitchDeg: -6, rollDeg: 0 };
-            api.setHeadPose(villaCustom);
+            api.setHeadPose(villaCustom, { saveAsHome: true });
             const rVillaMono = await sd.setViewConfig({
               environmentId: 'seaside_villa_suite',
               viewMode: 'mono',
@@ -959,10 +984,17 @@ public final class SpatialGameLoopRunner {
               bedMonoUp.saved && bedSbsUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved &&
               (rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox === true) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
+              (rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false) &&
+              (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false) &&
+              vrHandoffPosRetained && vrHandoffRollDeg < 0.5 &&
               (awState && awState.clamped === true && awState.wall === 'left' && Array.isArray(awState.pos) && awState.pos[0] > -3.90)
             );
             fullRoomRes.bedroomExactRoomBox = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox);
             fullRoomRes.villaExactRoomBox = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox);
+            fullRoomRes.bedroomMeshesLoaded = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false);
+            fullRoomRes.villaMeshesLoaded = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false);
+            fullRoomRes.vrHandoffRollDeg = Math.round(vrHandoffRollDeg * 1000) / 1000;
+            fullRoomRes.vrHandoffPosRetained = vrHandoffPosRetained;
             fullRoomRes.airWall = awState;
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,

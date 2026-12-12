@@ -265,6 +265,10 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     private var lastLinAcc: [Double] = [0.0, 0.0, 0.0]
     private var lastLinAccMag: Double = 0.0
     private var linAccOnlyStreamActive: Bool = false
+    private var lastRawGyroDev: SIMD3<Double> = .zero
+    private var lastRawGyroTsSec: TimeInterval = 0.0
+    private var hwGyroBiasDev: SIMD3<Double> = .zero
+    private var hasHwGyroBias: Bool = false
 
     private var replayLoopActive: Bool = false
     private var replayCompleted: Bool = false
@@ -903,6 +907,10 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         hasLinAccSample = false
         lastLinAcc = [0.0, 0.0, 0.0]
         lastLinAccMag = 0.0
+        lastRawGyroDev = .zero
+        lastRawGyroTsSec = 0.0
+        hwGyroBiasDev = .zero
+        hasHwGyroBias = false
         let needAuxLinAcc = !deviceMotion3DofActive && motionManager.isDeviceMotionAvailable
         linAccOnlyStreamActive = needAuxLinAcc
         stateLock.unlock()
@@ -915,7 +923,26 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                 let axDev = SpatialPosePlugin.finiteOrDefault(dm.userAcceleration.x) * g
                 let ayDev = SpatialPosePlugin.finiteOrDefault(dm.userAcceleration.y) * g
                 let azDev = SpatialPosePlugin.finiteOrDefault(dm.userAcceleration.z) * g
+                let calWx = SpatialPosePlugin.finiteOrDefault(dm.rotationRate.x)
+                let calWy = SpatialPosePlugin.finiteOrDefault(dm.rotationRate.y)
+                let calWz = SpatialPosePlugin.finiteOrDefault(dm.rotationRate.z)
+                let dmTs = dm.timestamp
                 self.stateLock.lock()
+                // Cross-calibrate 200Hz raw CMGyroData bias against Apple's factory+runtime bias-calibrated
+                // CMDeviceMotion.rotationRate (works even while moving, eliminating MEMS bias head-lock drift!)
+                if self.lastRawGyroTsSec > 0.0 && abs(dmTs - self.lastRawGyroTsSec) <= 0.018 {
+                    let calVec = SIMD3<Double>(calWx, calWy, calWz)
+                    let estBias = self.lastRawGyroDev - calVec
+                    let estMag = simd_length(estBias)
+                    if estMag.isFinite && estMag < 0.25 {
+                        if !self.hasHwGyroBias {
+                            self.hwGyroBiasDev = estBias
+                            self.hasHwGyroBias = true
+                        } else {
+                            self.hwGyroBiasDev += (estBias - self.hwGyroBiasDev) * 0.12
+                        }
+                    }
+                }
                 let uiOri = self.cachedInterfaceOrientation
                 let ax: Double
                 let ay: Double
@@ -947,15 +974,20 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             // Convert portrait CoreMotion gyro (rad/s) into Landscape Right-Handed +Y Up frame:
             // UIInterfaceOrientation.landscapeRight (home on right = Android ROTATION_90): +X = -wy, +Y = +wx, +Z = +wz
             // UIInterfaceOrientation.landscapeLeft  (home on left  = Android ROTATION_270): +X = +wy, +Y = -wx, +Z = +wz
-            let wxDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.x)
-            let wyDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.y)
-            let wzDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.z)
+            let rawWxDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.x)
+            let rawWyDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.y)
+            let rawWzDev = SpatialPosePlugin.finiteOrDefault(gyroData.rotationRate.z)
 
             self.stateLock.lock()
             guard self.running else {
                 self.stateLock.unlock()
                 return
             }
+            self.lastRawGyroDev = SIMD3<Double>(rawWxDev, rawWyDev, rawWzDev)
+            self.lastRawGyroTsSec = tsSec
+            let wxDev = self.hasHwGyroBias ? (rawWxDev - self.hwGyroBiasDev.x) : rawWxDev
+            let wyDev = self.hasHwGyroBias ? (rawWyDev - self.hwGyroBiasDev.y) : rawWyDev
+            let wzDev = self.hasHwGyroBias ? (rawWzDev - self.hwGyroBiasDev.z) : rawWzDev
             if self.imuWindowStartSec == 0.0 {
                 self.imuWindowStartSec = tsSec
                 self.imuWindowSamples = 0

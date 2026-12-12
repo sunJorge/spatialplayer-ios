@@ -506,7 +506,7 @@ export function getRoomWalkableBounds(envIdOrMeta) {
       .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
       .map((p) => [Number(p[0]), Number(p[1])])
     : null;
-  const polygon = (rawPoly && rawPoly.length >= 4) ? rawPoly : null;
+  const polygon = (rawPoly && rawPoly.length >= 4) ? normalizeRoomPolygonCW(rawPoly) : null;
   const yawDeg = Number.isFinite(Number(rb?.yawDeg)) ? Number(rb.yawDeg) : 0;
 
   return {
@@ -530,6 +530,17 @@ export function getRoomWalkableBounds(envIdOrMeta) {
     polygon,
     yawDeg,
   };
+}
+
+function normalizeRoomPolygonCW(poly) {
+  if (!Array.isArray(poly) || poly.length < 4) return poly;
+  let signedArea2 = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    signedArea2 += a[0] * b[1] - b[0] * a[1];
+  }
+  return signedArea2 >= 0 ? poly : [...poly].reverse();
 }
 
 function queryRoomPolygon2D(px, pz, poly) {
@@ -593,6 +604,8 @@ function classifyHorizontalWallSide(inNx, inNz) {
  * Inside the walkable interior (away from real walls), returns the EXACT input coordinates unchanged
  * (`intensity = 0`, `clamped = false`). Approaching a real wall triggers a smooth tanh cushion and
  * returns soft air-wall intensity (`0..1`), nearest wall side, and world-space wall contact point.
+ * For star-shaped polygon rooms (including concave L-steps and diagonal chamfers), uses radial
+ * safe-region bisection so sliding around reflex corners is strictly continuous (zero teleport jumps).
  */
 export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
   const b = (boundsOrEnvId && typeof boundsOrEnvId === 'object' && Number.isFinite(boundsOrEnvId.minX))
@@ -624,6 +637,7 @@ export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
   let cz;
   let nearest;
   if (Array.isArray(b.polygon) && b.polygon.length >= 4) {
+    const poly = normalizeRoomPolygonCW(b.polygon);
     const yawRad = ((Number(b.yawDeg) || 0) * Math.PI) / 180;
     const cosY = Math.cos(yawRad);
     const sinY = Math.sin(yawRad);
@@ -632,31 +646,46 @@ export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
     let lz = rx * sinY + rz * cosY;
     const effCush = Math.max(0.04, Math.min(b.cushion || 0.14, 0.16));
     const wallMargin = Math.max(0.18, b.wallMargin || ROOM_AIR_WALL_MARGIN_M);
-    let prevEdgeIdx = -1;
-    for (let iter = 0; iter < 2; iter++) {
-      const q = queryRoomPolygon2D(lx, lz, b.polygon);
-      if (iter > 0 && q.edgeIdx === prevEdgeIdx) break;
-      prevEdgeIdx = q.edgeIdx;
-      const clear = q.signedDist - wallMargin;
-      if (clear < effCush) {
-        const over = effCush - clear;
-        const targetClear = effCush - effCush * Math.tanh(over / effCush);
-        if (q.inside && q.dist > 1e-5) {
-          const push = targetClear - clear;
-          const dx = (lx - q.wx) / q.dist;
-          const dz = (lz - q.wz) / q.dist;
-          lx += dx * push;
-          lz += dz * push;
-        } else {
-          // Outside polygon: project cleanly inside along the edge's inward normal
-          lx = q.wx + q.inNx * (wallMargin + targetClear);
-          lz = q.wz + q.inNz * (wallMargin + targetClear);
+    const softReq = wallMargin + effCush;
+    const q0 = queryRoomPolygon2D(lx, lz, poly);
+    let qFinal = q0;
+    if (!(q0.inside && q0.signedDist >= softReq)) {
+      const r = Math.hypot(lx, lz);
+      if (r > 1e-5) {
+        const dx = lx / r;
+        const dz = lz / r;
+        // Exact continuous radial bisection onto star-shaped safe interior (zero reflex-corner jump!)
+        let loS = 0;
+        let hiS = r;
+        for (let i = 0; i < 16; i++) {
+          const mid = 0.5 * (loS + hiS);
+          const qm = queryRoomPolygon2D(dx * mid, dz * mid, poly);
+          if (qm.inside && qm.signedDist >= softReq) loS = mid;
+          else hiS = mid;
         }
-      } else {
-        break;
+        const rSoft = loS;
+        let loH = rSoft;
+        let hiH = Math.max(r, rSoft + effCush * 3.0);
+        for (let exp = 0; exp < 6; exp++) {
+          const qh = queryRoomPolygon2D(dx * hiH, dz * hiH, poly);
+          if (!qh.inside || qh.signedDist <= wallMargin) break;
+          hiH *= 1.5;
+        }
+        for (let i = 0; i < 16; i++) {
+          const mid = 0.5 * (loH + hiH);
+          const qm = queryRoomPolygon2D(dx * mid, dz * mid, poly);
+          if (qm.inside && qm.signedDist >= wallMargin) loH = mid;
+          else hiH = mid;
+        }
+        const rHard = loH;
+        const span = Math.max(0.01, rHard - rSoft);
+        const over = Math.max(0, r - rSoft);
+        const rClamped = rSoft + span * Math.tanh(over / span);
+        lx = dx * rClamped;
+        lz = dz * rClamped;
+        qFinal = queryRoomPolygon2D(lx, lz, poly);
       }
     }
-    const qFinal = queryRoomPolygon2D(lx, lz, b.polygon);
     // Rotate clamped position and wall contact point back to world space
     cx = lx * cosY + lz * sinY;
     cz = -lx * sinY + lz * cosY;
@@ -704,7 +733,8 @@ export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
   }
 
   const warnBand = Math.max(0.06, b.warnBand || 0.22);
-  const t = Math.max(0, Math.min(1, (warnBand - nearest.clearance) / warnBand));
+  const rawT = nearest.clearance <= 1e-3 ? 1 : ((warnBand - nearest.clearance) / warnBand);
+  const t = Math.max(0, Math.min(1, rawT));
   const intensity = t * t * (3 - 2 * t);
   const clamped = (Math.abs(cx - rx) > 1e-4) || (Math.abs(cy - ry) > 1e-4) || (Math.abs(cz - rz) > 1e-4);
 
@@ -1868,19 +1898,31 @@ void main() {
     }
   }
   vec3 finalCol = applyRoomHdrHarmony(baseSrgb);
-  // Sleek Apple-Vision-style surface-tangent hairline air-wall shimmer directly on the approached real wall
+  // Sleek Apple-Vision-style orthonormal surface-tangent hairline air-wall shimmer (vertical + horizontal lines on all walls & chamfers)
   if (uAirWallPos.w > 0.01) {
     float dW = length(vWorldPos - uAirWallPos.xyz);
     float radial = exp(-(dW * dW) / 0.14);
     float ring = exp(-pow((dW - 0.28) / 0.032, 2.0)) * 0.42;
-    vec3 surfN = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)) + vec3(1e-6));
+    vec3 dPdx = dFdx(vWorldPos);
+    vec3 dPdy = dFdy(vWorldPos);
+    vec3 rawN = cross(dPdx * 1024.0, dPdy * 1024.0);
+    float rawNLen = length(rawN);
+    vec3 surfN = rawNLen > 1e-6 ? (rawN / rawNLen) : vec3(0.0, 0.0, 1.0);
+    // Snap near-cardinal wall/floor normals to exact unit axes to eliminate 2x2-quad derivative noise
     vec3 absN = abs(surfN);
-    vec2 gridUv = (absN.y > 0.70)
-      ? vWorldPos.xz
-      : ((absN.x > absN.z) ? vWorldPos.zy : vWorldPos.xy);
-    vec2 gCoord = gridUv * 8.0;
-    vec2 gDist = abs(fract(gCoord - 0.5) - 0.5) / max(fwidth(gCoord), vec2(0.002));
-    float gridLine = 1.0 - min(min(gDist.x, gDist.y), 1.0);
+    if (absN.y > 0.96) surfN = vec3(0.0, sign(surfN.y), 0.0);
+    else if (absN.x > 0.96) surfN = vec3(sign(surfN.x), 0.0, 0.0);
+    else if (absN.z > 0.96) surfN = vec3(0.0, 0.0, sign(surfN.z));
+    vec3 refUp = abs(surfN.y) > 0.70 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+    vec3 tanU = normalize(cross(refUp, surfN));
+    vec3 tanV = cross(surfN, tanU);
+    vec2 gCoord = vec2(dot(vWorldPos, tanU), dot(vWorldPos, tanV)) * 8.0;
+    vec2 gFw = vec2(
+      (abs(dot(dPdx, tanU)) + abs(dot(dPdy, tanU))) * 8.0,
+      (abs(dot(dPdx, tanV)) + abs(dot(dPdy, tanV))) * 8.0
+    );
+    vec2 gDist = abs(fract(gCoord - 0.5) - 0.5) / max(gFw, vec2(0.002));
+    float gridLine = 1.0 - smoothstep(0.25, 1.35, min(gDist.x, gDist.y));
     float cue = uAirWallPos.w * (radial * (0.08 + 0.30 * gridLine) + ring * 0.18);
     finalCol = mix(finalCol, vec3(0.58, 0.90, 1.0), clamp(cue, 0.0, 0.36));
   }
@@ -4113,7 +4155,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
       Number.isFinite(Number(rb.right))
     );
     if (useExactBox) {
-      const boxKey = `${rb.front}|${rb.back}|${rb.left}|${rb.right}|${rb.floorY}|${rb.ceilY}`;
+      const polySig = Array.isArray(rb.polygon) ? rb.polygon.map((p) => `${p[0]},${p[1]}`).join(';') : '';
+      const boxKey = `${rb.front}|${rb.back}|${rb.left}|${rb.right}|${rb.floorY}|${rb.ceilY}|${polySig}`;
       let boxGeom = this._boxGeomCache.get(boxKey);
       if (!boxGeom) {
         boxGeom = buildAnalyticalRoomBoxGeometry(rb);
@@ -4828,6 +4871,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     if (isRealRoom) {
       this._applyRealRoomConfig(id);
     } else {
+      this._activeRoomBox = null;
       this._clearActiveRoomMeshes();
       this._clearActiveProps();
     }

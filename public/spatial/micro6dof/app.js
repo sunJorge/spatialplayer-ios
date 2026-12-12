@@ -1843,6 +1843,12 @@ function getActiveAirWallState() {
   if (state.envId === 'calib_room' || captureMode) {
     return { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [...state.headPos] };
   }
+  if (state.nativePlayerV2Active && state.nativePoseTelemetry?.airWall) {
+    const telAge = performance.now() - (state.nativePoseTelemetry.ts || 0);
+    if (Number.isFinite(telAge) && telAge >= 0 && telAge < 900) {
+      return state.nativePoseTelemetry.airWall;
+    }
+  }
   if (renderer && !state.nativePlayerV2Active && typeof renderer.getLastAirWallState === 'function') {
     return renderer.getLastAirWallState();
   }
@@ -1865,7 +1871,7 @@ function updateAirWallHud() {
   }
 }
 
-function syncRoom6DofUi(forceRebuildPresets = false) {
+function syncRoom6DofUi(forceRebuildPresets = false, skipSliderId = null) {
   if (typeof state === 'undefined' || !state || typeof poseController === 'undefined' || !poseController) return;
   const wb = getRoomWalkableBounds(state.envId);
   const snap = poseController.getManualPoseSnapshot();
@@ -1875,8 +1881,10 @@ function syncRoom6DofUi(forceRebuildPresets = false) {
     if (el) {
       el.min = String(+minV.toFixed(2));
       el.max = String(+maxV.toFixed(2));
-      const clV = Math.max(minV, Math.min(maxV, Number(val) || 0));
-      el.value = String(+clV.toFixed(2));
+      if (id !== skipSliderId) {
+        const clV = Math.max(minV, Math.min(maxV, Number(val) || 0));
+        el.value = String(+clV.toFixed(2));
+      }
     }
     if (vEl) vEl.textContent = fmt;
   };
@@ -2723,6 +2731,15 @@ function ingestNativePoseTelemetryEvent(ev) {
   const prevResetSeq = state.nativePoseTelemetry?.resetSeq ?? null;
   const hasResetSeq = Number.isFinite(ev.resetSeq);
   const nextResetSeq = hasResetSeq ? ev.resetSeq : prevResetSeq;
+  const rawAw = ev.airWall && typeof ev.airWall === 'object' ? ev.airWall : null;
+  const parsedAw = rawAw ? {
+    clamped: Boolean(rawAw.clamped),
+    intensity: Number.isFinite(Number(rawAw.intensity)) ? Number(rawAw.intensity) : 0,
+    wall: typeof rawAw.wall === 'string' ? rawAw.wall : null,
+    distToWallM: Number.isFinite(Number(rawAw.distToWallM)) ? Number(rawAw.distToWallM) : Infinity,
+    pos: Array.isArray(rawAw.pos) && rawAw.pos.length >= 3 ? [Number(rawAw.pos[0]) || 0, Number(rawAw.pos[1]) || 0, Number(rawAw.pos[2]) || 0] : [rawPos[0], rawPos[1], rawPos[2]],
+    wallPoint: Array.isArray(rawAw.wallPoint) && rawAw.wallPoint.length >= 3 ? [Number(rawAw.wallPoint[0]) || 0, Number(rawAw.wallPoint[1]) || 0, Number(rawAw.wallPoint[2]) || 0] : [rawPos[0], rawPos[1], rawPos[2]],
+  } : (state.nativePoseTelemetry?.airWall || null);
   state.nativePoseTelemetry = {
     headPos: [rawPos[0], rawPos[1], rawPos[2]],
     headQuat: [qx, qy, qz, qw],
@@ -2731,8 +2748,12 @@ function ingestNativePoseTelemetryEvent(ev) {
       ? ev.trackingState
       : (state.nativePoseTelemetry?.trackingState || 'unknown'),
     resetSeq: nextResetSeq,
+    airWall: parsedAw,
     ts: performance.now(),
   };
+  if (rawAw && state.viewMode !== 'sbs') {
+    updateAirWallHud();
+  }
   if (hasResetSeq && prevResetSeq !== null && ev.resetSeq !== prevResetSeq) {
     vrBoxUi.onRecenter();
   }
@@ -3208,7 +3229,6 @@ function buildNativeV2ViewConfigPayload() {
     fovDeg: calib.fovDeg,
     lockHalfScreen: Boolean(calib.lockHalfScreen),
     roomBox: roomMeta?.roomBox || null,
-    airWallBounds: getRoomWalkableBounds(state.envId),
     leverArm: poseController.getRecommendedLeverArm(state.viewMode),
   };
 }
@@ -7721,6 +7741,8 @@ bindPlacementSlider('place-x', 'offsetX');
 bindPlacementSlider('place-z', 'offsetZ');
 
 // Custom Full-Room 6DoF Camera Coordinate & Viewpoint Controls (Mono -> VR seamless handoff)
+// Note: pass raw slider coordinates directly into setHeadPose so the renderer applies the single C∞ soft
+// air-wall cushion ONCE (zero double-clamping drift, zero slider-thumb fighting near real walls!).
 const bindCamPoseSlider = (id, key) => {
   const el = document.getElementById(id);
   if (!el) return;
@@ -7736,20 +7758,17 @@ const bindCamPoseSlider = (id, key) => {
       pitchDeg: key === 'pitchDeg' ? val : snap.pitchDeg,
       rollDeg: snap.rollDeg || 0,
     };
-    const aw = state.envId === 'calib_room'
-      ? { pos: [next.x, next.y, next.z] }
-      : clampHeadPosToRoomAirWall([next.x, next.y, next.z], state.envId);
     setHeadPose({
-      x: aw.pos[0],
-      y: aw.pos[1],
-      z: aw.pos[2],
+      x: next.x,
+      y: next.y,
+      z: next.z,
       yawDeg: next.yawDeg,
       pitchDeg: next.pitchDeg,
       rollDeg: next.rollDeg,
     }, true);
     state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
     saveCurrentClipSceneTuning({ immediate: false });
-    syncRoom6DofUi(false);
+    syncRoom6DofUi(false, id);
   });
 };
 bindCamPoseSlider('cam-x', 'x');
