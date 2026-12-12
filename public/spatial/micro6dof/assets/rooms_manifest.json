@@ -1,6 +1,6 @@
 {
   "schema": "spatial_rooms_manifest/2",
-  "rev": "20261212-v2329",
+  "rev": "20261212-v2330",
   "rooms": [
     {
       "id": "cozy_pink_bedroom",
@@ -8,8 +8,8 @@
       "shortLabel": "粉色卧室",
       "erp": "cozy_pink_bedroom_erp.jpg",
       "depth": "cozy_pink_bedroom_depth.png",
-      "dMinM": 1.03,
-      "dMaxM": 3.81,
+      "dMinM": 1.06,
+      "dMaxM": 3.28,
       "floorY": -1.35,
       "yawOffsetDeg": -90,
       "props": [],
@@ -92,12 +92,12 @@
       ],
       "roomMetrics": {
         "floorY": -1.35,
-        "ceilY": 1.38,
-        "roomHeightM": 2.73,
-        "frontWallDistM": 2.45,
-        "leftWallDistM": 2.269,
-        "rightWallDistM": 2.214,
-        "backWallDistM": 1.128,
+        "ceilY": 1.381,
+        "roomHeightM": 2.731,
+        "frontWallDistM": 2.449,
+        "leftWallDistM": 2.27,
+        "rightWallDistM": 2.174,
+        "backWallDistM": 1.127,
         "minWallDistM": 1.114,
         "safeStageDistM": 1.62,
         "safeWalkRadiusM": 0.613,
@@ -141,7 +141,37 @@
         "right": 2.161,
         "floorY": -1.35,
         "ceilY": 1.38,
-        "yawDeg": 0.0
+        "yawDeg": 0.0,
+        "polygon": [
+          [
+            -2.215,
+            -0.717
+          ],
+          [
+            -1.549,
+            -2.39
+          ],
+          [
+            1.521,
+            -2.39
+          ],
+          [
+            2.161,
+            -0.717
+          ],
+          [
+            2.161,
+            0.45
+          ],
+          [
+            1.14,
+            1.1
+          ],
+          [
+            -2.215,
+            1.1
+          ]
+        ]
       }
     },
     {
@@ -150,8 +180,8 @@
       "shortLabel": "海景别墅",
       "erp": "seaside_villa_suite_erp.jpg",
       "depth": "seaside_villa_suite_depth.png",
-      "dMinM": 1.2,
-      "dMaxM": 5.18,
+      "dMinM": 1.23,
+      "dMaxM": 4.93,
       "floorY": -1.35,
       "yawOffsetDeg": -90,
       "props": [],
@@ -219,12 +249,12 @@
       ],
       "roomMetrics": {
         "floorY": -1.35,
-        "ceilY": 1.951,
-        "roomHeightM": 3.301,
+        "ceilY": 1.818,
+        "roomHeightM": 3.168,
         "frontWallDistM": 1.312,
-        "leftWallDistM": 3.981,
-        "rightWallDistM": 2.376,
-        "backWallDistM": 2.02,
+        "leftWallDistM": 3.948,
+        "rightWallDistM": 2.351,
+        "backWallDistM": 2.019,
         "minWallDistM": 1.296,
         "safeStageDistM": 1.12,
         "safeWalkRadiusM": 0.713,
@@ -267,8 +297,42 @@
         "left": 3.93,
         "right": 2.319,
         "floorY": -1.35,
-        "ceilY": 1.95,
-        "yawDeg": 0.0
+        "ceilY": 1.817,
+        "yawDeg": 0.0,
+        "polygon": [
+          [
+            -3.93,
+            -0.762
+          ],
+          [
+            -1.635,
+            -0.762
+          ],
+          [
+            -1.635,
+            -1.28
+          ],
+          [
+            2.319,
+            -1.28
+          ],
+          [
+            2.319,
+            0.767
+          ],
+          [
+            1.314,
+            0.767
+          ],
+          [
+            1.314,
+            1.97
+          ],
+          [
+            -3.93,
+            1.97
+          ]
+        ]
       }
     },
     {

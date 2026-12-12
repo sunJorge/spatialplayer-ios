@@ -186,8 +186,8 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       label: '温馨粉调卧室',
       erp: 'cozy_pink_bedroom_erp.jpg',
       depth: 'cozy_pink_bedroom_depth.png',
-      dMinM: 1.03,
-      dMaxM: 3.81,
+      dMinM: 1.06,
+      dMaxM: 3.28,
       floorY: -1.35,
       ceilY: 1.38,
       rx: 2.215,
@@ -203,6 +203,15 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
         floorY: -1.35,
         ceilY: 1.38,
         yawDeg: 0.0,
+        polygon: [
+          [-2.215, -0.717],
+          [-1.549, -2.39],
+          [1.521, -2.39],
+          [2.161, -0.717],
+          [2.161, 0.45],
+          [1.14, 1.1],
+          [-2.215, 1.1],
+        ],
       },
       roomMetrics: {
         floorY: -1.35,
@@ -236,10 +245,10 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       label: '海景别墅套房',
       erp: 'seaside_villa_suite_erp.jpg',
       depth: 'seaside_villa_suite_depth.png',
-      dMinM: 1.2,
-      dMaxM: 5.18,
+      dMinM: 1.23,
+      dMaxM: 4.93,
       floorY: -1.35,
-      ceilY: 1.95,
+      ceilY: 1.817,
       rx: 3.93,
       rz: 1.97,
       yawOffsetDeg: -90,
@@ -251,13 +260,23 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
         left: 3.93,
         right: 2.319,
         floorY: -1.35,
-        ceilY: 1.95,
+        ceilY: 1.817,
         yawDeg: 0.0,
+        polygon: [
+          [-3.93, -0.762],
+          [-1.635, -0.762],
+          [-1.635, -1.28],
+          [2.319, -1.28],
+          [2.319, 0.767],
+          [1.314, 0.767],
+          [1.314, 1.97],
+          [-3.93, 1.97],
+        ],
       },
       roomMetrics: {
         floorY: -1.35,
-        ceilY: 1.951,
-        roomHeightM: 3.301,
+        ceilY: 1.817,
+        roomHeightM: 3.167,
         frontWallDistM: 1.312,
         leftWallDistM: 3.981,
         rightWallDistM: 2.376,
@@ -482,6 +501,14 @@ export function getRoomWalkableBounds(envIdOrMeta) {
   const minY = Math.min(-0.15, floorY + floorMargin);
   const maxY = Math.max(0.25, Math.min(isOutdoor ? 1.85 : 2.10, ceilY - ceilMargin));
 
+  const rawPoly = Array.isArray(rb?.polygon) && rb.polygon.length >= 4
+    ? rb.polygon
+      .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+      .map((p) => [Number(p[0]), Number(p[1])])
+    : null;
+  const polygon = (rawPoly && rawPoly.length >= 4) ? rawPoly : null;
+  const yawDeg = Number.isFinite(Number(rb?.yawDeg)) ? Number(rb.yawDeg) : 0;
+
   return {
     isOutdoor,
     finite: !isOutdoor,
@@ -500,7 +527,65 @@ export function getRoomWalkableBounds(envIdOrMeta) {
     wallMargin,
     warnBand: ROOM_AIR_WALL_WARN_BAND_M,
     cushion: ROOM_AIR_WALL_CUSHION_M,
+    polygon,
+    yawDeg,
   };
+}
+
+function queryRoomPolygon2D(px, pz, poly) {
+  let inside = false;
+  let minDist = Infinity;
+  let bestWx = px;
+  let bestWz = pz;
+  let bestInNx = 0;
+  let bestInNz = 1;
+  let bestEdgeIdx = -1;
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % n];
+    const x1 = a[0];
+    const z1 = a[1];
+    const x2 = b[0];
+    const z2 = b[1];
+    if (((z1 > pz) !== (z2 > pz)) && (px < ((x2 - x1) * (pz - z1)) / ((z2 - z1) || 1e-12) + x1)) {
+      inside = !inside;
+    }
+    const ex = x2 - x1;
+    const ez = z2 - z1;
+    const l2 = ex * ex + ez * ez;
+    const t = l2 > 1e-12 ? Math.max(0, Math.min(1, ((px - x1) * ex + (pz - z1) * ez) / l2)) : 0;
+    const wx = x1 + t * ex;
+    const wz = z1 + t * ez;
+    const d = Math.hypot(px - wx, pz - wz);
+    if (d < minDist) {
+      minDist = d;
+      bestWx = wx;
+      bestWz = wz;
+      bestEdgeIdx = i;
+      const elen = Math.sqrt(Math.max(l2, 1e-12));
+      // For CW-ordered (x,z) polygon around origin, inward normal is (-ez, +ex) / elen
+      bestInNx = -ez / elen;
+      bestInNz = ex / elen;
+    }
+  }
+  return {
+    inside,
+    signedDist: inside ? minDist : -minDist,
+    dist: minDist,
+    wx: bestWx,
+    wz: bestWz,
+    inNx: bestInNx,
+    inNz: bestInNz,
+    edgeIdx: bestEdgeIdx,
+  };
+}
+
+function classifyHorizontalWallSide(inNx, inNz) {
+  if (Math.abs(inNx) >= Math.abs(inNz)) {
+    return inNx >= 0 ? 'left' : 'right';
+  }
+  return inNz >= 0 ? 'front' : 'back';
 }
 
 /**
@@ -531,30 +616,93 @@ export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
     return v;
   };
 
-  const cx = softClampAxis(rx, b.minX, b.maxX, b.cushion);
   const cy = softClampAxis(ry, b.minY, b.maxY, Math.min(b.cushion, 0.10));
-  const cz = softClampAxis(rz, b.minZ, b.maxZ, b.cushion);
-
-  // Distance from clamped camera to each real architectural plane
-  const dLeft = (cx - (-b.leftWall)) - b.wallMargin;
-  const dRight = (b.rightWall - cx) - b.wallMargin;
-  const dFront = (cz - (-b.frontWall)) - b.wallMargin;
-  const dBack = (b.backWall - cz) - b.wallMargin;
   const dFloor = (cy - b.floorY) - ROOM_AIR_WALL_FLOOR_MARGIN_M;
   const dCeil = (b.ceilY - cy) - ROOM_AIR_WALL_CEIL_MARGIN_M;
 
-  const walls = [
-    { side: 'left', clearance: dLeft, point: [-b.leftWall, cy, cz] },
-    { side: 'right', clearance: dRight, point: [b.rightWall, cy, cz] },
-    { side: 'front', clearance: dFront, point: [cx, cy, -b.frontWall] },
-    { side: 'back', clearance: dBack, point: [cx, cy, b.backWall] },
-    { side: 'floor', clearance: dFloor, point: [cx, b.floorY, cz] },
-    { side: 'ceiling', clearance: dCeil, point: [cx, b.ceilY, cz] },
-  ];
-  let nearest = walls[0];
-  for (let i = 1; i < walls.length; i++) {
-    if (walls[i].clearance < nearest.clearance) nearest = walls[i];
+  let cx;
+  let cz;
+  let nearest;
+  if (Array.isArray(b.polygon) && b.polygon.length >= 4) {
+    const yawRad = ((Number(b.yawDeg) || 0) * Math.PI) / 180;
+    const cosY = Math.cos(yawRad);
+    const sinY = Math.sin(yawRad);
+    // Transform into local polygon frame
+    let lx = rx * cosY - rz * sinY;
+    let lz = rx * sinY + rz * cosY;
+    const effCush = Math.max(0.04, Math.min(b.cushion || 0.14, 0.16));
+    const wallMargin = Math.max(0.18, b.wallMargin || ROOM_AIR_WALL_MARGIN_M);
+    let prevEdgeIdx = -1;
+    for (let iter = 0; iter < 2; iter++) {
+      const q = queryRoomPolygon2D(lx, lz, b.polygon);
+      if (iter > 0 && q.edgeIdx === prevEdgeIdx) break;
+      prevEdgeIdx = q.edgeIdx;
+      const clear = q.signedDist - wallMargin;
+      if (clear < effCush) {
+        const over = effCush - clear;
+        const targetClear = effCush - effCush * Math.tanh(over / effCush);
+        if (q.inside && q.dist > 1e-5) {
+          const push = targetClear - clear;
+          const dx = (lx - q.wx) / q.dist;
+          const dz = (lz - q.wz) / q.dist;
+          lx += dx * push;
+          lz += dz * push;
+        } else {
+          // Outside polygon: project cleanly inside along the edge's inward normal
+          lx = q.wx + q.inNx * (wallMargin + targetClear);
+          lz = q.wz + q.inNz * (wallMargin + targetClear);
+        }
+      } else {
+        break;
+      }
+    }
+    const qFinal = queryRoomPolygon2D(lx, lz, b.polygon);
+    // Rotate clamped position and wall contact point back to world space
+    cx = lx * cosY + lz * sinY;
+    cz = -lx * sinY + lz * cosY;
+    const wxW = qFinal.wx * cosY + qFinal.wz * sinY;
+    const wzW = -qFinal.wx * sinY + qFinal.wz * cosY;
+    const inNxW = qFinal.inNx * cosY + qFinal.inNz * sinY;
+    const inNzW = -qFinal.inNx * sinY + qFinal.inNz * cosY;
+    const dPoly = qFinal.signedDist - wallMargin;
+    const polyWall = {
+      side: classifyHorizontalWallSide(inNxW, inNzW),
+      clearance: dPoly,
+      point: [wxW, cy, wzW],
+    };
+    const vWalls = [
+      polyWall,
+      { side: 'floor', clearance: dFloor, point: [cx, b.floorY, cz] },
+      { side: 'ceiling', clearance: dCeil, point: [cx, b.ceilY, cz] },
+    ];
+    nearest = vWalls[0];
+    for (let i = 1; i < vWalls.length; i++) {
+      if (vWalls[i].clearance < nearest.clearance) nearest = vWalls[i];
+    }
+  } else {
+    cx = softClampAxis(rx, b.minX, b.maxX, b.cushion);
+    cz = softClampAxis(rz, b.minZ, b.maxZ, b.cushion);
+
+    // Distance from clamped camera to each real architectural plane
+    const dLeft = (cx - (-b.leftWall)) - b.wallMargin;
+    const dRight = (b.rightWall - cx) - b.wallMargin;
+    const dFront = (cz - (-b.frontWall)) - b.wallMargin;
+    const dBack = (b.backWall - cz) - b.wallMargin;
+
+    const walls = [
+      { side: 'left', clearance: dLeft, point: [-b.leftWall, cy, cz] },
+      { side: 'right', clearance: dRight, point: [b.rightWall, cy, cz] },
+      { side: 'front', clearance: dFront, point: [cx, cy, -b.frontWall] },
+      { side: 'back', clearance: dBack, point: [cx, cy, b.backWall] },
+      { side: 'floor', clearance: dFloor, point: [cx, b.floorY, cz] },
+      { side: 'ceiling', clearance: dCeil, point: [cx, b.ceilY, cz] },
+    ];
+    nearest = walls[0];
+    for (let i = 1; i < walls.length; i++) {
+      if (walls[i].clearance < nearest.clearance) nearest = walls[i];
+    }
   }
+
   const warnBand = Math.max(0.06, b.warnBand || 0.22);
   const t = Math.max(0, Math.min(1, (warnBand - nearest.clearance) / warnBand));
   const intensity = t * t * (3 - 2 * t);
@@ -1193,9 +1341,90 @@ export function buildAnalyticalRoomBoxGeometry(roomBox) {
   const r = Math.max(0.75, Number(roomBox?.right) || 2.0);
   const y0 = Number.isFinite(Number(roomBox?.floorY)) ? Number(roomBox.floorY) : -1.35;
   const y1 = Number.isFinite(Number(roomBox?.ceilY)) ? Number(roomBox.ceilY) : 1.50;
+  const yawRad = ((Number(roomBox?.yawDeg) || 0) * Math.PI) / 180;
+  const cosY = Math.cos(yawRad);
+  const sinY = Math.sin(yawRad);
+
+  const rawPoly = Array.isArray(roomBox?.polygon)
+    ? roomBox.polygon
+      .filter((p) => Array.isArray(p) && p.length >= 2 && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])))
+      .map((p) => [Number(p[0]), Number(p[1])])
+    : null;
+
+  if (rawPoly && rawPoly.length >= 4) {
+    // Ensure CW ordering in (x,z) around origin (signedArea > 0) so all walls, floor, and ceiling face INWARD!
+    let signedArea2 = 0;
+    for (let i = 0; i < rawPoly.length; i++) {
+      const a = rawPoly[i];
+      const bn = rawPoly[(i + 1) % rawPoly.length];
+      signedArea2 += a[0] * bn[1] - bn[0] * a[1];
+    }
+    const poly = signedArea2 >= 0 ? rawPoly : [...rawPoly].reverse();
+    const n = poly.length;
+    const rotXz = (x, z) => [x * cosY + z * sinY, -x * sinY + z * cosY];
+    const worldPts = poly.map(([x, z]) => rotXz(x, z));
+
+    // N vertical wall quads (4*N verts) + floor fan (N+1 verts) + ceiling fan (N+1 verts)
+    const vertCount = 4 * n + 2 * (n + 1);
+    const positions = new Float32Array(vertCount * 3);
+    const uvs = new Float32Array(vertCount * 2);
+    const indices = new Uint16Array(12 * n);
+    let vp = 0;
+    let ip = 0;
+
+    // 1. Vertical walls (inward-facing CCW from inside room)
+    for (let i = 0; i < n; i++) {
+      const [x0, z0] = worldPts[i];
+      const [x1, z1] = worldPts[(i + 1) % n];
+      const base = vp;
+      positions.set([x0, y0, z0, x1, y0, z1, x1, y1, z1, x0, y1, z0], vp * 3);
+      vp += 4;
+      indices.set([base, base + 1, base + 2, base, base + 2, base + 3], ip);
+      ip += 6;
+    }
+
+    // 2. Flat floor polygon fan around capture origin (0, y0, 0), facing +Y (inward)
+    const floorCenter = vp;
+    positions.set([0, y0, 0], vp * 3);
+    vp += 1;
+    const floorRingStart = vp;
+    for (let i = 0; i < n; i++) {
+      positions.set([worldPts[i][0], y0, worldPts[i][1]], vp * 3);
+      vp += 1;
+    }
+    for (let i = 0; i < n; i++) {
+      const i0 = floorRingStart + i;
+      const i1 = floorRingStart + ((i + 1) % n);
+      indices.set([floorCenter, i1, i0], ip);
+      ip += 3;
+    }
+
+    // 3. Flat ceiling polygon fan around capture origin (0, y1, 0), facing -Y (inward)
+    const ceilCenter = vp;
+    positions.set([0, y1, 0], vp * 3);
+    vp += 1;
+    const ceilRingStart = vp;
+    for (let i = 0; i < n; i++) {
+      positions.set([worldPts[i][0], y1, worldPts[i][1]], vp * 3);
+      vp += 1;
+    }
+    for (let i = 0; i < n; i++) {
+      const i0 = ceilRingStart + i;
+      const i1 = ceilRingStart + ((i + 1) % n);
+      indices.set([ceilCenter, i0, i1], ip);
+      ip += 3;
+    }
+
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+    geom.setIndex(new THREE.BufferAttribute(indices, 1));
+    geom.computeBoundingSphere();
+    return geom;
+  }
 
   // 6 inward-facing flat quads (CCW winding as seen from inside the room [0,0,0])
-  const positions = new Float32Array([
+  const rawPositions = [
     // Front wall (z = -f, facing +Z)
     -l, y0, -f,   r, y0, -f,   r, y1, -f,  -l, y1, -f,
     // Back wall (z = +b, facing -Z)
@@ -1208,7 +1437,16 @@ export function buildAnalyticalRoomBoxGeometry(roomBox) {
     -l, y0,  b,   r, y0,  b,   r, y0, -f,  -l, y0, -f,
     // Ceiling (y = y1, facing -Y)
     -l, y1, -f,   r, y1, -f,   r, y1,  b,  -l, y1,  b,
-  ]);
+  ];
+  const positions = new Float32Array(rawPositions.length);
+  for (let i = 0; i < rawPositions.length; i += 3) {
+    const x = rawPositions[i];
+    const y = rawPositions[i + 1];
+    const z = rawPositions[i + 2];
+    positions[i] = x * cosY + z * sinY;
+    positions[i + 1] = y;
+    positions[i + 2] = -x * sinY + z * cosY;
+  }
   const uvs = new Float32Array(24 * 2);
   const indices = new Uint16Array([
      0,  1,  2,   0,  2,  3,
@@ -1630,17 +1868,21 @@ void main() {
     }
   }
   vec3 finalCol = applyRoomHdrHarmony(baseSrgb);
-  // Subtle Apple-Vision-style soft air-wall visual shimmer directly on the approached real wall
+  // Sleek Apple-Vision-style surface-tangent hairline air-wall shimmer directly on the approached real wall
   if (uAirWallPos.w > 0.01) {
     float dW = length(vWorldPos - uAirWallPos.xyz);
-    float radial = exp(-(dW * dW) / 0.16);
-    float ring = exp(-pow((dW - 0.32) / 0.045, 2.0)) * 0.45;
-    float gx = abs(fract(vWorldPos.x * 5.0 + 0.5) - 0.5);
-    float gy = abs(fract(vWorldPos.y * 5.0 + 0.5) - 0.5);
-    float gz = abs(fract(vWorldPos.z * 5.0 + 0.5) - 0.5);
-    float gridLine = 1.0 - smoothstep(0.02, 0.07, min(gx, min(gy, gz)));
-    float cue = uAirWallPos.w * (radial * (0.14 + 0.22 * gridLine) + ring * 0.18);
-    finalCol = mix(finalCol, vec3(0.55, 0.88, 1.0), clamp(cue, 0.0, 0.34));
+    float radial = exp(-(dW * dW) / 0.14);
+    float ring = exp(-pow((dW - 0.28) / 0.032, 2.0)) * 0.42;
+    vec3 surfN = normalize(cross(dFdx(vWorldPos), dFdy(vWorldPos)) + vec3(1e-6));
+    vec3 absN = abs(surfN);
+    vec2 gridUv = (absN.y > 0.70)
+      ? vWorldPos.xz
+      : ((absN.x > absN.z) ? vWorldPos.zy : vWorldPos.xy);
+    vec2 gCoord = gridUv * 8.0;
+    vec2 gDist = abs(fract(gCoord - 0.5) - 0.5) / max(fwidth(gCoord), vec2(0.002));
+    float gridLine = 1.0 - min(min(gDist.x, gDist.y), 1.0);
+    float cue = uAirWallPos.w * (radial * (0.08 + 0.30 * gridLine) + ring * 0.18);
+    finalCol = mix(finalCol, vec3(0.58, 0.90, 1.0), clamp(cue, 0.0, 0.36));
   }
   outColor = vec4(finalCol, 1.0);
 }

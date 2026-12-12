@@ -130,6 +130,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         private var realMotionLatchUntilMs: Double = -1.0
         private var realMotionHardCapMs: Double = -1.0
         private var imuHistory: [(tMs: Double, accMag: Float, omegaMag: Float)] = []
+        private var vioRing: [(tSec: Double, pos: SIMD3<Float>)] = []
+        private var lastVioAccel: Float = 0.0
 
         static func normalizePostureMode(_ raw: String?) -> String {
             guard let raw = raw else { return "upright" }
@@ -476,6 +478,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     smoothedQuat = simd_normalize(originInvQuat * lastRawWorldQuat)
                     orientHistory.removeAll(keepingCapacity: true)
                     predHistory.removeAll(keepingCapacity: true)
+                    vioRing.removeAll(keepingCapacity: true)
+                    lastVioAccel = 0.0
                     predVel = .zero
                     filtDeriv = .zero
                 } else {
@@ -540,6 +544,61 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let tAcc = min(max((0.14 - robustAcc) / (0.14 - 0.06), 0.0), 1.0)
             let statConf = tAcc * tAcc * (3.0 - 2.0 * tAcc)
             return (true, statConf, robustAcc)
+        }
+
+        private func computeVioConsistencyScaleLocked(capSec: Double, rawPos: SIMD3<Float>, robustAcc: Float) -> Float {
+            if vioRing.isEmpty || capSec > vioRing[vioRing.count - 1].tSec + 1e-4 {
+                vioRing.append((tSec: capSec, pos: rawPos))
+            }
+            while vioRing.count > 30 || (!vioRing.isEmpty && (capSec - vioRing[0].tSec) > 0.26) {
+                vioRing.removeFirst()
+            }
+            var aVio: Float = 0.0
+            let n = vioRing.count
+            if n >= 6 {
+                var mt: Double = 0.0
+                for r in vioRing { mt += r.tSec }
+                mt /= Double(n)
+                var T = [Double](repeating: 0.0, count: n)
+                var T2 = [Double](repeating: 0.0, count: n)
+                var m2: Double = 0.0
+                for i in 0..<n {
+                    let dt = vioRing[i].tSec - mt
+                    T[i] = dt
+                    let dt2 = dt * dt
+                    T2[i] = dt2
+                    m2 += dt2
+                }
+                m2 /= Double(n)
+                var s11: Double = 0.0, s12: Double = 0.0, s22: Double = 0.0
+                for i in 0..<n {
+                    let u = T2[i] - m2
+                    s11 += T[i] * T[i]
+                    s12 += T[i] * u
+                    s22 += u * u
+                }
+                let det = s11 * s22 - s12 * s12
+                if det > 1e-18 {
+                    var a2: Double = 0.0
+                    for ax in 0..<3 {
+                        var my: Double = 0.0
+                        for i in 0..<n { my += Double(vioRing[i].pos[ax]) }
+                        my /= Double(n)
+                        var sy1: Double = 0.0, sy2: Double = 0.0
+                        for i in 0..<n {
+                            let y = Double(vioRing[i].pos[ax]) - my
+                            sy1 += T[i] * y
+                            sy2 += (T2[i] - m2) * y
+                        }
+                        let c2 = (s11 * sy2 - s12 * sy1) / det
+                        a2 += (2.0 * c2) * (2.0 * c2)
+                    }
+                    aVio = Float(sqrt(a2))
+                }
+            }
+            lastVioAccel = aVio
+            let excess = aVio - robustAcc - 0.15
+            return NativePoseFusionEngine.smoothstep01(excess / 0.30)
         }
 
         private func sampleOrientHistoryLocked(at targetSec: Double) -> simd_quatf? {
@@ -726,6 +785,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 orientHistory.removeAll(keepingCapacity: true)
                 orientHistory.append((tSec: capSec, q: smoothedQuat))
                 predHistory.removeAll(keepingCapacity: true)
+                vioRing.removeAll(keepingCapacity: true)
+                vioRing.append((tSec: capSec, pos: rawPos))
+                lastVioAccel = 0.0
                 predVel = .zero
                 filtDeriv = .zero
                 filtCutoff = SIMD3<Float>(3.2, 3.2, 2.6)
@@ -759,10 +821,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         predHistory.removeAll(keepingCapacity: true)
                     }
 
-                    // IMU-gated stationary occluder damping + fixed-occluder Z-reversal guard
-                    let env = imuStationaryEnvelopeLocked(hostMs: monoMs, vioSpeed: vioSpeed)
+                    // IMU-gated stationary occluder damping + VIO-vs-IMU quadratic acceleration consistency gate
+                    // (exact parity with sixDofPoseController.js `_guardConsistency`):
+                    // Steady real walking (even while turning head at 2 rad/s where rotMargin eats linAcc) has
+                    // aVio consistent with robustAcc -> consScale=0 -> ZERO real walking absorbed!
+                    // Sudden passing-occluder VIO drift while stationary spikes aVio >> robustAcc -> consScale=1 -> absorbed!
+                    var env = imuStationaryEnvelopeLocked(hostMs: monoMs, vioSpeed: vioSpeed)
+                    let rawStatConf = env.statConf
+                    let consScale = computeVioConsistencyScaleLocked(capSec: capSec, rawPos: rawPos, robustAcc: env.robustAcc)
+                    env.statConf *= consScale
                     hasFreshImuForJitter = env.hasFresh
-                    statConfForJitter = env.statConf
+                    statConfForJitter = rawStatConf
                     lastStationaryConf = env.statConf
 
                     let signedStepZ = relPos.z - lastTrustedPos.z
@@ -1069,6 +1138,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             realMotionLatchUntilMs = -1.0
             realMotionHardCapMs = -1.0
             imuHistory.removeAll(keepingCapacity: true)
+            vioRing.removeAll(keepingCapacity: true)
+            lastVioAccel = 0.0
             currentState = "reset_\(reason)"
             resetSeq &+= 1
             lock.unlock()
@@ -1107,6 +1178,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 "occluderDampedCount": Int(occluderDampedCount),
                 "relocAbsorbedCount": Int(relocAbsorbedCount),
                 "stationaryConf": Double(lastStationaryConf),
+                "lastVioAccel": Double(lastVioAccel),
                 "resetSeq": Int(resetSeq)
             ]
         }
@@ -3292,17 +3364,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        // Soft Apple-Vision-style architectural air-wall shimmer when viewer approaches a real wall boundary
+        // Sleek Apple-Vision-style surface-tangent hairline air-wall shimmer directly on the approached real wall
         float awStr = clamp(u.airWallPos.w, 0.0f, 1.0f);
         if (awStr > 0.005f) {
             float dWall = length(in.worldPos - u.airWallPos.xyz);
-            float ring = exp(-pow(dWall / 0.52f, 2.0f));
-            float gx = abs(fract(in.worldPos.x * 6.0f + 0.5f) - 0.5f);
-            float gy = abs(fract(in.worldPos.y * 6.0f + 0.5f) - 0.5f);
-            float gz = abs(fract(in.worldPos.z * 6.0f + 0.5f) - 0.5f);
-            float gridLine = max(max(smoothstep(0.42f, 0.49f, gx), smoothstep(0.42f, 0.49f, gy)), smoothstep(0.42f, 0.49f, gz));
-            float cue = ring * (0.20f + 0.55f * gridLine) * awStr;
-            roomP3 += linearRec709ToDisplayP3(float3(0.42f, 0.80f, 1.0f)) * cue * 0.65f;
+            float radial = exp(-(dWall * dWall) / 0.14f);
+            float ring = exp(-pow((dWall - 0.28f) / 0.032f, 2.0f)) * 0.42f;
+            float3 surfN = normalize(cross(dfdx(in.worldPos), dfdy(in.worldPos)) + float3(1e-6f));
+            float3 absN = abs(surfN);
+            float2 gridUv = (absN.y > 0.70f)
+                ? in.worldPos.xz
+                : ((absN.x > absN.z) ? in.worldPos.zy : in.worldPos.xy);
+            float2 gCoord = gridUv * 8.0f;
+            float2 gDist = abs(fract(gCoord - 0.5f) - 0.5f) / max(fwidth(gCoord), float2(0.002f));
+            float gridLine = 1.0f - min(min(gDist.x, gDist.y), 1.0f);
+            float cue = clamp(awStr * (radial * (0.08f + 0.30f * gridLine) + ring * 0.18f), 0.0f, 0.36f);
+            roomP3 = mix(roomP3, linearRec709ToDisplayP3(float3(0.58f, 0.90f, 1.0f)), cue);
         }
 
         float3 outCol = encodeMetalOutputColor(roomP3, in.position.xy, isBgra8Out);
@@ -3787,6 +3864,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activePanoTex: MTLTexture?
     private var activePanoKey: String = ""
     private var loadingPanoKey: String = ""
+    private var roomPanoCache: [String: (tex: MTLTexture, rev: String)] = [:]
+    private var roomPanoCacheOrder: [String] = []
 
     // True 6DoF Depth-Displaced 3D Room Shell, Real 3D Volumetric Furniture Meshes & Legacy Layered Props
     private struct LoadedRoomProp {
@@ -3828,6 +3907,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeRoomHasDepthMesh: Bool = false
     private var activeRoomUsesAnalyticalErp: Bool = false
     private var lastAirWallPos: SIMD4<Float> = .zero
+    private var lastAirWallWallPoint: SIMD4<Float> = .zero
     private var lastAirWallClamped: Bool = false
     private var lastAirWallWall: String? = nil
     private var lastAirWallDistM: Float = Float.greatestFiniteMagnitude
@@ -4113,10 +4193,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         snap["videoBgRemoved"] = v2VideoBgRemoved
         snap["playbackRate"] = Double(desiredPlaybackRate)
         snap["exactRoomBox"] = activeRoomUsesAnalyticalErp
+        roomAssetLock.lock()
+        let snapManifest = parsedRoomManifest
+        roomAssetLock.unlock()
+        let curEnvSpec = SpzCodec.normalizeEnvSpec(v2EnvId, manifest: snapManifest)
+        snap["panoLoaded"] = (activePanoKey == curEnvSpec.canonicalId) && (activePanoTex != nil)
+        snap["activePanoKey"] = activePanoKey
         var awDict: [String: Any] = [
             "clamped": lastAirWallClamped,
             "intensity": Double(lastAirWallPos.w),
-            "pos": [Double(lastAirWallPos.x), Double(lastAirWallPos.y), Double(lastAirWallPos.z)]
+            "pos": [Double(lastAirWallPos.x), Double(lastAirWallPos.y), Double(lastAirWallPos.z)],
+            "wallPoint": [Double(lastAirWallWallPoint.x), Double(lastAirWallWallPoint.y), Double(lastAirWallWallPoint.z)]
         ]
         if let w = lastAirWallWall { awDict["wall"] = w }
         if lastAirWallDistM.isFinite { awDict["distToWallM"] = Double(lastAirWallDistM) }
@@ -4218,7 +4305,33 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let e3 = quatToEulerYxzDeg(q3)
         let horizonRollDeg = (abs(e3.rollDeg) * 1000.0).rounded() / 1000.0
 
-        let ok = (gyroCount >= 20) && (rotLagDeg < 2.5) && (transLagMm < 15.0) && (leverArmDriftMm < 3.0) && (horizonRollDeg < 0.5)
+        // 4. Stationary phone + sudden passing-occluder VIO bump -> absorbed via VIO-vs-IMU consistency gate!
+        let eng4 = NativePoseFusionEngine()
+        for k in 0..<8 {
+            let t = 80000.0 + Double(k * 16)
+            eng4.ingestImu(tMs: t, wx: 0, wy: 0, wz: 0, linAccMag: 0.01, isEvalSource: true)
+            eng4.ingestPose(
+                monoMs: t, cameraTimestampMs: t,
+                px: 0, py: 0, pz: 0, qx: 0, qy: 0, qz: 0, qw: 1,
+                trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+            )
+        }
+        for k in 1...5 {
+            let t = 80000.0 + Double((7 + k) * 16)
+            let fakeZ = Double(k) * 0.008 // +40mm sudden occluder pull while stationary
+            eng4.ingestImu(tMs: t, wx: 0, wy: 0, wz: 0, linAccMag: 0.01, isEvalSource: true)
+            eng4.ingestPose(
+                monoMs: t, cameraTimestampMs: t,
+                px: 0, py: 0, pz: fakeZ, qx: 0, qy: 0, qz: 0, qw: 1,
+                trackingState: "tracking", dof: 6, clearManual: true, isEvalSource: true
+            )
+        }
+        let s4 = eng4.currentStateSnapshot()
+        let p4Arr = (s4["pos"] as? [Double]) ?? [0, 0, 1]
+        let stationaryOccDriftMm = (abs(p4Arr[2]) * 1000.0 * 100.0).rounded() / 100.0
+        let stationaryOccDamped = (s4["occluderDampedCount"] as? Int) ?? 0
+
+        let ok = (gyroCount >= 20) && (rotLagDeg < 2.5) && (transLagMm < 15.0) && (leverArmDriftMm < 3.0) && (horizonRollDeg < 0.5) && (stationaryOccDamped >= 2) && (stationaryOccDriftMm < 15.0)
         return [
             "skipped": false,
             "ok": ok,
@@ -4230,7 +4343,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "actualX": (p1Arr[0] * 10000.0).rounded() / 10000.0,
             "transLagMm": transLagMm,
             "leverArmDriftMm": leverArmDriftMm,
-            "horizonRollDeg": horizonRollDeg
+            "horizonRollDeg": horizonRollDeg,
+            "stationaryOccDriftMm": stationaryOccDriftMm,
+            "stationaryOccDamped": stationaryOccDamped
         ]
     }
 
@@ -5167,6 +5282,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             activePanoTex = nil
             activePanoKey = ""
             loadingPanoKey = ""
+            roomAssetLock.lock()
+            roomPanoCache.removeAll()
+            roomPanoCacheOrder.removeAll()
+            roomAssetLock.unlock()
             roomShellVertBuf = nil
             roomShellIdxBuf = nil
             roomShellIdxCount = 0
@@ -6531,82 +6650,199 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return SIMD4<Float>(normTint.x, normTint.y, normTint.z, effStr)
     }
 
+    private static func queryRoomPolygon2D(
+        px: Float,
+        pz: Float,
+        poly: [SIMD2<Float>]
+    ) -> (inside: Bool, signedDist: Float, dist: Float, wx: Float, wz: Float, inNx: Float, inNz: Float, edgeIdx: Int) {
+        var inside = false
+        var minDist = Float.greatestFiniteMagnitude
+        var bestWx = px
+        var bestWz = pz
+        var bestInNx: Float = 0.0
+        var bestInNz: Float = 1.0
+        var bestEdgeIdx: Int = -1
+        let n = poly.count
+        for i in 0..<n {
+            let a = poly[i]
+            let b = poly[(i + 1) % n]
+            let x1 = a.x, z1 = a.y
+            let x2 = b.x, z2 = b.y
+            if ((z1 > pz) != (z2 > pz)) && (px < ((x2 - x1) * (pz - z1)) / ((z2 - z1) == 0 ? 1e-12 : (z2 - z1)) + x1) {
+                inside = !inside
+            }
+            let ex = x2 - x1
+            let ez = z2 - z1
+            let l2 = ex * ex + ez * ez
+            let t = l2 > 1e-12 ? min(max(((px - x1) * ex + (pz - z1) * ez) / l2, 0.0), 1.0) : 0.0
+            let wx = x1 + t * ex
+            let wz = z1 + t * ez
+            let d = hypotf(px - wx, pz - wz)
+            if d < minDist {
+                minDist = d
+                bestWx = wx
+                bestWz = wz
+                bestEdgeIdx = i
+                let elen = sqrtf(max(l2, 1e-12))
+                bestInNx = -ez / elen
+                bestInNz = ex / elen
+            }
+        }
+        return (inside, inside ? minDist : -minDist, minDist, bestWx, bestWz, bestInNx, bestInNz, bestEdgeIdx)
+    }
+
+    private static func classifyHorizontalWallSide(inNx: Float, inNz: Float) -> String {
+        if abs(inNx) >= abs(inNz) {
+            return inNx >= 0.0 ? "left" : "right"
+        }
+        return inNz >= 0.0 ? "front" : "back"
+    }
+
     /// Exact parity with visionSpatialEnv.js `clampHeadPosToRoomAirWall`:
-    /// Allows 1:1 full-room 6DoF movement everywhere inside the room and gently cushions ONLY at true
-    /// architectural room walls (margin 0.28m, soft cushion 0.22m), emitting air-wall proximity intensity [0..1].
+    /// Allows 1:1 full-room 6DoF movement everywhere inside the room (supporting both rectangular
+    /// and polygon/L-step/chamfered room walls) and gently cushions ONLY at true architectural walls,
+    /// emitting air-wall proximity intensity [0..1] and the exact wall surface contact point.
     private static func clampHeadPosToRoomAirWall(
         headPos: SIMD3<Float>,
         canonicalEnvId: String,
         manifestEntry: RoomManifestEntry?
-    ) -> (pos: SIMD3<Float>, clamped: Bool, intensity: Float, wall: String?, distToWallM: Float) {
+    ) -> (pos: SIMD3<Float>, clamped: Bool, intensity: Float, wall: String?, distToWallM: Float, wallPoint: SIMD3<Float>) {
         if canonicalEnvId == "calib_room" {
-            return (headPos, false, 0.0, nil, Float.greatestFiniteMagnitude)
+            return (headPos, false, 0.0, nil, Float.greatestFiniteMagnitude, headPos)
         }
-        let minX: Float
-        let maxX: Float
-        let minY: Float
-        let maxY: Float
-        let minZ: Float
-        let maxZ: Float
-        let warnBand: Float = 0.24
+        let wallM: Float = 0.28
+        let floorM: Float = 0.34
+        let ceilM: Float = 0.26
+        let warnBand: Float = 0.22
+        let cushion: Float = 0.14
+
+        func softAxis(_ v: Float, _ lo: Float, _ hi: Float, _ cush: Float) -> Float {
+            let span = max(0.20, hi - lo)
+            let effCush = min(cush, span * 0.22)
+            let softLo = lo + effCush
+            let softHi = hi - effCush
+            if v > softHi {
+                return softHi + effCush * tanhf((v - softHi) / max(0.01, effCush))
+            }
+            if v < softLo {
+                return softLo - effCush * tanhf((softLo - v) / max(0.01, effCush))
+            }
+            return v
+        }
+
+        let floorY: Float
+        let ceilY: Float
         if let rb = manifestEntry?.roomBox {
-            let wallM: Float = 0.28
-            let floorM: Float = 0.32
-            let ceilM: Float = 0.24
-            minX = -max(0.45, rb.left - wallM)
-            maxX = max(0.45, rb.right - wallM)
-            minY = rb.floorY + floorM
-            maxY = max(minY + 0.4, rb.ceilY - ceilM)
-            minZ = -max(0.45, rb.front - wallM)
-            maxZ = max(0.45, rb.back - wallM)
+            floorY = rb.floorY
+            ceilY = max(rb.floorY + 1.0, rb.ceilY)
         } else {
             let isOutdoor = manifestEntry?.isOutdoor ?? (canonicalEnvId == "alpine_terrace" || canonicalEnvId == "sky_lounge")
-            let floorY = manifestEntry?.floorY ?? -1.35
-            let ceilY = manifestEntry?.ceilY ?? (isOutdoor ? 3.50 : 1.45)
-            let span: Float = isOutdoor ? 4.50 : 2.60
-            minX = -span; maxX = span
-            minY = floorY + 0.32; maxY = max(minY + 0.4, ceilY - 0.24)
-            minZ = -span; maxZ = span
+            floorY = manifestEntry?.floorY ?? -1.35
+            ceilY = manifestEntry?.ceilY ?? (isOutdoor ? 3.50 : 1.65)
+        }
+        let minY = min(-0.15, floorY + floorM)
+        let maxY = max(0.25, ceilY - ceilM)
+        let cy = softAxis(headPos.y, minY, maxY, min(cushion, 0.10))
+        let dFloor = (cy - floorY) - floorM
+        let dCeil = (ceilY - cy) - ceilM
+
+        var cx: Float
+        var cz: Float
+        var nearestSide: String = "left"
+        var nearestClearance: Float = Float.greatestFiniteMagnitude
+        var nearestPoint = SIMD3<Float>(headPos.x, cy, headPos.z)
+
+        if let rb = manifestEntry?.roomBox, rb.polygon.count >= 4 {
+            let yawRad = rb.yawDeg * Float.pi / 180.0
+            let cosY = cosf(yawRad)
+            let sinY = sinf(yawRad)
+            var lx = headPos.x * cosY - headPos.z * sinY
+            var lz = headPos.x * sinY + headPos.z * cosY
+            let effCush = max(0.04, min(cushion, 0.16))
+            var prevEdgeIdx = -1
+            for iter in 0..<2 {
+                let q = queryRoomPolygon2D(px: lx, pz: lz, poly: rb.polygon)
+                if iter > 0 && q.edgeIdx == prevEdgeIdx { break }
+                prevEdgeIdx = q.edgeIdx
+                let clear = q.signedDist - wallM
+                if clear < effCush {
+                    let over = effCush - clear
+                    let targetClear = effCush - effCush * tanhf(over / effCush)
+                    if q.inside && q.dist > 1e-5 {
+                        let push = targetClear - clear
+                        lx += ((lx - q.wx) / q.dist) * push
+                        lz += ((lz - q.wz) / q.dist) * push
+                    } else {
+                        lx = q.wx + q.inNx * (wallM + targetClear)
+                        lz = q.wz + q.inNz * (wallM + targetClear)
+                    }
+                } else {
+                    break
+                }
+            }
+            let qFinal = queryRoomPolygon2D(px: lx, pz: lz, poly: rb.polygon)
+            cx = lx * cosY + lz * sinY
+            cz = -lx * sinY + lz * cosY
+            let wxW = qFinal.wx * cosY + qFinal.wz * sinY
+            let wzW = -qFinal.wx * sinY + qFinal.wz * cosY
+            let inNxW = qFinal.inNx * cosY + qFinal.inNz * sinY
+            let inNzW = -qFinal.inNx * sinY + qFinal.inNz * cosY
+            let dPoly = qFinal.signedDist - wallM
+            let candidates: [(String, Float, SIMD3<Float>)] = [
+                (classifyHorizontalWallSide(inNx: inNxW, inNz: inNzW), dPoly, SIMD3<Float>(wxW, cy, wzW)),
+                ("floor", dFloor, SIMD3<Float>(cx, floorY, cz)),
+                ("ceil", dCeil, SIMD3<Float>(cx, ceilY, cz))
+            ]
+            for (name, d, pt) in candidates {
+                if d < nearestClearance {
+                    nearestClearance = d
+                    nearestSide = name
+                    nearestPoint = pt
+                }
+            }
+        } else {
+            let leftW: Float
+            let rightW: Float
+            let frontW: Float
+            let backW: Float
+            if let rb = manifestEntry?.roomBox {
+                leftW = max(0.75, rb.left)
+                rightW = max(0.75, rb.right)
+                frontW = max(0.75, rb.front)
+                backW = max(0.75, rb.back)
+            } else {
+                let isOutdoor = manifestEntry?.isOutdoor ?? (canonicalEnvId == "alpine_terrace" || canonicalEnvId == "sky_lounge")
+                let span: Float = isOutdoor ? 4.50 : 2.60
+                leftW = span; rightW = span; frontW = span; backW = span
+            }
+            let minX = -max(0.35, leftW - wallM)
+            let maxX = max(0.35, rightW - wallM)
+            let minZ = -max(0.35, frontW - wallM)
+            let maxZ = max(0.35, backW - wallM)
+            cx = softAxis(headPos.x, minX, maxX, cushion)
+            cz = softAxis(headPos.z, minZ, maxZ, cushion)
+            let walls: [(String, Float, SIMD3<Float>)] = [
+                ("left", (cx - (-leftW)) - wallM, SIMD3<Float>(-leftW, cy, cz)),
+                ("right", (rightW - cx) - wallM, SIMD3<Float>(rightW, cy, cz)),
+                ("front", (cz - (-frontW)) - wallM, SIMD3<Float>(cx, cy, -frontW)),
+                ("back", (backW - cz) - wallM, SIMD3<Float>(cx, cy, backW)),
+                ("floor", dFloor, SIMD3<Float>(cx, floorY, cz)),
+                ("ceil", dCeil, SIMD3<Float>(cx, ceilY, cz))
+            ]
+            for (name, d, pt) in walls {
+                if d < nearestClearance {
+                    nearestClearance = d
+                    nearestSide = name
+                    nearestPoint = pt
+                }
+            }
         }
 
-        let cushion: Float = 0.22
-        func softAxis(_ v: Float, _ lo: Float, _ hi: Float) -> (val: Float, hitLo: Bool, hitHi: Bool) {
-            if v < lo {
-                let over = lo - v
-                return (lo - cushion * tanhf(over / cushion) * 0.22, true, false)
-            }
-            if v > hi {
-                let over = v - hi
-                return (hi + cushion * tanhf(over / cushion) * 0.22, false, true)
-            }
-            return (v, false, false)
-        }
-        let rx = softAxis(headPos.x, minX, maxX)
-        let ry = softAxis(headPos.y, minY, maxY)
-        let rz = softAxis(headPos.z, minZ, maxZ)
-        let clampedPos = SIMD3<Float>(rx.val, ry.val, rz.val)
-
-        let walls: [(String, Float)] = [
-            ("left", headPos.x - minX),
-            ("right", maxX - headPos.x),
-            ("front", headPos.z - minZ),
-            ("back", maxZ - headPos.z),
-            ("floor", headPos.y - minY),
-            ("ceil", maxY - headPos.y)
-        ]
-        var nearestWall: String? = nil
-        var minDist: Float = Float.greatestFiniteMagnitude
-        for (name, d) in walls {
-            if d < minDist {
-                minDist = d
-                nearestWall = name
-            }
-        }
-        let clamped = rx.hitLo || rx.hitHi || ry.hitLo || ry.hitHi || rz.hitLo || rz.hitHi
-        let intensity: Float = clamped
-            ? 1.0
-            : min(max((warnBand - minDist) / warnBand, 0.0), 1.0)
-        return (clampedPos, clamped, intensity, intensity > 0.01 ? nearestWall : nil, minDist)
+        let clampedPos = SIMD3<Float>(cx, cy, cz)
+        let clamped = abs(cx - headPos.x) > 1e-4 || abs(cy - headPos.y) > 1e-4 || abs(cz - headPos.z) > 1e-4
+        let t = min(max((warnBand - nearestClearance) / warnBand, 0.0), 1.0)
+        let intensity = t * t * (3.0 - 2.0 * t)
+        return (clampedPos, clamped, intensity, intensity > 0.01 ? nearestSide : nil, max(0.0, nearestClearance + wallM), nearestPoint)
     }
 
     /// Rigid full-room 1:1 lock: the architectural room shell and .sm3d furniture stay strictly fixed at [0,0,0]
@@ -7003,6 +7239,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
         let effHeadPos = airWall.pos
         lastAirWallPos = SIMD4<Float>(effHeadPos.x, effHeadPos.y, effHeadPos.z, airWall.intensity)
+        lastAirWallWallPoint = SIMD4<Float>(airWall.wallPoint.x, airWall.wallPoint.y, airWall.wallPoint.z, airWall.intensity)
         lastAirWallClamped = airWall.clamped
         lastAirWallWall = airWall.wall
         lastAirWallDistM = airWall.distToWallM
@@ -7210,7 +7447,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "leftEyeWorld": [NSNumber(value: leftEyeW.x), NSNumber(value: leftEyeW.y), NSNumber(value: leftEyeW.z)],
             "rightEyeWorld": [NSNumber(value: rightEyeW.x), NSNumber(value: rightEyeW.y), NSNumber(value: rightEyeW.z)],
             "headWorld": [NSNumber(value: effHeadPos.x), NSNumber(value: effHeadPos.y), NSNumber(value: effHeadPos.z)],
-            "airWallPos": [NSNumber(value: effHeadPos.x), NSNumber(value: effHeadPos.y), NSNumber(value: effHeadPos.z), NSNumber(value: airWall.intensity)],
+            "airWallPos": [NSNumber(value: airWall.wallPoint.x), NSNumber(value: airWall.wallPoint.y), NSNumber(value: airWall.wallPoint.z), NSNumber(value: airWall.intensity)],
             "poseHeadQuat": [
                 NSNumber(value: pose.headQuat.imag.x),
                 NSNumber(value: pose.headQuat.imag.y),
@@ -7815,7 +8052,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && activeRoomUsesAnalyticalErp) ? roomUCenterOffset : -1.0
-        let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallPos
+        let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallWallPoint
         let bgraOutFlag: Float = (activeLayerPixelFormat == .bgra8Unorm) ? 1.0 : 0.0
         let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
         let preDistortBgraFlag: Float = renderingToStereoTex ? 0.0 : bgraOutFlag
@@ -8368,11 +8605,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 activeRoomMeshesAllLoaded = false
                 activeRoomLoadSettledEnvId = ""
 
-                // Instant zero-latency room switch from per-(envId, meshId) GPU cache
+                // Instant zero-latency room switch from 2-slot 4K ERP GPU cache + per-(envId, meshId) GPU cache
                 roomAssetLock.lock()
                 let cachedEntry = parsedRoomManifest[targetKey] ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
                 let expectedMeshes = cachedEntry?.meshes ?? []
                 let expectedRev = (cachedEntry?.version.isEmpty == false) ? cachedEntry!.version : revSnap
+                let cachedPanoHit: MTLTexture? = {
+                    if let hit = roomPanoCache[targetKey], hit.rev == expectedRev || expectedRev.isEmpty {
+                        return hit.tex
+                    }
+                    return nil
+                }()
                 var instantMeshes: [LoadedRoomMesh] = []
                 instantMeshes.reserveCapacity(expectedMeshes.count)
                 for mSpec in expectedMeshes {
@@ -8400,6 +8643,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     }
                 }
                 roomAssetLock.unlock()
+                if let cachedPano = cachedPanoHit {
+                    activePanoTex = cachedPano
+                    activePanoKey = targetKey
+                }
                 if !instantMeshes.isEmpty {
                     activeRoomMeshes = instantMeshes
                 }
@@ -8562,6 +8809,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         self.activeRoomFloorY = floorY
                         self.activeRoomExposure = exposure
                         self.activeRoomUCenterOffset = uCenterOffset
+                        self.roomAssetLock.lock()
+                        self.roomPanoCache[canonicalId] = (tex: loadedErp, rev: roomCacheRev)
+                        self.roomPanoCacheOrder.removeAll(where: { $0 == canonicalId })
+                        self.roomPanoCacheOrder.append(canonicalId)
+                        while self.roomPanoCacheOrder.count > 2 {
+                            let evictKey = self.roomPanoCacheOrder.removeFirst()
+                            self.roomPanoCache.removeValue(forKey: evictKey)
+                        }
+                        self.roomAssetLock.unlock()
                     }
                 }
             }
@@ -9673,7 +9929,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && activeRoomUsesAnalyticalErp) ? roomUCenterOffset : -1.0
-        let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallPos
+        let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallWallPoint
 
         let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(state, "daylightMode", envSpec.defaultDaylight)
         let floorY: Float = envSpec.isRoomShellEnv ? roomFloorY : floatParam(state, "splatFloorY", floatParam(state, "floorY", roomFloorY))
@@ -10712,6 +10968,27 @@ private struct RoomBoxSpec: Sendable {
     let floorY: Float
     let ceilY: Float
     let yawDeg: Float
+    let polygon: [SIMD2<Float>]
+
+    init(
+        front: Float,
+        back: Float,
+        left: Float,
+        right: Float,
+        floorY: Float,
+        ceilY: Float,
+        yawDeg: Float,
+        polygon: [SIMD2<Float>] = []
+    ) {
+        self.front = front
+        self.back = back
+        self.left = left
+        self.right = right
+        self.floorY = floorY
+        self.ceilY = ceilY
+        self.yawDeg = yawDeg
+        self.polygon = polygon
+    }
 }
 
 private struct RoomManifestEntry: Sendable {
@@ -11803,8 +12080,8 @@ private enum SpzCodec {
                 version: "",
                 erpFile: "cozy_pink_bedroom_erp.jpg",
                 depthFile: "cozy_pink_bedroom_depth.png",
-                dMinM: 1.03,
-                dMaxM: 3.81,
+                dMinM: 1.06,
+                dMaxM: 3.28,
                 floorY: -1.35,
                 uCenterOffset: 0.50,
                 exposure: 1.0,
@@ -11871,15 +12148,26 @@ private enum SpzCodec {
                 frontWallDistM: 2.382,
                 isOutdoor: false,
                 ambientRgb: SIMD3<Float>(1.2015, 0.9934, 0.8051),
-                roomBox: RoomBoxSpec(front: 2.39, back: 1.10, left: 2.215, right: 2.161, floorY: -1.35, ceilY: 1.38, yawDeg: 0.0)
+                roomBox: RoomBoxSpec(
+                    front: 2.39, back: 1.10, left: 2.215, right: 2.161, floorY: -1.35, ceilY: 1.38, yawDeg: 0.0,
+                    polygon: [
+                        SIMD2<Float>(-2.215, -0.717),
+                        SIMD2<Float>(-1.549, -2.39),
+                        SIMD2<Float>(1.521, -2.39),
+                        SIMD2<Float>(2.161, -0.717),
+                        SIMD2<Float>(2.161, 0.45),
+                        SIMD2<Float>(1.14, 1.10),
+                        SIMD2<Float>(-2.215, 1.10)
+                    ]
+                )
             ),
             "seaside_villa_suite": RoomManifestEntry(
                 id: "seaside_villa_suite",
                 version: "",
                 erpFile: "seaside_villa_suite_erp.jpg",
                 depthFile: "seaside_villa_suite_depth.png",
-                dMinM: 1.20,
-                dMaxM: 5.18,
+                dMinM: 1.23,
+                dMaxM: 4.93,
                 floorY: -1.35,
                 uCenterOffset: 0.50,
                 exposure: 1.0,
@@ -11930,12 +12218,24 @@ private enum SpzCodec {
                         shadowRadiusM: 0.39
                     )
                 ],
-                ceilY: 1.95,
-                safeWalkRadiusM: 0.752,
+                ceilY: 1.817,
+                safeWalkRadiusM: 0.713,
                 frontWallDistM: 1.312,
                 isOutdoor: false,
                 ambientRgb: SIMD3<Float>(1.1728, 1.0050, 0.8222),
-                roomBox: RoomBoxSpec(front: 1.28, back: 1.97, left: 3.93, right: 2.319, floorY: -1.35, ceilY: 1.95, yawDeg: 0.0)
+                roomBox: RoomBoxSpec(
+                    front: 1.28, back: 1.97, left: 3.93, right: 2.319, floorY: -1.35, ceilY: 1.817, yawDeg: 0.0,
+                    polygon: [
+                        SIMD2<Float>(-3.93, -0.762),
+                        SIMD2<Float>(-1.635, -0.762),
+                        SIMD2<Float>(-1.635, -1.28),
+                        SIMD2<Float>(2.319, -1.28),
+                        SIMD2<Float>(2.319, 0.767),
+                        SIMD2<Float>(1.314, 0.767),
+                        SIMD2<Float>(1.314, 1.97),
+                        SIMD2<Float>(-3.93, 1.97)
+                    ]
+                )
             ),
             "alpine_terrace": RoomManifestEntry(
                 id: "alpine_terrace",
@@ -12247,8 +12547,20 @@ private enum SpzCodec {
                 let rbFl = manifestFloat(rbDict, ["floorY", "floor_y"], floorY)
                 let rbCe = manifestFloat(rbDict, ["ceilY", "ceil_y"], ceilY)
                 let rbYaw = manifestFloat(rbDict, ["yawDeg", "yaw_deg"], 0.0)
+                var rbPoly: [SIMD2<Float>] = []
+                if let rawPoly = rbDict["polygon"] as? [[Any]] {
+                    for pt in rawPoly {
+                        if pt.count >= 2,
+                           let px = (pt[0] as? NSNumber)?.floatValue,
+                           let pz = (pt[1] as? NSNumber)?.floatValue,
+                           px.isFinite && pz.isFinite {
+                            rbPoly.append(SIMD2<Float>(px, pz))
+                        }
+                    }
+                    if rbPoly.count < 4 { rbPoly.removeAll() }
+                }
                 if rbF > 0.45 && rbB > 0.45 && rbL > 0.45 && rbR > 0.45 && rbCe > rbFl + 0.8 {
-                    parsedRoomBox = RoomBoxSpec(front: rbF, back: rbB, left: rbL, right: rbR, floorY: rbFl, ceilY: rbCe, yawDeg: rbYaw)
+                    parsedRoomBox = RoomBoxSpec(front: rbF, back: rbB, left: rbL, right: rbR, floorY: rbFl, ceilY: rbCe, yawDeg: rbYaw, polygon: rbPoly)
                 }
             }
 
@@ -12558,34 +12870,87 @@ private enum SpzCodec {
             return SIMD4<Float>(rx, p.y, rz, 1.0)
         }
 
-        // 6 inward-facing quads (24 vertices, 36 indices)
-        let faces: [[SIMD3<Float>]] = [
-            // Front wall (z = zF)
-            [SIMD3(xL, yF, zF), SIMD3(xR, yF, zF), SIMD3(xR, yC, zF), SIMD3(xL, yC, zF)],
-            // Back wall (z = zB)
-            [SIMD3(xR, yF, zB), SIMD3(xL, yF, zB), SIMD3(xL, yC, zB), SIMD3(xR, yC, zB)],
-            // Left wall (x = xL)
-            [SIMD3(xL, yF, zB), SIMD3(xL, yF, zF), SIMD3(xL, yC, zF), SIMD3(xL, yC, zB)],
-            // Right wall (x = xR)
-            [SIMD3(xR, yF, zF), SIMD3(xR, yF, zB), SIMD3(xR, yC, zB), SIMD3(xR, yC, zF)],
-            // Floor (y = yF)
-            [SIMD3(xL, yF, zB), SIMD3(xR, yF, zB), SIMD3(xR, yF, zF), SIMD3(xL, yF, zF)],
-            // Ceiling (y = yC)
-            [SIMD3(xL, yC, zF), SIMD3(xR, yC, zF), SIMD3(xR, yC, zB), SIMD3(xL, yC, zB)]
-        ]
-
         var verts = [RoomShellVertex]()
-        verts.reserveCapacity(24)
         var indices = [UInt32]()
-        indices.reserveCapacity(36)
 
-        for (fi, quad) in faces.enumerated() {
-            let base = UInt32(fi * 4)
-            verts.append(RoomShellVertex(pos: rot(quad[0]), uvPad: SIMD4<Float>(0, 1, 0, 0)))
-            verts.append(RoomShellVertex(pos: rot(quad[1]), uvPad: SIMD4<Float>(1, 1, 0, 0)))
-            verts.append(RoomShellVertex(pos: rot(quad[2]), uvPad: SIMD4<Float>(1, 0, 0, 0)))
-            verts.append(RoomShellVertex(pos: rot(quad[3]), uvPad: SIMD4<Float>(0, 0, 0, 0)))
-            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+        if roomBox.polygon.count >= 4 {
+            // Exact N-wall planar polygon prism + flat floor fan + flat ceiling fan (all inward-facing)
+            var signedArea2: Float = 0.0
+            for i in 0..<roomBox.polygon.count {
+                let a = roomBox.polygon[i]
+                let b = roomBox.polygon[(i + 1) % roomBox.polygon.count]
+                signedArea2 += a.x * b.y - b.x * a.y
+            }
+            let poly = (signedArea2 >= 0.0) ? roomBox.polygon : Array(roomBox.polygon.reversed())
+            let n = poly.count
+            verts.reserveCapacity(4 * n + 2 * (n + 1))
+            indices.reserveCapacity(12 * n)
+
+            // 1. Vertical wall quads
+            for i in 0..<n {
+                let p0 = poly[i]
+                let p1 = poly[(i + 1) % n]
+                let base = UInt32(verts.count)
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p0.x, yF, p0.y)), uvPad: SIMD4<Float>(0, 1, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p1.x, yF, p1.y)), uvPad: SIMD4<Float>(1, 1, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p1.x, yC, p1.y)), uvPad: SIMD4<Float>(1, 0, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p0.x, yC, p0.y)), uvPad: SIMD4<Float>(0, 0, 0, 0)))
+                indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+            }
+
+            // 2. Flat floor polygon fan around (0, yF, 0), facing +Y (inward)
+            let floorCenter = UInt32(verts.count)
+            verts.append(RoomShellVertex(pos: SIMD4<Float>(0, yF, 0, 1), uvPad: SIMD4<Float>(0.5, 1, 0, 0)))
+            let floorRingStart = UInt32(verts.count)
+            for p in poly {
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p.x, yF, p.y)), uvPad: SIMD4<Float>(0, 1, 0, 0)))
+            }
+            for i in 0..<n {
+                let i0 = floorRingStart + UInt32(i)
+                let i1 = floorRingStart + UInt32((i + 1) % n)
+                indices.append(contentsOf: [floorCenter, i1, i0])
+            }
+
+            // 3. Flat ceiling polygon fan around (0, yC, 0), facing -Y (inward)
+            let ceilCenter = UInt32(verts.count)
+            verts.append(RoomShellVertex(pos: SIMD4<Float>(0, yC, 0, 1), uvPad: SIMD4<Float>(0.5, 0, 0, 0)))
+            let ceilRingStart = UInt32(verts.count)
+            for p in poly {
+                verts.append(RoomShellVertex(pos: rot(SIMD3(p.x, yC, p.y)), uvPad: SIMD4<Float>(0, 0, 0, 0)))
+            }
+            for i in 0..<n {
+                let i0 = ceilRingStart + UInt32(i)
+                let i1 = ceilRingStart + UInt32((i + 1) % n)
+                indices.append(contentsOf: [ceilCenter, i0, i1])
+            }
+        } else {
+            // 6 inward-facing quads (24 vertices, 36 indices)
+            let faces: [[SIMD3<Float>]] = [
+                // Front wall (z = zF)
+                [SIMD3(xL, yF, zF), SIMD3(xR, yF, zF), SIMD3(xR, yC, zF), SIMD3(xL, yC, zF)],
+                // Back wall (z = zB)
+                [SIMD3(xR, yF, zB), SIMD3(xL, yF, zB), SIMD3(xL, yC, zB), SIMD3(xR, yC, zB)],
+                // Left wall (x = xL)
+                [SIMD3(xL, yF, zB), SIMD3(xL, yF, zF), SIMD3(xL, yC, zF), SIMD3(xL, yC, zB)],
+                // Right wall (x = xR)
+                [SIMD3(xR, yF, zF), SIMD3(xR, yF, zB), SIMD3(xR, yC, zB), SIMD3(xR, yC, zF)],
+                // Floor (y = yF)
+                [SIMD3(xL, yF, zB), SIMD3(xR, yF, zB), SIMD3(xR, yF, zF), SIMD3(xL, yF, zF)],
+                // Ceiling (y = yC)
+                [SIMD3(xL, yC, zF), SIMD3(xR, yC, zF), SIMD3(xR, yC, zB), SIMD3(xL, yC, zB)]
+            ]
+
+            verts.reserveCapacity(24)
+            indices.reserveCapacity(36)
+
+            for (fi, quad) in faces.enumerated() {
+                let base = UInt32(fi * 4)
+                verts.append(RoomShellVertex(pos: rot(quad[0]), uvPad: SIMD4<Float>(0, 1, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(quad[1]), uvPad: SIMD4<Float>(1, 1, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(quad[2]), uvPad: SIMD4<Float>(1, 0, 0, 0)))
+                verts.append(RoomShellVertex(pos: rot(quad[3]), uvPad: SIMD4<Float>(0, 0, 0, 0)))
+                indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+            }
         }
 
         guard let vb = device.makeBuffer(

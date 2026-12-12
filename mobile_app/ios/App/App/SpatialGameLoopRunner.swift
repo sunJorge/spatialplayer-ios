@@ -866,7 +866,12 @@ public final class SpatialGameLoopRunner {
             async function waitRoomReady(envId) {
               api.setEnvironment(envId);
               await sd.setViewConfig({ environmentId: envId });
-              await new Promise(r => setTimeout(r, 450));
+              const deadline = Date.now() + 4000;
+              while (Date.now() < deadline) {
+                const st = await sd.setViewConfig({ environmentId: envId });
+                if (st && st.poseState && st.poseState.panoLoaded === true) break;
+                await new Promise(r => setTimeout(r, 120));
+              }
               await settleFrames(10);
             }
 
