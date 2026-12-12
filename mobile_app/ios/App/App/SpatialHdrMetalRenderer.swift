@@ -4,6 +4,7 @@ import Metal
 import QuartzCore
 import AVFoundation
 import CoreVideo
+import VideoToolbox
 import simd
 import Compression
 import Darwin
@@ -4073,6 +4074,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var roomPanoCache: [String: (tex: MTLTexture, rev: String)] = [:]
     private var roomPanoCacheOrder: [String] = []
     private var memoryWarningObserver: NSObjectProtocol?
+    private var resignActiveObserver: NSObjectProtocol?
+    private var enterBgObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
+    private var isAppBackgrounded: Bool = false
     private var v2RoomBoxOverrides: [String: RoomBoxSpec] = [:]
 
     // True 6DoF Depth-Displaced 3D Room Shell, Real 3D Volumetric Furniture Meshes & Legacy Layered Props
@@ -4745,6 +4750,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             NotificationCenter.default.removeObserver(obs)
             memoryWarningObserver = nil
         }
+        if let obs = resignActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            resignActiveObserver = nil
+        }
+        if let obs = enterBgObserver {
+            NotificationCenter.default.removeObserver(obs)
+            enterBgObserver = nil
+        }
+        if let obs = becomeActiveObserver {
+            NotificationCenter.default.removeObserver(obs)
+            becomeActiveObserver = nil
+        }
         roomAssetSession?.invalidateAndCancel()
         stop()
     }
@@ -4787,6 +4804,33 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             queue: .main
         ) { [weak self] _ in
             self?.evictIdleRoomCachesForMemoryWarning()
+        }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isAppBackgrounded = true
+            self.displayLink?.isPaused = true
+        }
+        enterBgObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isAppBackgrounded = true
+            self.displayLink?.isPaused = true
+        }
+        becomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.isAppBackgrounded = false
+            self.displayLink?.isPaused = false
         }
 
         guard let dev = MTLCreateSystemDefaultDevice(),
@@ -5532,7 +5576,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         videoStagingFallbackTimer?.cancel()
         videoStagingFallbackTimer = nil
         if let bd = boundedDecoder {
-            bd.stop()
+            bd.stopAndWait()
             boundedDecoder = nil
         }
         releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
@@ -5847,7 +5891,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     public func activeVideoDecoderKind() -> String {
-        if boundedDecoder != nil { return "bounded_asset_reader" }
+        if boundedDecoder != nil { return "bounded_vt_decoder" }
         if player != nil { return "avplayer_fallback" }
         if videoStagingTask != nil { return "staging_local" }
         return "none"
@@ -7787,6 +7831,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if isRealRoom && !effImmersive && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
             effBaseYOffsetM = min(max(sby, -0.75), 0.35)
         }
+        let isBustOrCloseupFrame = (framingKind == "portrait_closeup") || (framingKind != "full_body" && aspect > 1.15)
+        if isRealRoom && videoBgRemoved && isUprightPlacement && isBustOrCloseupFrame {
+            // Cropped bust / upper-body cutout in a real 6DoF room: keep natural eye-level height matching 3DGS
+            // `scene` mode so shoulders/elbows float cleanly above foreground benches/beds without clipping!
+            effBaseYOffsetM = min(max(effBaseYOffsetM, -0.08), 0.08)
+        }
 
         let winW: Float
         let winH: Float
@@ -8602,7 +8652,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func renderDisplayLinkTick(_ link: CADisplayLink) {
-        guard isActive, isMetalReady,
+        guard isActive, isMetalReady, !isAppBackgrounded,
               let dev = device,
               let queue = commandQueue else {
             return
@@ -11690,6 +11740,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
                 let memBreakdown = SpatialHdrMetalView.readProcessFootprintBreakdown()
                 let footprintNowMb = memBreakdown["physFootprintMb"] ?? 0.0
+                let metalAllocBytes = self?.device?.currentAllocatedSize ?? 0
+                let metalAllocMb = (Double(metalAllocBytes) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
                 switch encoded {
                 case .success(let tuple):
                     var metrics: [String: Any] = [
@@ -11706,6 +11758,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "maxP3Luma": tuple.maxLuma,
                         "meanShadowLuma": tuple.meanShadowLuma,
                         "physFootprintMb": footprintNowMb,
+                        "metalAllocatedMb": metalAllocMb,
                         "memoryBreakdown": memBreakdown
                     ]
                     for (ok, ov) in opticsSnapCopy {
@@ -14170,12 +14223,12 @@ private enum SpzCodec {
     }
 }
 
-// MARK: - Bounded 3-Frame Hardware VideoToolbox Decoder (AVAssetReader Pull-Based Ring)
+// MARK: - Bounded Direct-VideoToolbox Hardware Decoder (AVAssetReader Compressed Demux + In-Process VTDecompressionSession)
 //
-// Eliminates AVPlayerItemVideoOutput's unbounded 35-60 frame (~1.0-1.5 GB) 4K 10-bit P010 IOSurface
-// lookahead queue on iOS by pulling hardware-decoded CVPixelBuffers on demand into a strict 3-slot FIFO
-// ring buffer (~74.6 MB max for 4K 10-bit P010, ~37.3 MB for 4K 8-bit, ~13.4 MB for 2304x1296 mobile),
-// paired with a zero-video-track audio-only AVMutableComposition AVPlayer whenever the clip has audio.
+// Eliminates BOTH AVPlayerItemVideoOutput's 35-60 frame lookahead AND AVAssetReader(outputSettings: non-nil)'s
+// out-of-process mediaplaybackd FigExportCommon `remakerFamily` export pipeline (~1.0-1.5 GB IOSurface spike!)
+// by demuxing raw compressed MP4 NAL packets (`outputSettings: nil`, ~30 KB/frame) and decoding synchronously
+// in-process via hardware `VTDecompressionSession` into a strict 4-slot B-frame reorder + 3-slot FIFO ring.
 private final class BoundedLocalVideoDecoder: @unchecked Sendable {
     private struct DecodedFrame {
         let unwrappedPts: Double
@@ -14184,6 +14237,7 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
     }
 
     private static let maxRingFrames: Int = 3
+    private static let maxReorderFrames: Int = 4
 
     private let asset: AVURLAsset
     private let videoTrack: AVAssetTrack
@@ -14196,8 +14250,10 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         qos: .userInitiated
     )
     private let cond = NSCondition()
+    private let loopExitSem = DispatchSemaphore(value: 0)
     private var ring: [DecodedFrame] = []
     private var stopped: Bool = false
+    private var loopExited: Bool = false
     private var failedFlag: Bool = false
     private var readyFlag: Bool = false
     private var playing: Bool
@@ -14465,6 +14521,16 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         }
     }
 
+    func stopAndWait(timeoutSec: Double = 0.15) {
+        stop()
+        cond.lock()
+        let alreadyExited = loopExited
+        cond.unlock()
+        if !alreadyExited {
+            _ = loopExitSem.wait(timeout: .now() + timeoutSec)
+        }
+    }
+
     func popFrame(nowHostSec: Double) -> (pb: CVPixelBuffer, isNew: Bool)? {
         cond.lock()
         defer { cond.unlock() }
@@ -14524,13 +14590,11 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         return nil
     }
 
-    private func openReader(startSec: Double) -> (AVAssetReader, AVAssetReaderTrackOutput)? {
+    private func openCompressedReader(startSec: Double) -> (AVAssetReader, AVAssetReaderTrackOutput)? {
         guard let reader = try? AVAssetReader(asset: asset) else { return nil }
-        let settings: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(requestedPixFmt),
-            kCVPixelBufferMetalCompatibilityKey as String: true
-        ]
-        let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: settings)
+        // `outputSettings: nil` demuxes raw compressed HEVC/H.264 samples directly from MP4 with ZERO
+        // mediaplaybackd FigExportCommon / remakerFamily transcode pipeline or unbounded IOSurface queue!
+        let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { return nil }
         reader.add(output)
@@ -14544,18 +14608,77 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         return (reader, output)
     }
 
+    private func createVtSession(formatDesc: CMVideoFormatDescription) -> VTDecompressionSession? {
+        func tryMake(_ pixFmt: OSType) -> VTDecompressionSession? {
+            let destAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: Int(pixFmt),
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any]
+            ]
+            var sess: VTDecompressionSession?
+            let st = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                formatDescription: formatDesc,
+                decoderSpecification: nil,
+                imageBufferAttributes: destAttrs as CFDictionary,
+                outputCallback: nil,
+                decompressionSessionOut: &sess
+            )
+            guard st == noErr, let s = sess else { return nil }
+            VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+            return s
+        }
+        if let s = tryMake(requestedPixFmt) {
+            return s
+        }
+        if requestedPixFmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            return tryMake(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+        }
+        return nil
+    }
+
     private func runDecodeLoop(initialSeekSec: Double) {
         var activeReader: AVAssetReader? = nil
         var activeOutput: AVAssetReaderTrackOutput? = nil
+        var vtSession: VTDecompressionSession? = nil
+        var activeFmtDesc: CMVideoFormatDescription? = nil
         var loopBaseSec: Double = 0.0
         var lastMediaPts: Double = initialSeekSec
+        var seekFilterSec: Double = initialSeekSec
         var mySeekGen: UInt64 = 0
+        let reorderLock = NSLock()
+        var reorderBuf: [(pts: Double, pb: CVPixelBuffer)] = []
+        reorderBuf.reserveCapacity(BoundedLocalVideoDecoder.maxReorderFrames + 2)
+
+        func invalidateVt() {
+            if let s = vtSession {
+                VTDecompressionSessionInvalidate(s)
+                vtSession = nil
+            }
+            activeFmtDesc = nil
+            reorderLock.lock()
+            reorderBuf.removeAll(keepingCapacity: true)
+            reorderLock.unlock()
+        }
+
+        defer {
+            invalidateVt()
+            activeReader?.cancelReading()
+            reorderLock.lock()
+            reorderBuf.removeAll(keepingCapacity: false)
+            reorderLock.unlock()
+            cond.lock()
+            loopExited = true
+            cond.broadcast()
+            cond.unlock()
+            loopExitSem.signal()
+        }
 
         cond.lock()
         mySeekGen = seekGen
         cond.unlock()
 
-        if let pair = openReader(startSec: initialSeekSec) {
+        if let pair = openCompressedReader(startSec: initialSeekSec) {
             activeReader = pair.0
             activeOutput = pair.1
         } else {
@@ -14566,8 +14689,31 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
             return
         }
 
-        defer {
-            activeReader?.cancelReading()
+        func pushOneOrderedFrame(_ item: (pts: Double, pb: CVPixelBuffer)) -> Bool {
+            if seekFilterSec > 0.02 && item.pts < (seekFilterSec - 0.025) {
+                return true
+            }
+            seekFilterSec = 0.0
+            lastMediaPts = item.pts
+            let frame = DecodedFrame(
+                unwrappedPts: loopBaseSec + item.pts,
+                mediaPts: item.pts,
+                pb: item.pb
+            )
+            cond.lock()
+            while !stopped && pendingSeekSec == nil && mySeekGen == seekGen && ring.count >= BoundedLocalVideoDecoder.maxRingFrames {
+                cond.wait()
+            }
+            if stopped {
+                cond.unlock()
+                return false
+            }
+            if pendingSeekSec == nil && mySeekGen == seekGen {
+                ring.append(frame)
+                readyFlag = true
+            }
+            cond.unlock()
+            return true
         }
 
         while true {
@@ -14588,12 +14734,14 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
             cond.unlock()
 
             if let seekStart = needReopenAtSec {
+                invalidateVt()
                 activeReader?.cancelReading()
                 activeReader = nil
                 activeOutput = nil
                 loopBaseSec = 0.0
                 lastMediaPts = seekStart
-                if let pair = openReader(startSec: seekStart) {
+                seekFilterSec = seekStart
+                if let pair = openCompressedReader(startSec: seekStart) {
                     activeReader = pair.0
                     activeOutput = pair.1
                 } else {
@@ -14610,40 +14758,116 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
             }
 
             var gotSample = false
-            var decodedFrame: DecodedFrame? = nil
+            var decodeError = false
             autoreleasepool {
                 if let sbuf = output.copyNextSampleBuffer() {
                     gotSample = true
-                    let rawPts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sbuf))
-                    if let imgBuf = CMSampleBufferGetImageBuffer(sbuf) {
-                        let mPts = rawPts.isFinite ? max(0.0, rawPts) : lastMediaPts
-                        lastMediaPts = mPts
-                        decodedFrame = DecodedFrame(
-                            unwrappedPts: loopBaseSec + mPts,
-                            mediaPts: mPts,
-                            pb: imgBuf
-                        )
+                    if CMSampleBufferGetNumSamples(sbuf) == 0 || !CMSampleBufferDataIsReady(sbuf) {
+                        return
+                    }
+                    if let newFmt = CMSampleBufferGetFormatDescription(sbuf) {
+                        let fmtChanged: Bool
+                        if let curFmt = activeFmtDesc {
+                            fmtChanged = !CMFormatDescriptionEqual(curFmt, otherFormatDescription: newFmt)
+                        } else {
+                            fmtChanged = true
+                        }
+                        if fmtChanged || vtSession == nil {
+                            if let oldS = vtSession {
+                                VTDecompressionSessionFinishDelayedFrames(oldS)
+                                VTDecompressionSessionWaitForAsynchronousFrames(oldS)
+                                VTDecompressionSessionInvalidate(oldS)
+                                vtSession = nil
+                            }
+                            if let created = createVtSession(formatDesc: newFmt) {
+                                vtSession = created
+                                activeFmtDesc = newFmt
+                            } else {
+                                decodeError = true
+                                return
+                            }
+                        }
+                    }
+                    guard let sess = vtSession else {
+                        decodeError = true
+                        return
+                    }
+                    var infoFlags = VTDecodeInfoFlags()
+                    let decSt = VTDecompressionSessionDecodeFrame(
+                        sess,
+                        sampleBuffer: sbuf,
+                        flags: [],
+                        infoFlagsOut: &infoFlags
+                    ) { cbStatus, _, imageBuffer, pts, _ in
+                        guard cbStatus == noErr, let pb = imageBuffer else { return }
+                        let rawPts = CMTimeGetSeconds(pts)
+                        let cleanPts = rawPts.isFinite ? max(0.0, rawPts) : 0.0
+                        reorderLock.lock()
+                        reorderBuf.append((pts: cleanPts, pb: pb))
+                        reorderBuf.sort { $0.pts < $1.pts }
+                        reorderLock.unlock()
+                    }
+                    if decSt != noErr {
+                        decodeError = true
                     }
                 }
             }
 
-            if let frame = decodedFrame {
+            if decodeError {
+                invalidateVt()
+                reader.cancelReading()
                 cond.lock()
-                if !stopped && pendingSeekSec == nil && mySeekGen == seekGen {
-                    ring.append(frame)
-                    readyFlag = true
+                if !stopped {
+                    failedFlag = true
                 }
+                cond.broadcast()
                 cond.unlock()
-                continue
+                return
             }
 
             if gotSample {
-                // Sample had no image buffer (e.g. metadata frame) -> keep reading
+                while true {
+                    reorderLock.lock()
+                    let readyItem: (pts: Double, pb: CVPixelBuffer)? =
+                        (reorderBuf.count >= BoundedLocalVideoDecoder.maxReorderFrames) ? reorderBuf.removeFirst() : nil
+                    reorderLock.unlock()
+                    guard let item = readyItem else { break }
+                    if !pushOneOrderedFrame(item) {
+                        return
+                    }
+                    cond.lock()
+                    let seekPendingNow = (pendingSeekSec != nil) || (mySeekGen != seekGen)
+                    cond.unlock()
+                    if seekPendingNow {
+                        break
+                    }
+                }
                 continue
             }
 
-            // EOF or reader failure
+            // EOF on compressed demux: flush remaining delayed B-frames from VTDecompressionSession
+            if let sess = vtSession {
+                VTDecompressionSessionFinishDelayedFrames(sess)
+                VTDecompressionSessionWaitForAsynchronousFrames(sess)
+            }
+            while true {
+                reorderLock.lock()
+                let tailItem: (pts: Double, pb: CVPixelBuffer)? = reorderBuf.isEmpty ? nil : reorderBuf.removeFirst()
+                reorderLock.unlock()
+                guard let item = tailItem else { break }
+                if !pushOneOrderedFrame(item) {
+                    return
+                }
+                cond.lock()
+                let seekPendingNow = (pendingSeekSec != nil) || (mySeekGen != seekGen)
+                cond.unlock()
+                if seekPendingNow {
+                    break
+                }
+            }
+
             let st = reader.status
+            invalidateVt()
             reader.cancelReading()
             activeReader = nil
             activeOutput = nil
@@ -14662,7 +14886,8 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                 let step = (durationSec > 0.05) ? durationSec : max(lastMediaPts + 0.033, 0.10)
                 loopBaseSec += step
                 lastMediaPts = 0.0
-                if let pair = openReader(startSec: 0.0) {
+                seekFilterSec = 0.0
+                if let pair = openCompressedReader(startSec: 0.0) {
                     activeReader = pair.0
                     activeOutput = pair.1
                 } else {

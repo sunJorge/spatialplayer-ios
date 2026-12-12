@@ -3349,11 +3349,16 @@ export class VisionWindowRenderer {
     const p = this.placementPose || DEFAULT_PLACEMENT_POSE;
     const wx = p.offsetX || 0;
     const isUpright = Math.abs(p.pitchDeg || 0) <= 12 && Math.abs(p.rollDeg || 0) <= 12;
-    const baseYOffsetM = (isUpright && !effImmersive && !this.captureMode)
+    let baseYOffsetM = (isUpright && !effImmersive && !this.captureMode)
       ? (useSmartPhysicalH && Number.isFinite(smartMatch?.baseYOffsetM)
           ? smartMatch.baseYOffsetM
           : (scaleAdj.active ? (scaleAdj.baseYOffsetM || 0.0) : 0.0))
       : 0.0;
+    if (inRealRoom && isUpright && !this.captureMode && this._bustBottomFade) {
+      // Cropped bust / upper-body cutout in a real 6DoF room: keep natural eye-level height matching 3DGS
+      // `scene` mode so shoulders/elbows float cleanly above foreground benches/beds without clipping!
+      baseYOffsetM = Math.max(-0.08, Math.min(0.08, baseYOffsetM));
+    }
     let wy = (p.offsetY || 0) + baseYOffsetM;
     const wz = -m.winDistM + (p.offsetZ || 0);
     this._winEuler.set((p.pitchDeg || 0) * DEG2RAD, (p.yawDeg || 0) * DEG2RAD, (p.rollDeg || 0) * DEG2RAD, 'YXZ');
