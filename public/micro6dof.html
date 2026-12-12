@@ -136,6 +136,12 @@
     <span id="angle-guide-text"></span>
   </button>
 
+  <!-- Soft Architectural Air-Wall Boundary Reminder (only visible when touching a real room wall) -->
+  <div id="air-wall-pill" class="air-wall-pill frosted-pill hud-chrome" hidden role="status" aria-live="polite">
+    <span class="air-wall-dot" aria-hidden="true"></span>
+    <span id="air-wall-text">已接近房间边界</span>
+  </div>
+
   <!-- Apple Vision Bullet-Time 3DGS Compact Floating Control Bar -->
   <section id="bullet-bar" class="bullet-bar frosted-pill hud-chrome mono-chrome" hidden aria-label="子弹时间 3DGS 高画质模式">
     <div id="bullet-more-menu" class="hud-submenu frosted-pill" hidden aria-label="3DGS 更多控制">
@@ -343,6 +349,37 @@
         <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="side_right" aria-pressed="false">↘ 右侧卧</button>
         <button class="pill-btn posture-mode-btn" type="button" data-posture-mode="match" aria-pressed="false">✦ 贴合当前</button>
       </div>
+    </div>
+
+    <div id="view-exp-6dof-section" class="vts-section">
+      <div class="vts-title">空间 6DoF 站位与视角（单眼自由选位 · 自动带入 VR）</div>
+      <div id="vantage-presets-row" class="preset-chip-row"></div>
+      <div class="exp-details-body" style="margin-top:6px;">
+        <label class="calib-row">
+          <span>左右站位 X <em id="cam-x-val">+0.00 m</em></span>
+          <input id="cam-x" type="range" min="-2.00" max="2.00" step="0.02" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>高低站位 Y <em id="cam-y-val">+0.00 m</em></span>
+          <input id="cam-y" type="range" min="-1.00" max="1.00" step="0.02" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>前后站位 Z <em id="cam-z-val">+0.00 m</em></span>
+          <input id="cam-z" type="range" min="-2.00" max="1.50" step="0.02" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>水平视角 Yaw <em id="cam-yaw-val">0°</em></span>
+          <input id="cam-yaw" type="range" min="-180" max="180" step="1" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>俯仰视角 Pitch <em id="cam-pitch-val">0°</em></span>
+          <input id="cam-pitch" type="range" min="-75" max="75" step="1" value="0" />
+        </label>
+      </div>
+      <div class="preset-chip-row" style="margin-top:6px;">
+        <button id="btn-cam-pose-origin" class="pill-btn" type="button">↺ 回到房间中心</button>
+      </div>
+      <div id="cam-pose-status" class="modal-status">当前在房间中心 · 全场景 6DoF 自由漫游</div>
     </div>
 
     <div class="vts-section">

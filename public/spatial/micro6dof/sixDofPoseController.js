@@ -489,6 +489,78 @@ export function quatToEulerDeg(q) {
   };
 }
 
+const _glQIn = new Float32Array([0, 0, 0, 1]);
+const _glFwd = new Float32Array(3);
+const _glQNegYaw = new Float32Array([0, 0, 0, 1]);
+const _glQPR = new Float32Array([0, 0, 0, 1]);
+const _glQBase = new Float32Array([0, 0, 0, 1]);
+const _glQGrav = new Float32Array([0, 0, 0, 1]);
+const _glQManual = new Float32Array([0, 0, 0, 1]);
+const _glQDirect = new Float32Array([0, 0, 0, 1]);
+
+/**
+ * Gravity-locked composition of custom Mono manual viewpoint (yaw/pitch/roll) with live VR sensor orientation.
+ * Naive left-multiplication `Ry(mYaw)*Rx(mPitch)*qSensor` tilts the yaw axis whenever `mPitch != 0`, causing
+ * severe horizon Dutch-roll & binocular stereo discomfort as soon as the user turns their head left/right in VR.
+ * Keeping horizontal world-Y yaw outermost (`Ry(mYaw + sYaw) * Rx(mPitch) * Rz(mRoll) * Ry(-sYaw) * qSensor`)
+ * guarantees 0.000 deg horizon roll for arbitrary manual pitch + 360 deg head yaw, while smoothly falling back
+ * near zenith/nadir poles. Alias-safe when `out === sensorQuat`.
+ */
+export function composeGravityLockedManualOrientation(out, sensorQuat, manualYawDeg, manualPitchDeg, manualRollDeg) {
+  _glQIn[0] = sensorQuat[0];
+  _glQIn[1] = sensorQuat[1];
+  _glQIn[2] = sensorQuat[2];
+  _glQIn[3] = sensorQuat[3];
+  quatNormalize(_glQIn, _glQIn);
+
+  const myDeg = Number(manualYawDeg) || 0;
+  const mpDeg = Number(manualPitchDeg) || 0;
+  const mrDeg = Number(manualRollDeg) || 0;
+  if (Math.abs(myDeg) < 1e-6 && Math.abs(mpDeg) < 1e-6 && Math.abs(mrDeg) < 1e-6) {
+    quatCopy(out, _glQIn);
+    return out;
+  }
+  if (Math.abs(mpDeg) < 1e-6 && Math.abs(mrDeg) < 1e-6) {
+    const hy = 0.5 * myDeg * DEG2RAD;
+    _glQBase[0] = 0;
+    _glQBase[1] = Math.sin(hy);
+    _glQBase[2] = 0;
+    _glQBase[3] = Math.cos(hy);
+    quatMultiply(out, _glQBase, _glQIn);
+    return quatNormalize(out, out);
+  }
+
+  _glFwd[0] = 0;
+  _glFwd[1] = 0;
+  _glFwd[2] = -1;
+  quatRotateVec3(_glFwd, _glQIn, _glFwd);
+  const horizLen = Math.hypot(_glFwd[0], _glFwd[2]);
+  const sYaw = extractHorizontalYawRad(_glQIn);
+
+  const hNeg = -0.5 * sYaw;
+  _glQNegYaw[0] = 0;
+  _glQNegYaw[1] = Math.sin(hNeg);
+  _glQNegYaw[2] = 0;
+  _glQNegYaw[3] = Math.cos(hNeg);
+  quatMultiply(_glQPR, _glQNegYaw, _glQIn);
+  quatNormalize(_glQPR, _glQPR);
+
+  eulerDegToQuat(_glQBase, myDeg + sYaw * RAD2DEG, mpDeg, mrDeg);
+  quatMultiply(_glQGrav, _glQBase, _glQPR);
+  quatNormalize(_glQGrav, _glQGrav);
+
+  const poleW = smoothstep01((horizLen - 0.08) / 0.18);
+  if (poleW >= 0.999) {
+    quatCopy(out, _glQGrav);
+    return out;
+  }
+  eulerDegToQuat(_glQManual, myDeg, mpDeg, mrDeg);
+  quatMultiply(_glQDirect, _glQManual, _glQIn);
+  quatNormalize(_glQDirect, _glQDirect);
+  quatSlerp(out, _glQDirect, _glQGrav, poleW);
+  return quatNormalize(out, out);
+}
+
 /**
  * Generates deterministic 6DoF test/demo replay traces compatible with `SpatialPose` replay schema.
  */
@@ -728,10 +800,11 @@ export class SixDofPoseController {
     this._relocAbsorbThresholdM = clamp(Number(options.relocAbsorbThresholdM ?? 0.056), 0.035, 2.0);
     this._relocZAbsorbThresholdM = clamp(Number(options.relocZAbsorbThresholdM ?? 0.046), 0.030, 1.5);
     this._workspaceTether = Boolean(options.workspaceTether);
-    this._tetherMaxX = clamp(Number(options.tetherMaxX ?? 1.25), 0.40, 4.0);
-    this._tetherMaxY = clamp(Number(options.tetherMaxY ?? 0.72), 0.30, 3.0);
-    this._tetherMaxZNear = clamp(Number(options.tetherMaxZNear ?? 2.25), 0.22, 4.5);
-    this._tetherMaxZFar = clamp(Number(options.tetherMaxZFar ?? 1.25), 0.40, 4.0);
+    this._tetherMaxX = clamp(Number(options.tetherMaxX ?? 1.25), 0.40, 8.0);
+    this._tetherMaxY = clamp(Number(options.tetherMaxY ?? 0.72), 0.30, 4.0);
+    this._tetherMaxZNear = clamp(Number(options.tetherMaxZNear ?? 2.25), 0.22, 8.0);
+    this._tetherMaxZFar = clamp(Number(options.tetherMaxZFar ?? 1.25), 0.40, 8.0);
+    this._roomWalkableBounds = null;
     this._xyGain = clamp(Number(options.xyGain ?? 1.0), 0.4, 3.0);
     this._zGain = clamp(Number(options.zGain ?? 1.0), 0.4, 3.0);
     this._leverArm = [
@@ -1336,9 +1409,34 @@ export class SixDofPoseController {
 
   setZNearLimit(maxNearM) {
     if (Number.isFinite(maxNearM)) {
-      this._tetherMaxZNear = clamp(Number(maxNearM), 0.22, 4.5);
+      const roomZNear = this._roomWalkableBounds ? Math.abs(this._roomWalkableBounds.minZ || 0) : 0;
+      this._tetherMaxZNear = clamp(Math.max(Number(maxNearM), roomZNear), 0.22, 8.0);
     }
     return this._tetherMaxZNear;
+  }
+
+  /**
+   * Adapts 6DoF workspace tether limits dynamically to the active spatial room's true architectural bounds
+   * so VR full-room walking stays 1:1 linear everywhere inside the room up to the soft air-wall.
+   */
+  setRoomWalkableBounds(bounds = null) {
+    if (!bounds || typeof bounds !== 'object') {
+      this._roomWalkableBounds = null;
+      return null;
+    }
+    const minX = Number.isFinite(bounds.minX) ? bounds.minX : -1.8;
+    const maxX = Number.isFinite(bounds.maxX) ? bounds.maxX : 1.8;
+    const minY = Number.isFinite(bounds.minY) ? bounds.minY : -1.0;
+    const maxY = Number.isFinite(bounds.maxY) ? bounds.maxY : 1.0;
+    const minZ = Number.isFinite(bounds.minZ) ? bounds.minZ : -2.2;
+    const maxZ = Number.isFinite(bounds.maxZ) ? bounds.maxZ : 1.8;
+    this._roomWalkableBounds = { minX, maxX, minY, maxY, minZ, maxZ, finite: Boolean(bounds.finite) };
+    // Expand workspace tether past true architectural walls so real room air-wall is the sole boundary!
+    this._tetherMaxX = clamp(Math.max(1.25, Math.abs(minX) + 0.5, Math.abs(maxX) + 0.5), 0.40, 8.0);
+    this._tetherMaxY = clamp(Math.max(0.72, Math.abs(minY) + 0.3, Math.abs(maxY) + 0.3), 0.30, 4.0);
+    this._tetherMaxZNear = clamp(Math.max(this._tetherMaxZNear, Math.abs(minZ) + 0.5), 0.22, 8.0);
+    this._tetherMaxZFar = clamp(Math.max(1.25, Math.abs(maxZ) + 0.5), 0.40, 8.0);
+    return { ...this._roomWalkableBounds };
   }
 
   _pushTrustedHistory(hostMs, rx, ry, rz) {
@@ -2943,9 +3041,9 @@ export class SixDofPoseController {
   }
 
   setManualPose({ x, y, z, yawDeg, pitchDeg, rollDeg, quat } = {}) {
-    if (Number.isFinite(x)) this._manualPos[0] = clamp(x, -3.0, 3.0);
-    if (Number.isFinite(y)) this._manualPos[1] = clamp(y, -2.0, 2.0);
-    if (Number.isFinite(z)) this._manualPos[2] = clamp(z, -4.0, 4.0);
+    if (Number.isFinite(x)) this._manualPos[0] = clamp(x, -6.0, 6.0);
+    if (Number.isFinite(y)) this._manualPos[1] = clamp(y, -2.5, 3.0);
+    if (Number.isFinite(z)) this._manualPos[2] = clamp(z, -6.0, 6.0);
     if (isVecLike(quat, 4) && Number.isFinite(quat[0]) && Number.isFinite(quat[1]) && Number.isFinite(quat[2]) && Number.isFinite(quat[3])) {
       this._manualQuat[0] = quat[0];
       this._manualQuat[1] = quat[1];
@@ -3480,8 +3578,13 @@ export class SixDofPoseController {
       out.pos[2] = combZ;
 
       if (!this._manualQuatOverride && (this._manualYawDeg !== 0 || this._manualPitchDeg !== 0 || this._manualRollDeg !== 0)) {
-        quatMultiply(out.quat, this._manualQuat, out.quat);
-        quatNormalize(out.quat, out.quat);
+        composeGravityLockedManualOrientation(
+          out.quat,
+          out.quat,
+          this._manualYawDeg,
+          this._manualPitchDeg,
+          this._manualRollDeg
+        );
       }
       return out;
     }
@@ -3500,8 +3603,13 @@ export class SixDofPoseController {
       }
       quatCopy(out.quat, this._qWebHead);
       if (this._manualYawDeg !== 0 || this._manualPitchDeg !== 0 || this._manualRollDeg !== 0) {
-        quatMultiply(out.quat, this._manualQuat, out.quat);
-        quatNormalize(out.quat, out.quat);
+        composeGravityLockedManualOrientation(
+          out.quat,
+          out.quat,
+          this._manualYawDeg,
+          this._manualPitchDeg,
+          this._manualRollDeg
+        );
       }
       return out;
     }

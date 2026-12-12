@@ -260,10 +260,20 @@ public final class SpatialGameLoopRunner {
                 if let resData = resStr.data(using: .utf8),
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
                     clipRec["ok"] = (resObj["ok"] as? Bool) ?? false
-                    if let sc = resObj["scenarios"] {
-                        clipRec["scenarios"] = sc
+                    var scDict = (resObj["scenarios"] as? [String: Any]) ?? [:]
+                    // 10. Direct Swift NativePoseFusionEngine zero-head-lock hardware self-test (no WKWebView bridge overhead)
+                    var fusionSnap: [String: Any] = ["skipped": true]
+                    let fSem = DispatchSemaphore(value: 0)
+                    DispatchQueue.main.async { [weak self] in
+                        if let mv = self?.activeViewController?.hdrMetalView {
+                            fusionSnap = mv.runNativePoseFusionSelfTest()
+                        }
+                        fSem.signal()
                     }
-                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipRec["ok"] ?? false)")
+                    _ = fSem.wait(timeout: .now() + 3.0)
+                    scDict["zero_headlock_pose_fusion"] = fusionSnap
+                    clipRec["scenarios"] = scDict
+                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipRec["ok"] ?? false) fusionOk=\(fusionSnap["ok"] ?? false)")
                 } else {
                     clipRec["ok"] = false
                     clipRec["error"] = "Unparseable JS scenario result"
@@ -847,6 +857,122 @@ public final class SpatialGameLoopRunner {
           }
         }
         scenarios.native_interactive_sanity = interactiveSanity;
+
+        // 9. Full-Room Custom 6DoF Mono -> VR SBS + Analytical Room Box + Soft Air-Wall (v2.3.29)
+        let fullRoomRes = { skipped: true };
+        if (isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function') {
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':9_fullroom_custom_6dof';
+            async function waitRoomReady(envId) {
+              api.setEnvironment(envId);
+              await sd.setViewConfig({ environmentId: envId });
+              await new Promise(r => setTimeout(r, 450));
+              await settleFrames(10);
+            }
+
+            // 9a. cozy_pink_bedroom custom off-center 6DoF Mono & VR SBS
+            await api.setViewMode('mono');
+            await waitRoomReady('cozy_pink_bedroom');
+            const bedCustom = { x: -1.25, y: -0.05, z: 0.40, yawDeg: 28, pitchDeg: -10, rollDeg: 0 };
+            api.setHeadPose(bedCustom);
+            const rBedMono = await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'mono',
+              manualHeadPose: { ...bedCustom },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const bedMonoPng = await captureEvalPngDataUrl();
+            const bedMonoFile = targetClip + '__bedroom_custom_mono.png';
+            const bedMonoUp = await uploadPng(bedMonoFile, bedMonoPng);
+
+            await api.setViewMode('sbs');
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'sbs',
+              manualHeadPose: { ...bedCustom }
+            });
+            await settleFrames(10);
+            const bedSbsPng = await captureEvalPngDataUrl();
+            const bedSbsFile = targetClip + '__bedroom_custom_sbs.png';
+            const bedSbsUp = await uploadPng(bedSbsFile, bedSbsPng);
+
+            // 9b. seaside_villa_suite deep custom 6DoF Mono, VR SBS & Soft Air-Wall Boundary
+            await api.setViewMode('mono');
+            await waitRoomReady('seaside_villa_suite');
+            const villaCustom = { x: -1.85, y: 0.0, z: 0.75, yawDeg: 35, pitchDeg: -6, rollDeg: 0 };
+            api.setHeadPose(villaCustom);
+            const rVillaMono = await sd.setViewConfig({
+              environmentId: 'seaside_villa_suite',
+              viewMode: 'mono',
+              manualHeadPose: { ...villaCustom },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const villaMonoPng = await captureEvalPngDataUrl();
+            const villaMonoFile = targetClip + '__villa_custom_mono.png';
+            const villaMonoUp = await uploadPng(villaMonoFile, villaMonoPng);
+
+            await api.setViewMode('sbs');
+            await sd.setViewConfig({
+              environmentId: 'seaside_villa_suite',
+              viewMode: 'sbs',
+              manualHeadPose: { ...villaCustom }
+            });
+            await settleFrames(10);
+            const villaSbsPng = await captureEvalPngDataUrl();
+            const villaSbsFile = targetClip + '__villa_custom_sbs.png';
+            const villaSbsUp = await uploadPng(villaSbsFile, villaSbsPng);
+
+            // 9c. Soft Air-Wall boundary check at left wall of seaside_villa_suite (x = -4.60 -> clamped inside -3.93m)
+            await api.setViewMode('mono');
+            await sd.setViewConfig({
+              environmentId: 'seaside_villa_suite',
+              viewMode: 'mono',
+              manualHeadPose: { x: -4.60, y: 0.0, z: 0.30, yawDeg: 75, pitchDeg: 0, rollDeg: 0 }
+            });
+            await settleFrames(10);
+            const airWallPng = await captureEvalPngDataUrl();
+            const airWallFile = targetClip + '__villa_airwall.png';
+            const airWallUp = await uploadPng(airWallFile, airWallPng);
+            const rAirSnap = await sd.setViewConfig({ viewMode: 'mono' });
+            const awState = (rAirSnap && rAirSnap.poseState && rAirSnap.poseState.airWall) ? rAirSnap.poseState.airWall : null;
+
+            // Restore clean neutral state
+            await sd.setViewConfig({
+              viewMode: 'mono',
+              environmentId: 'alpine_terrace',
+              leverArm: [0, 0, 0],
+              manualHeadPose: { clear: true },
+              manualOffset: { clear: true }
+            });
+            await api.setViewMode('mono');
+            api.setEnvironment('alpine_terrace');
+
+            fullRoomRes.skipped = false;
+            fullRoomRes.ok = Boolean(
+              bedMonoUp.saved && bedSbsUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved &&
+              (rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox === true) &&
+              (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
+              (awState && awState.clamped === true && awState.wall === 'left' && Array.isArray(awState.pos) && awState.pos[0] > -3.90)
+            );
+            fullRoomRes.bedroomExactRoomBox = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox);
+            fullRoomRes.villaExactRoomBox = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox);
+            fullRoomRes.airWall = awState;
+            fullRoomRes.frames = {
+              bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
+              bedroomCustomSbs: bedSbsUp.saved ? bedSbsFile : null,
+              villaCustomMono: villaMonoUp.saved ? villaMonoFile : null,
+              villaCustomSbs: villaSbsUp.saved ? villaSbsFile : null,
+              villaAirWall: airWallUp.saved ? airWallFile : null
+            };
+          } catch (frErr) {
+            fullRoomRes.skipped = false;
+            fullRoomRes.ok = false;
+            fullRoomRes.error = String(frErr && frErr.message || frErr);
+          }
+        }
+        scenarios.fullroom_custom_6dof_rooms = fullRoomRes;
 
         return JSON.stringify({ ok: true, scenarios });
         """

@@ -33,7 +33,14 @@ import {
   resolveShotAtTime,
   tanhSoftLimit,
 } from './poseEnvelope.js';
-import { VisionSpatialEnvironment, normalizeSpatialEnvId, isReal6DofRoomId, getRoomAmbientTint, getRoomMetadata } from './visionSpatialEnv.js';
+import {
+  VisionSpatialEnvironment,
+  normalizeSpatialEnvId,
+  isReal6DofRoomId,
+  getRoomAmbientTint,
+  getRoomMetadata,
+  clampHeadPosToRoomAirWall,
+} from './visionSpatialEnv.js';
 import { computeOpticalLensShiftLeft } from './sixDofPoseController.js';
 import {
   DEFAULT_VR_CALIB,
@@ -1634,6 +1641,7 @@ export class VisionWindowRenderer {
       maxAnisotropy: uiMaxAniso,
     });
     this.worldScene.add(this.spatialEnv);
+    this._lastAirWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [0, 0, 0] };
 
     this.windowGroup = new THREE.Group();
     this.windowGroup.position.set(0, 0, -1.20);
@@ -4686,9 +4694,6 @@ export class VisionWindowRenderer {
     );
 
     this._eyePosScratch.set(exWorld, eyWorld, ezWorld);
-    if (this.spatialEnv && typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
-      this.spatialEnv.applyRoomShellComfortOffset(this._eyePosScratch);
-    }
     this.worldCamera.position.copy(this._eyePosScratch);
     this.worldCamera.quaternion.copy(this._headQuatScratch);
     this.worldCamera.updateMatrixWorld(true);
@@ -5038,9 +5043,25 @@ export class VisionWindowRenderer {
     }
     this._nativeV2OverlayCleared = false;
 
-    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
-    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
-    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    let hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    let hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let airWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [hx, hy, hz] };
+    if (!this.captureMode && this.spatialEnv?.envId !== 'calib_room') {
+      airWallState = clampHeadPosToRoomAirWall([hx, hy, hz], this.spatialEnv.envId);
+      hx = airWallState.pos[0];
+      hy = airWallState.pos[1];
+      hz = airWallState.pos[2];
+    }
+    this._lastAirWallState = airWallState;
+    if (this.spatialEnv) {
+      if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+        this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+      }
+      if (typeof this.spatialEnv.updateAirWallCue === 'function') {
+        this.spatialEnv.updateAirWallCue(airWallState);
+      }
+    }
     this._headQuatScratch.set(
       Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0,
       Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0,
@@ -5151,9 +5172,25 @@ export class VisionWindowRenderer {
     const bufW = this._lastBufW || this.canvas.width || 640;
     const bufH = this._lastBufH || this.canvas.height || 360;
 
-    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
-    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
-    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    let hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    let hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let airWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [hx, hy, hz] };
+    if (!this.captureMode && this.spatialEnv?.envId !== 'calib_room') {
+      airWallState = clampHeadPosToRoomAirWall([hx, hy, hz], this.spatialEnv.envId);
+      hx = airWallState.pos[0];
+      hy = airWallState.pos[1];
+      hz = airWallState.pos[2];
+    }
+    this._lastAirWallState = airWallState;
+    if (this.spatialEnv) {
+      if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+        this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+      }
+      if (typeof this.spatialEnv.updateAirWallCue === 'function') {
+        this.spatialEnv.updateAirWallCue(airWallState);
+      }
+    }
     this._headQuatScratch.set(
       Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0,
       Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0,
@@ -5263,9 +5300,25 @@ export class VisionWindowRenderer {
     this.capsuleMesh.visible = false;
     this.reticleMesh.visible = false;
 
-    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
-    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
-    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    let hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    let hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let airWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [hx, hy, hz] };
+    if (!this.captureMode && this.spatialEnv?.envId !== 'calib_room') {
+      airWallState = clampHeadPosToRoomAirWall([hx, hy, hz], this.spatialEnv.envId);
+      hx = airWallState.pos[0];
+      hy = airWallState.pos[1];
+      hz = airWallState.pos[2];
+    }
+    this._lastAirWallState = airWallState;
+    if (this.spatialEnv) {
+      if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+        this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+      }
+      if (typeof this.spatialEnv.updateAirWallCue === 'function') {
+        this.spatialEnv.updateAirWallCue(airWallState);
+      }
+    }
     this._headQuatScratch.set(
       Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0,
       Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0,
@@ -5367,6 +5420,18 @@ export class VisionWindowRenderer {
     return this.bulletTime.getState();
   }
 
+  getLastAirWallState() {
+    const s = this._lastAirWallState;
+    if (!s) return { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [0, 0, 0] };
+    return {
+      clamped: Boolean(s.clamped),
+      intensity: Number(s.intensity) || 0,
+      wall: s.wall || null,
+      distToWallM: Number.isFinite(s.distToWallM) ? s.distToWallM : Infinity,
+      pos: Array.isArray(s.pos) ? [s.pos[0], s.pos[1], s.pos[2]] : [0, 0, 0],
+    };
+  }
+
   async syncBulletTimeSort() {
     const bufW = this._lastBufW || this.canvas.width || 640;
     const bufH = this._lastBufH || this.canvas.height || 360;
@@ -5428,9 +5493,25 @@ export class VisionWindowRenderer {
       this._updateWebGpuSceneLumaMeter(nowTickMs);
     }
 
-    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
-    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
-    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    let hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    let hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let airWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [hx, hy, hz] };
+    if (!this.captureMode && this.spatialEnv?.envId !== 'calib_room') {
+      airWallState = clampHeadPosToRoomAirWall([hx, hy, hz], this.spatialEnv.envId);
+      hx = airWallState.pos[0];
+      hy = airWallState.pos[1];
+      hz = airWallState.pos[2];
+    }
+    this._lastAirWallState = airWallState;
+    if (this.spatialEnv) {
+      if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+        this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+      }
+      if (typeof this.spatialEnv.updateAirWallCue === 'function') {
+        this.spatialEnv.updateAirWallCue(airWallState);
+      }
+    }
 
     const qx = Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0;
     const qy = Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0;
@@ -6352,9 +6433,25 @@ export class VisionWindowRenderer {
       throw new Error('Renderer not ready for stereo capture');
     }
     this.syncLayout(false);
-    const hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
-    const hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
-    const hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let hx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
+    let hy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
+    let hz = Number.isFinite(headPos?.[2]) ? headPos[2] : 0;
+    let airWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [hx, hy, hz] };
+    if (!this.captureMode && this.spatialEnv?.envId !== 'calib_room') {
+      airWallState = clampHeadPosToRoomAirWall([hx, hy, hz], this.spatialEnv.envId);
+      hx = airWallState.pos[0];
+      hy = airWallState.pos[1];
+      hz = airWallState.pos[2];
+    }
+    this._lastAirWallState = airWallState;
+    if (this.spatialEnv) {
+      if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
+        this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+      }
+      if (typeof this.spatialEnv.updateAirWallCue === 'function') {
+        this.spatialEnv.updateAirWallCue(airWallState);
+      }
+    }
     this._headQuatScratch.set(
       Number.isFinite(headQuat?.[0]) ? headQuat[0] : 0,
       Number.isFinite(headQuat?.[1]) ? headQuat[1] : 0,

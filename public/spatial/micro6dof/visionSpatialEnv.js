@@ -186,26 +186,35 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       label: '温馨粉调卧室',
       erp: 'cozy_pink_bedroom_erp.jpg',
       depth: 'cozy_pink_bedroom_depth.png',
-      dMinM: 1.15,
-      dMaxM: 28.0,
+      dMinM: 1.03,
+      dMaxM: 3.81,
       floorY: -1.35,
-      ceilY: 1.351,
-      rx: 1.95,
-      rz: 2.50,
+      ceilY: 1.38,
+      rx: 2.215,
+      rz: 2.39,
       yawOffsetDeg: -90,
       exposure: 0.98,
       fallbackTheme: 2,
+      roomBox: {
+        front: 2.39,
+        back: 1.1,
+        left: 2.215,
+        right: 2.161,
+        floorY: -1.35,
+        ceilY: 1.38,
+        yawDeg: 0.0,
+      },
       roomMetrics: {
         floorY: -1.35,
-        ceilY: 1.351,
-        roomHeightM: 2.701,
-        frontWallDistM: 2.498,
-        leftWallDistM: 1.967,
-        rightWallDistM: 1.753,
-        backWallDistM: 1.146,
-        minWallDistM: 1.141,
+        ceilY: 1.38,
+        roomHeightM: 2.73,
+        frontWallDistM: 2.45,
+        leftWallDistM: 2.269,
+        rightWallDistM: 2.214,
+        backWallDistM: 1.128,
+        minWallDistM: 1.114,
         safeStageDistM: 1.62,
-        safeWalkRadiusM: 0.628,
+        safeWalkRadiusM: 0.613,
         isOutdoor: false,
       },
       lighting: {
@@ -227,26 +236,35 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       label: '海景别墅套房',
       erp: 'seaside_villa_suite_erp.jpg',
       depth: 'seaside_villa_suite_depth.png',
-      dMinM: 1.15,
-      dMaxM: 48.0,
+      dMinM: 1.2,
+      dMaxM: 5.18,
       floorY: -1.35,
-      ceilY: 1.368,
-      rx: 2.6,
-      rz: 1.38,
+      ceilY: 1.95,
+      rx: 3.93,
+      rz: 1.97,
       yawOffsetDeg: -90,
       exposure: 0.98,
       fallbackTheme: 3,
+      roomBox: {
+        front: 1.28,
+        back: 1.97,
+        left: 3.93,
+        right: 2.319,
+        floorY: -1.35,
+        ceilY: 1.95,
+        yawDeg: 0.0,
+      },
       roomMetrics: {
         floorY: -1.35,
-        ceilY: 1.368,
-        roomHeightM: 2.718,
-        frontWallDistM: 1.341,
-        leftWallDistM: 3.871,
-        rightWallDistM: 1.496,
-        backWallDistM: 1.371,
-        minWallDistM: 1.302,
+        ceilY: 1.951,
+        roomHeightM: 3.301,
+        frontWallDistM: 1.312,
+        leftWallDistM: 3.981,
+        rightWallDistM: 2.376,
+        backWallDistM: 2.02,
+        minWallDistM: 1.296,
         safeStageDistM: 1.12,
-        safeWalkRadiusM: 0.716,
+        safeWalkRadiusM: 0.713,
         isOutdoor: false,
       },
       lighting: {
@@ -393,15 +411,188 @@ export function getRoomMetadata(envId) {
     offsetY: 0,
     offsetZ: 0,
   };
+  const roomBox = (src?.roomBox && typeof src.roomBox === 'object')
+    ? src.roomBox
+    : ((fb?.roomBox && typeof fb.roomBox === 'object') ? fb.roomBox : null);
   return {
     id,
     isRealRoom: isReal,
     floorY,
     ceilY,
+    roomBox,
     roomMetrics,
     lighting,
     defaultPlacement,
   };
+}
+
+export const ROOM_AIR_WALL_MARGIN_M = 0.28;
+export const ROOM_AIR_WALL_FLOOR_MARGIN_M = 0.34;
+export const ROOM_AIR_WALL_CEIL_MARGIN_M = 0.26;
+export const ROOM_AIR_WALL_WARN_BAND_M = 0.22;
+export const ROOM_AIR_WALL_CUSHION_M = 0.14;
+
+/**
+ * Computes true architectural full-room walkable bounds for any room or environment.
+ * Indoor rooms use their exact fitted 6-plane architectural boundaries (`roomBox` or `roomMetrics`),
+ * unlocking 100% rigid 1:1 full-room 6DoF traversal with soft air-wall protection only at real walls.
+ */
+export function getRoomWalkableBounds(envIdOrMeta) {
+  const meta = (envIdOrMeta && typeof envIdOrMeta === 'object')
+    ? envIdOrMeta
+    : getRoomMetadata(envIdOrMeta || 'alpine_terrace');
+  const rm = meta?.roomMetrics || {};
+  const rb = meta?.roomBox || null;
+  const isOutdoor = Boolean(rm.isOutdoor) || (!meta?.isRealRoom);
+  const floorY = Number.isFinite(Number(rb?.floorY))
+    ? Number(rb.floorY)
+    : (Number.isFinite(Number(rm.floorY)) ? Number(rm.floorY) : (Number(meta?.floorY) || -1.35));
+  const ceilY = Number.isFinite(Number(rb?.ceilY))
+    ? Number(rb.ceilY)
+    : (Number.isFinite(Number(rm.ceilY)) ? Number(rm.ceilY) : (isOutdoor ? 3.5 : 1.65));
+
+  let leftWall;
+  let rightWall;
+  let frontWall;
+  let backWall;
+  if (rb && Number.isFinite(Number(rb.front)) && Number.isFinite(Number(rb.back)) && Number.isFinite(Number(rb.left)) && Number.isFinite(Number(rb.right))) {
+    frontWall = Math.max(0.75, Number(rb.front));
+    backWall = Math.max(0.75, Number(rb.back));
+    leftWall = Math.max(0.75, Number(rb.left));
+    rightWall = Math.max(0.75, Number(rb.right));
+  } else if (!isOutdoor && Number.isFinite(Number(rm.frontWallDistM)) && Number.isFinite(Number(rm.backWallDistM))) {
+    frontWall = Math.max(0.80, Math.min(6.0, Number(rm.frontWallDistM)));
+    backWall = Math.max(0.80, Math.min(6.0, Number(rm.backWallDistM)));
+    leftWall = Math.max(0.80, Math.min(6.0, Number(rm.leftWallDistM) || 2.0));
+    rightWall = Math.max(0.80, Math.min(6.0, Number(rm.rightWallDistM) || 2.0));
+  } else {
+    frontWall = 3.8;
+    backWall = 3.4;
+    leftWall = 3.8;
+    rightWall = 3.8;
+  }
+
+  const wallMargin = ROOM_AIR_WALL_MARGIN_M;
+  const floorMargin = ROOM_AIR_WALL_FLOOR_MARGIN_M;
+  const ceilMargin = ROOM_AIR_WALL_CEIL_MARGIN_M;
+  const minX = -Math.max(0.35, leftWall - wallMargin);
+  const maxX = Math.max(0.35, rightWall - wallMargin);
+  const minZ = -Math.max(0.35, frontWall - wallMargin);
+  const maxZ = Math.max(0.35, backWall - wallMargin);
+  const minY = Math.min(-0.15, floorY + floorMargin);
+  const maxY = Math.max(0.25, Math.min(isOutdoor ? 1.85 : 2.10, ceilY - ceilMargin));
+
+  return {
+    isOutdoor,
+    finite: !isOutdoor,
+    leftWall,
+    rightWall,
+    frontWall,
+    backWall,
+    floorY,
+    ceilY,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    wallMargin,
+    warnBand: ROOM_AIR_WALL_WARN_BAND_M,
+    cushion: ROOM_AIR_WALL_CUSHION_M,
+  };
+}
+
+/**
+ * Pure C∞ soft air-wall boundary clamp for cyclopean head coordinates inside a room.
+ * Inside the walkable interior (away from real walls), returns the EXACT input coordinates unchanged
+ * (`intensity = 0`, `clamped = false`). Approaching a real wall triggers a smooth tanh cushion and
+ * returns soft air-wall intensity (`0..1`), nearest wall side, and world-space wall contact point.
+ */
+export function clampHeadPosToRoomAirWall(rawPos, boundsOrEnvId = null) {
+  const b = (boundsOrEnvId && typeof boundsOrEnvId === 'object' && Number.isFinite(boundsOrEnvId.minX))
+    ? boundsOrEnvId
+    : getRoomWalkableBounds(boundsOrEnvId);
+  const rx = Number(Array.isArray(rawPos) ? rawPos[0] : rawPos?.x) || 0;
+  const ry = Number(Array.isArray(rawPos) ? rawPos[1] : rawPos?.y) || 0;
+  const rz = Number(Array.isArray(rawPos) ? rawPos[2] : rawPos?.z) || 0;
+
+  const softClampAxis = (v, lo, hi, cushion) => {
+    const span = Math.max(0.20, hi - lo);
+    const effCush = Math.min(cushion, span * 0.22);
+    const softLo = lo + effCush;
+    const softHi = hi - effCush;
+    if (v > softHi) {
+      return softHi + effCush * Math.tanh((v - softHi) / Math.max(0.01, effCush));
+    }
+    if (v < softLo) {
+      return softLo - effCush * Math.tanh((softLo - v) / Math.max(0.01, effCush));
+    }
+    return v;
+  };
+
+  const cx = softClampAxis(rx, b.minX, b.maxX, b.cushion);
+  const cy = softClampAxis(ry, b.minY, b.maxY, Math.min(b.cushion, 0.10));
+  const cz = softClampAxis(rz, b.minZ, b.maxZ, b.cushion);
+
+  // Distance from clamped camera to each real architectural plane
+  const dLeft = (cx - (-b.leftWall)) - b.wallMargin;
+  const dRight = (b.rightWall - cx) - b.wallMargin;
+  const dFront = (cz - (-b.frontWall)) - b.wallMargin;
+  const dBack = (b.backWall - cz) - b.wallMargin;
+  const dFloor = (cy - b.floorY) - ROOM_AIR_WALL_FLOOR_MARGIN_M;
+  const dCeil = (b.ceilY - cy) - ROOM_AIR_WALL_CEIL_MARGIN_M;
+
+  const walls = [
+    { side: 'left', clearance: dLeft, point: [-b.leftWall, cy, cz] },
+    { side: 'right', clearance: dRight, point: [b.rightWall, cy, cz] },
+    { side: 'front', clearance: dFront, point: [cx, cy, -b.frontWall] },
+    { side: 'back', clearance: dBack, point: [cx, cy, b.backWall] },
+    { side: 'floor', clearance: dFloor, point: [cx, b.floorY, cz] },
+    { side: 'ceiling', clearance: dCeil, point: [cx, b.ceilY, cz] },
+  ];
+  let nearest = walls[0];
+  for (let i = 1; i < walls.length; i++) {
+    if (walls[i].clearance < nearest.clearance) nearest = walls[i];
+  }
+  const warnBand = Math.max(0.06, b.warnBand || 0.22);
+  const t = Math.max(0, Math.min(1, (warnBand - nearest.clearance) / warnBand));
+  const intensity = t * t * (3 - 2 * t);
+  const clamped = (Math.abs(cx - rx) > 1e-4) || (Math.abs(cy - ry) > 1e-4) || (Math.abs(cz - rz) > 1e-4);
+
+  return {
+    pos: [cx, cy, cz],
+    clamped,
+    intensity,
+    wall: intensity > 0.01 ? nearest.side : 'none',
+    clearanceM: Math.max(0, nearest.clearance),
+    distToWallM: Math.max(0, nearest.clearance + b.wallMargin),
+    wallPoint: nearest.point,
+  };
+}
+
+/**
+ * Generates generic full-room custom 6DoF vantage presets strictly from any room's architectural bounds.
+ * 100% R1 generic — works automatically on every built-in and dynamic online room!
+ */
+export function getRoomVantagePresets(envIdOrMeta) {
+  const b = getRoomWalkableBounds(envIdOrMeta);
+  const clampSafe = (x, y, z) => {
+    const r = clampHeadPosToRoomAirWall([x, y, z], b);
+    return r.pos.map((v) => +v.toFixed(2));
+  };
+  const center = [0, 0, 0];
+  const frontSpot = clampSafe(0, 0, Math.max(b.minZ * 0.62, -1.35));
+  const leftSpot = clampSafe(Math.max(b.minX * 0.58, -1.85), -0.05, Math.min(b.maxZ * 0.25, 0.35));
+  const rightSpot = clampSafe(Math.min(b.maxX * 0.58, 1.35), -0.05, Math.min(b.maxZ * 0.20, 0.25));
+  const backSpot = clampSafe(0, 0.05, Math.min(b.maxZ * 0.65, 1.25));
+  return [
+    { id: 'center', label: '房间中心', x: center[0], y: center[1], z: center[2], yawDeg: 0, pitchDeg: 0 },
+    { id: 'front', label: '靠前近景', x: frontSpot[0], y: frontSpot[1], z: frontSpot[2], yawDeg: 0, pitchDeg: 0 },
+    { id: 'left', label: '左侧视角', x: leftSpot[0], y: leftSpot[1], z: leftSpot[2], yawDeg: -22, pitchDeg: 0 },
+    { id: 'right', label: '右侧视角', x: rightSpot[0], y: rightSpot[1], z: rightSpot[2], yawDeg: 22, pitchDeg: 0 },
+    { id: 'back', label: '退后全景', x: backSpot[0], y: backSpot[1], z: backSpot[2], yawDeg: 0, pitchDeg: 0 },
+  ];
 }
 
 /**
@@ -979,12 +1170,60 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     yawOffsetDeg,
     exposure: Number.isFinite(Number(src.exposure)) ? Number(src.exposure) : (fb.exposure ?? 0.98),
     fallbackTheme: Number.isFinite(Number(src.fallbackTheme)) ? Number(src.fallbackTheme) : (fb.fallbackTheme ?? 0),
+    roomBox: (src.roomBox && typeof src.roomBox === 'object') ? src.roomBox : (fb.roomBox || null),
     roomMetrics: (src.roomMetrics && typeof src.roomMetrics === 'object') ? src.roomMetrics : (fb.roomMetrics || null),
     lighting: (src.lighting && typeof src.lighting === 'object') ? src.lighting : (fb.lighting || null),
     defaultPlacement: (src.defaultPlacement && typeof src.defaultPlacement === 'object') ? src.defaultPlacement : (fb.defaultPlacement || null),
     meshes,
     props,
   };
+}
+
+/**
+ * Builds an exact 6-plane inward-facing architectural room box mesh (24 vertices, 12 triangles)
+ * for Manhattan indoor rooms (`roomBox: { front, back, left, right, floorY, ceilY, yawDeg }`).
+ * Combined with per-fragment seamless equirectangular sampling (`textureGrad`), every flat wall,
+ * molding, sliding doorframe, floor tile, and ocean horizon stays 100% projectively straight
+ * from ANY custom 6DoF coordinate inside the room with ZERO 8-bit quantization water-ripples!
+ */
+export function buildAnalyticalRoomBoxGeometry(roomBox) {
+  const f = Math.max(0.75, Number(roomBox?.front) || 2.4);
+  const b = Math.max(0.75, Number(roomBox?.back) || 1.4);
+  const l = Math.max(0.75, Number(roomBox?.left) || 2.0);
+  const r = Math.max(0.75, Number(roomBox?.right) || 2.0);
+  const y0 = Number.isFinite(Number(roomBox?.floorY)) ? Number(roomBox.floorY) : -1.35;
+  const y1 = Number.isFinite(Number(roomBox?.ceilY)) ? Number(roomBox.ceilY) : 1.50;
+
+  // 6 inward-facing flat quads (CCW winding as seen from inside the room [0,0,0])
+  const positions = new Float32Array([
+    // Front wall (z = -f, facing +Z)
+    -l, y0, -f,   r, y0, -f,   r, y1, -f,  -l, y1, -f,
+    // Back wall (z = +b, facing -Z)
+     r, y0,  b,  -l, y0,  b,  -l, y1,  b,   r, y1,  b,
+    // Left wall (x = -l, facing +X)
+    -l, y0,  b,  -l, y0, -f,  -l, y1, -f,  -l, y1,  b,
+    // Right wall (x = +r, facing -X)
+     r, y0, -f,   r, y0,  b,   r, y1,  b,   r, y1, -f,
+    // Floor (y = y0, facing +Y)
+    -l, y0,  b,   r, y0,  b,   r, y0, -f,  -l, y0, -f,
+    // Ceiling (y = y1, facing -Y)
+    -l, y1, -f,   r, y1, -f,   r, y1,  b,  -l, y1,  b,
+  ]);
+  const uvs = new Float32Array(24 * 2);
+  const indices = new Uint16Array([
+     0,  1,  2,   0,  2,  3,
+     4,  5,  6,   4,  6,  7,
+     8,  9, 10,   8, 10, 11,
+    12, 13, 14,  12, 14, 15,
+    16, 17, 18,  16, 18, 19,
+    20, 21, 22,  20, 22, 23,
+  ]);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geom.setIndex(new THREE.BufferAttribute(indices, 1));
+  geom.computeBoundingSphere();
+  return geom;
 }
 
 function extractManifestRoomPairs(manifest) {
@@ -1270,6 +1509,9 @@ uniform float uVideoLuma;
 uniform float uUserBright;
 uniform vec3 uWinCenterW;
 uniform float uScRgbOutput;
+uniform float uUseAnalyticalErp;
+uniform float uCenterOffset;
+uniform vec4 uAirWallPos; // xyz = nearest point on approached real wall, w = soft intensity [0..1]
 out vec4 outColor;
 
 vec3 srgbToLinear(vec3 c) {
@@ -1329,7 +1571,22 @@ vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
 void main() {
   vec3 baseSrgb;
   if (uTexReady == 1) {
-    baseSrgb = texture(uPanoTex, vUv).rgb;
+    if (uUseAnalyticalErp > 0.5) {
+      vec3 d = normalize(vWorldPos);
+      float uRaw = atan(d.x, -d.z) / 6.28318530718 + uCenterOffset;
+      float u1 = fract(uRaw);
+      float u2 = fract(uRaw + 0.5);
+      float vErp = clamp(1.0 - acos(clamp(d.y, -1.0, 1.0)) / 3.14159265359, 0.001, 0.999);
+      vec2 ddx1 = vec2(dFdx(u1), dFdx(vErp));
+      vec2 ddx2 = vec2(dFdx(u2), dFdx(vErp));
+      vec2 ddy1 = vec2(dFdy(u1), dFdy(vErp));
+      vec2 ddy2 = vec2(dFdy(u2), dFdy(vErp));
+      vec2 ddx = (abs(ddx1.x) < abs(ddx2.x)) ? ddx1 : ddx2;
+      vec2 ddy = (abs(ddy1.x) < abs(ddy2.x)) ? ddy1 : ddy2;
+      baseSrgb = textureGrad(uPanoTex, vec2(u1, vErp), ddx, ddy).rgb;
+    } else {
+      baseSrgb = texture(uPanoTex, vUv).rgb;
+    }
   } else {
     vec3 d = normalize(vDir);
     float h = clamp(d.y, -1.0, 1.0);
@@ -1372,7 +1629,20 @@ void main() {
         : mix(horizon * 0.75, ground, smoothstep(0.0, -0.25, h));
     }
   }
-  outColor = vec4(applyRoomHdrHarmony(baseSrgb), 1.0);
+  vec3 finalCol = applyRoomHdrHarmony(baseSrgb);
+  // Subtle Apple-Vision-style soft air-wall visual shimmer directly on the approached real wall
+  if (uAirWallPos.w > 0.01) {
+    float dW = length(vWorldPos - uAirWallPos.xyz);
+    float radial = exp(-(dW * dW) / 0.16);
+    float ring = exp(-pow((dW - 0.32) / 0.045, 2.0)) * 0.45;
+    float gx = abs(fract(vWorldPos.x * 5.0 + 0.5) - 0.5);
+    float gy = abs(fract(vWorldPos.y * 5.0 + 0.5) - 0.5);
+    float gz = abs(fract(vWorldPos.z * 5.0 + 0.5) - 0.5);
+    float gridLine = 1.0 - smoothstep(0.02, 0.07, min(gx, min(gy, gz)));
+    float cue = uAirWallPos.w * (radial * (0.14 + 0.22 * gridLine) + ring * 0.18);
+    finalCol = mix(finalCol, vec3(0.55, 0.88, 1.0), clamp(cue, 0.0, 0.34));
+  }
+  outColor = vec4(finalCol, 1.0);
 }
 `;
 
@@ -2806,6 +3076,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
         uUserBright: { value: 0.0 },
         uWinCenterW: { value: new THREE.Vector3(0.0, 0.0, -1.40) },
         uScRgbOutput: { value: 0.0 },
+        uUseAnalyticalErp: { value: 0.0 },
+        uCenterOffset: { value: 0.50 },
+        uAirWallPos: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.0) },
       },
       side: THREE.FrontSide,
       depthWrite: true,
@@ -2815,7 +3088,17 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._panoSkyMesh.position.set(0, 0, 0); // Strictly world-locked at [0, 0, 0] for true 6DoF translation parallax!
     this._panoSkyMesh.renderOrder = -22;
     this._panoSkyMesh.frustumCulled = false;
-    this._disposables.push(panoGeom, this._panoMat);
+    this._panoBoxMesh = new THREE.Mesh(
+      buildAnalyticalRoomBoxGeometry({ front: 2.4, back: 1.4, left: 2.0, right: 2.0, floorY: -1.35, ceilY: 1.50 }),
+      this._panoMat
+    );
+    this._panoBoxMesh.position.set(0, 0, 0);
+    this._panoBoxMesh.renderOrder = -22;
+    this._panoBoxMesh.frustumCulled = false;
+    this._panoBoxMesh.visible = false;
+    this._activeRoomBox = null;
+    this._boxGeomCache = new Map();
+    this._disposables.push(panoGeom, this._panoBoxMesh.geometry, this._panoMat);
 
     // 0b. Layered Photorealistic Foreground Reference Props Group (legacy manifest props[] + grounded radial contact shadow discs)
     this._propsGroup = new THREE.Group();
@@ -2976,6 +3259,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
     this.add(
       this._panoSkyMesh,
+      this._panoBoxMesh,
       this._roomMeshesGroup,
       this._propsGroup,
       this._alpineGroup,
@@ -3128,6 +3412,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       envId: this.envId,
       isRealRoom: isReal6DofRoomId(this.envId),
       hasDepthDisplaced: Boolean(this._activeShellHasDepth),
+      exactRoomBox: Boolean(this._activeRoomBox),
       shellVertexCount: this._panoGeom ? this._panoGeom.getAttribute('position').count : 0,
       meshGrid: [ROOM_SHELL_SEGMENTS_W, ROOM_SHELL_SEGMENTS_H],
       activePropsCount: this._activePropEntries.length,
@@ -3568,12 +3853,47 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._panoSkyMesh.rotation.y = (entry.yawOffsetDeg * Math.PI) / 180;
     this._panoMat.uniforms.uExposure.value = entry.exposure;
     this._panoMat.uniforms.uFallbackTheme.value = entry.fallbackTheme;
+    const uCenter = (((0.75 + (Number(entry.yawOffsetDeg) || 0) / 360) % 1) + 1) % 1;
+    this._panoMat.uniforms.uCenterOffset.value = uCenter;
     // Full 6DoF room shells (cozy_pink_bedroom, seaside_villa_suite) write depth directly so foreground 3D meshes &
     // spatial video subject depth-test cleanly; alpine_terrace/sky_lounge keep depthWrite=false so their 1:1
     // architectural cedar deck / oak lounge overlays never Z-fight against the outer shell.
     const hasProceduralDeck = envId === 'alpine_terrace' || envId === 'sky_lounge';
     this._panoMat.depthWrite = !hasProceduralDeck;
-    this._ensureRoomDepthShell(envId, entry);
+
+    const rb = entry.roomBox;
+    const useExactBox = Boolean(
+      !hasProceduralDeck &&
+      rb &&
+      Number.isFinite(Number(rb.front)) &&
+      Number.isFinite(Number(rb.back)) &&
+      Number.isFinite(Number(rb.left)) &&
+      Number.isFinite(Number(rb.right))
+    );
+    if (useExactBox) {
+      const boxKey = `${rb.front}|${rb.back}|${rb.left}|${rb.right}|${rb.floorY}|${rb.ceilY}`;
+      let boxGeom = this._boxGeomCache.get(boxKey);
+      if (!boxGeom) {
+        boxGeom = buildAnalyticalRoomBoxGeometry(rb);
+        this._boxGeomCache.set(boxKey, boxGeom);
+        this._disposables.push(boxGeom);
+      }
+      this._panoBoxMesh.geometry = boxGeom;
+      this._panoBoxMesh.rotation.y = ((Number(rb.yawDeg) || 0) * Math.PI) / 180;
+      this._panoBoxMesh.position.set(0, 0, 0);
+      this._panoBoxMesh.visible = true;
+      this._panoSkyMesh.visible = false;
+      this._panoMat.uniforms.uUseAnalyticalErp.value = 1.0;
+      this._activeRoomBox = rb;
+      this._activeShellHasDepth = true;
+    } else {
+      this._panoBoxMesh.visible = false;
+      this._panoSkyMesh.visible = true;
+      this._panoMat.uniforms.uUseAnalyticalErp.value = 0.0;
+      this._activeRoomBox = null;
+      this._ensureRoomDepthShell(envId, entry);
+    }
+
     this._ensurePanoTexture(envId, entry.panoUrl);
     this._syncRoomMeshes(envId, entry);
     this._syncRoomProps(envId, entry);
@@ -4247,8 +4567,12 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const isCalib = id === 'calib_room';
     const isVoid = id === 'vision_void';
 
-    this._panoSkyMesh.visible = isRealRoom;
+    this._panoSkyMesh.visible = isRealRoom && !this._activeRoomBox;
     this._panoSkyMesh.position.set(0, 0, 0);
+    if (this._panoBoxMesh) {
+      this._panoBoxMesh.visible = false;
+      this._panoBoxMesh.position.set(0, 0, 0);
+    }
     this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater;
     this._propsGroup.visible = isRealRoom && !this._immersiveTheater;
     this._alpineGroup.visible = isAlpine;
@@ -4367,20 +4691,36 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
   }
 
-  applyRoomShellComfortOffset(camPos) {
-    if (!this._panoSkyMesh || !this._panoSkyMesh.visible) return;
-    if (!isReal6DofRoomId(this.envId)) {
-      this._panoSkyMesh.position.set(0, 0, 0);
-      if (this._roomMeshesGroup) this._roomMeshesGroup.position.set(0, 0, 0);
-      if (this._propsGroup) this._propsGroup.position.set(0, 0, 0);
-      return;
+  updateAirWallCue(airWallState) {
+    const u = this._panoMat?.uniforms?.uAirWallPos;
+    if (!u) return;
+    if (airWallState && airWallState.intensity > 0.01 && Array.isArray(airWallState.wallPoint)) {
+      u.value.set(
+        Number(airWallState.wallPoint[0]) || 0,
+        Number(airWallState.wallPoint[1]) || 0,
+        Number(airWallState.wallPoint[2]) || 0,
+        Math.max(0, Math.min(1, Number(airWallState.intensity) || 0))
+      );
+    } else {
+      u.value.set(0, 0, 0, 0);
     }
-    const meta = getRoomMetadata(this.envId);
-    const [ox, oy, oz] = computeRoomShellComfortOffset(camPos, meta?.roomMetrics);
-    // Keep walls, floor, contact shadows, 3D .sm3d furniture, and props locked as ONE rigid architectural body!
-    this._panoSkyMesh.position.set(ox, oy, oz);
-    if (this._roomMeshesGroup) this._roomMeshesGroup.position.set(ox, oy, oz);
-    if (this._propsGroup) this._propsGroup.position.set(ox, oy, oz);
+  }
+
+  applyRoomShellComfortOffset(camPos) {
+    // True Full-Room 6DoF Rigid World Lock:
+    // Room walls, floor, ceiling, 3D PBR furniture, and spatial video/3DGS NEVER slide away from each other
+    // or diverge between left & right eyes in VR! Soft air-wall boundary clamping acts on the cyclopean head
+    // position at the true architectural walls, keeping 100% locked 1:1 parallax everywhere inside the room.
+    if (this._panoSkyMesh) this._panoSkyMesh.position.set(0, 0, 0);
+    if (this._panoBoxMesh) this._panoBoxMesh.position.set(0, 0, 0);
+    if (this._roomMeshesGroup) this._roomMeshesGroup.position.set(0, 0, 0);
+    if (this._propsGroup) this._propsGroup.position.set(0, 0, 0);
+    if (camPos && isReal6DofRoomId(this.envId)) {
+      const aw = clampHeadPosToRoomAirWall(camPos, getRoomWalkableBounds(this.envId));
+      this.updateAirWallCue(aw);
+    } else {
+      this.updateAirWallCue(null);
+    }
   }
 
   updateGlowState(glowTexture, winCenterX, winCenterY, winCenterZ, winW, winH, glowStrength) {

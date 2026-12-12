@@ -734,6 +734,39 @@ body.is-sbs-vr.is-vr-touch-panel #placement-modal {
   }
 }
 
+.air-wall-pill {
+  position: fixed;
+  top: max(62px, calc(env(safe-area-inset-top) + 52px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #e0f2fe;
+  border: 1px solid rgba(125, 211, 252, 0.42);
+  background: rgba(14, 24, 38, 0.68);
+  pointer-events: none;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+}
+
+.air-wall-pill[hidden] {
+  display: none;
+}
+
+.air-wall-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+  flex-shrink: 0;
+}
+
 #error-banner {
   position: fixed;
   top: 50%;

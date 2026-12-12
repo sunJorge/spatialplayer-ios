@@ -5,7 +5,10 @@ import { bindMicro6dofControls } from './micro6dofControls.js';
 import {
   SPATIAL_ENV_CATALOG,
   SPATIAL_ENV_IDS,
+  clampHeadPosToRoomAirWall,
   getRoomMetadata,
+  getRoomVantagePresets,
+  getRoomWalkableBounds,
   getSpatialEnvCatalog,
   getSpatialEnvIds,
   normalizeSpatialEnvId,
@@ -166,9 +169,9 @@ function sanitizeHomePose(raw) {
     return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : 0;
   };
   return {
-    x: +cl(src.x, -2.4, 2.4).toFixed(4),
-    y: +cl(src.y, -1.6, 1.6).toFixed(4),
-    z: +cl(src.z, -2.6, 2.6).toFixed(4),
+    x: +cl(src.x, -5.5, 5.5).toFixed(4),
+    y: +cl(src.y, -2.2, 2.5).toFixed(4),
+    z: +cl(src.z, -5.5, 5.5).toFixed(4),
     yawDeg: +cl(src.yawDeg, -180, 180).toFixed(2),
     pitchDeg: +cl(src.pitchDeg, -85, 85).toFixed(2),
     rollDeg: +cl(src.rollDeg, -180, 180).toFixed(2),
@@ -577,6 +580,8 @@ const btnBulletTime = document.getElementById('btn-bullet-time');
 const angleGuidePill = document.getElementById('angle-guide-pill');
 const angleGuideArrow = document.getElementById('angle-guide-arrow');
 const angleGuideText = document.getElementById('angle-guide-text');
+const airWallPill = document.getElementById('air-wall-pill');
+const airWallText = document.getElementById('air-wall-text');
 const bulletBar = document.getElementById('bullet-bar');
 const bulletMomentsEl = document.getElementById('bullet-moments');
 const bulletStatusEl = document.getElementById('bullet-status');
@@ -1097,21 +1102,28 @@ const trackingProfile = readTrackingProfile();
 const poseController = new SixDofPoseController({ ...TRACKING_PROFILES[trackingProfile], postureMode: initialPostureMode });
 syncPostureModeUi(initialPostureMode);
 function syncSubjectCloseUpLimit(calib = null) {
-  if (state.envId === 'calib_room') return 3.0;
+  if (state.envId === 'calib_room') {
+    poseController.setRoomWalkableBounds(null);
+    return 3.0;
+  }
   const activeCalib = calib || (typeof vrBoxUi !== 'undefined' && vrBoxUi ? vrBoxUi.getCalib() : null);
   const winDistM = Number.isFinite(renderer?.winMetrics?.winDistM)
     ? renderer.winMetrics.winDistM
     : (Number.isFinite(activeCalib?.windowDistM) ? activeCalib.windowDistM : DEFAULT_VR_CALIB.windowDistM);
+  const wb = getRoomWalkableBounds(state.envId);
+  poseController.setRoomWalkableBounds(wb);
   const rawLimit = (renderer && typeof renderer.getSubjectCloseUpLimitM === 'function')
     ? renderer.getSubjectCloseUpLimitM()
     : (winDistM + 0.85);
-  // Point 1: Lift restrictive early stop ceiling to >= windowDistM + 0.85m so physical ARKit/ARCore walk-in
-  // and Z slider can move freely right up to and naturally pass through the spatial video plane.
-  const walkThroughLimit = Math.max(2.25, winDistM + 0.85);
-  const limitM = Math.max(0.45, Math.min(4.2, Math.max(walkThroughLimit, Number.isFinite(rawLimit) ? rawLimit : walkThroughLimit)));
+  // Allow full-room 6DoF Z traversal all the way to the true architectural front & back air-walls!
+  const roomFrontLimit = wb.finite ? Math.max(0.45, -wb.minZ) : Math.max(2.25, winDistM + 0.85);
+  const walkThroughLimit = Math.max(2.25, roomFrontLimit, winDistM + 0.85);
+  const limitM = Math.max(0.45, Math.min(5.5, Math.max(walkThroughLimit, Number.isFinite(rawLimit) ? rawLimit : walkThroughLimit)));
   poseController.setZNearLimit(limitM);
   if (sliderZ) {
+    const minAttr = Math.min(-0.50, -(wb.maxZ || 0.80)).toFixed(2);
     const maxAttr = Math.max(0.30, limitM).toFixed(2);
+    if (sliderZ.min !== minAttr) sliderZ.min = minAttr;
     if (sliderZ.max !== maxAttr) sliderZ.max = maxAttr;
   }
   return limitM;
@@ -1731,6 +1743,9 @@ function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
   if (vrBoxUi && vrBoxUi.activePanel === 'envs') {
     vrBoxUi._lastDrawDrawerSig = '';
   }
+  if (typeof syncRoom6DofUi === 'function') {
+    syncRoom6DofUi(true);
+  }
   return list;
 }
 
@@ -1814,10 +1829,112 @@ function updatePoseHud(force = false) {
   updateAngleGuideHud();
 }
 
+const AIR_WALL_LABELS = Object.freeze({
+  left: '已接近左侧墙体边界',
+  right: '已接近右侧墙体边界',
+  front: '已接近前方墙体边界',
+  back: '已接近后方墙体边界',
+  floor: '已接近地面边界',
+  ceil: '已接近天花板边界',
+  ceiling: '已接近天花板边界',
+});
+
+function getActiveAirWallState() {
+  if (state.envId === 'calib_room' || captureMode) {
+    return { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [...state.headPos] };
+  }
+  if (renderer && !state.nativePlayerV2Active && typeof renderer.getLastAirWallState === 'function') {
+    return renderer.getLastAirWallState();
+  }
+  return clampHeadPosToRoomAirWall(state.headPos, state.envId);
+}
+
+function updateAirWallHud() {
+  if (!airWallPill || !airWallText) return;
+  if (captureMode || state.viewMode === 'sbs' || state.envId === 'calib_room') {
+    airWallPill.hidden = true;
+    return;
+  }
+  const aw = getActiveAirWallState();
+  const show = Boolean(aw && aw.intensity > 0.25 && aw.wall && aw.wall !== 'none');
+  airWallPill.hidden = !show;
+  if (show) {
+    const label = AIR_WALL_LABELS[aw.wall] || '已接近房间边界';
+    airWallText.textContent = aw.clamped ? `${label} · 空气墙轻缓冲` : label;
+    airWallPill.style.opacity = String(Math.min(1, 0.45 + aw.intensity * 0.55).toFixed(2));
+  }
+}
+
+function syncRoom6DofUi(forceRebuildPresets = false) {
+  if (typeof state === 'undefined' || !state || typeof poseController === 'undefined' || !poseController) return;
+  const wb = getRoomWalkableBounds(state.envId);
+  const snap = poseController.getManualPoseSnapshot();
+  const setRange = (id, valId, minV, maxV, val, fmt) => {
+    const el = document.getElementById(id);
+    const vEl = document.getElementById(valId);
+    if (el) {
+      el.min = String(+minV.toFixed(2));
+      el.max = String(+maxV.toFixed(2));
+      const clV = Math.max(minV, Math.min(maxV, Number(val) || 0));
+      el.value = String(+clV.toFixed(2));
+    }
+    if (vEl) vEl.textContent = fmt;
+  };
+  setRange('cam-x', 'cam-x-val', wb.minX, wb.maxX, snap.x, `${snap.x >= 0 ? '+' : ''}${snap.x.toFixed(2)} m`);
+  setRange('cam-y', 'cam-y-val', wb.minY, wb.maxY, snap.y, `${snap.y >= 0 ? '+' : ''}${snap.y.toFixed(2)} m`);
+  setRange('cam-z', 'cam-z-val', wb.minZ, wb.maxZ, snap.z, `${snap.z >= 0 ? '+' : ''}${snap.z.toFixed(2)} m`);
+  setRange('cam-yaw', 'cam-yaw-val', -180, 180, snap.yawDeg, `${Math.round(snap.yawDeg)}°`);
+  setRange('cam-pitch', 'cam-pitch-val', -75, 75, snap.pitchDeg, `${Math.round(snap.pitchDeg)}°`);
+
+  const presetsRow = document.getElementById('vantage-presets-row');
+  if (presetsRow && (forceRebuildPresets || state._lastRenderedVantageEnvId !== state.envId || presetsRow.childElementCount === 0)) {
+    state._lastRenderedVantageEnvId = state.envId;
+    const presets = getRoomVantagePresets(state.envId);
+    presetsRow.innerHTML = '';
+    for (const pr of presets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pill-btn vantage-preset-btn';
+      btn.dataset.vantageId = pr.id;
+      btn.textContent = pr.label;
+      btn.addEventListener('click', () => {
+        applyCustomRoomVantage(pr);
+      });
+      presetsRow.appendChild(btn);
+    }
+  }
+  const statusEl = document.getElementById('cam-pose-status');
+  if (statusEl) {
+    const spanW = (wb.maxX - wb.minX).toFixed(2);
+    const spanD = (wb.maxZ - wb.minZ).toFixed(2);
+    statusEl.textContent = `当前站位 (${snap.x >= 0 ? '+' : ''}${snap.x.toFixed(2)}, ${snap.y >= 0 ? '+' : ''}${snap.y.toFixed(2)}, ${snap.z >= 0 ? '+' : ''}${snap.z.toFixed(2)})m · 视角 ${Math.round(snap.yawDeg)}°/${Math.round(snap.pitchDeg)}° · 空间可漫游 ${spanW}×${spanD}m`;
+  }
+}
+
+function applyCustomRoomVantage(vantage) {
+  if (!vantage || typeof vantage !== 'object') return;
+  const aw = clampHeadPosToRoomAirWall(
+    [Number(vantage.x) || 0, Number(vantage.y) || 0, Number(vantage.z) || 0],
+    state.envId
+  );
+  setHeadPose({
+    x: aw.pos[0],
+    y: aw.pos[1],
+    z: aw.pos[2],
+    yawDeg: Number(vantage.yawDeg) || 0,
+    pitchDeg: Number(vantage.pitchDeg) || 0,
+    rollDeg: Number(vantage.rollDeg) || 0,
+  }, true);
+  state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+  saveCurrentClipSceneTuning({ immediate: true });
+  syncRoom6DofUi(false);
+}
+
 function updateAngleGuideHud() {
   if (!angleGuidePill) return;
   // Pure Apple Vision spatial/optical feedback only — never float text reminder banners over the video!
   angleGuidePill.hidden = true;
+  updateAirWallHud();
 }
 
 function getBulletMoments() {
@@ -3090,6 +3207,9 @@ function buildNativeV2ViewConfigPayload() {
     } : null,
     fovDeg: calib.fovDeg,
     lockHalfScreen: Boolean(calib.lockHalfScreen),
+    roomBox: roomMeta?.roomBox || null,
+    airWallBounds: getRoomWalkableBounds(state.envId),
+    leverArm: poseController.getRecommendedLeverArm(state.viewMode),
   };
 }
 
@@ -4701,16 +4821,17 @@ function moveInteractivePose(dx, dy, dz) {
     _moveDeltaLocal[1] = Number(dy) || 0;
     _moveDeltaLocal[2] = -(Number(dz) || 0);
     quatRotateVec3(_moveDeltaWorld, sampled.quat, _moveDeltaLocal);
-    const nextX = Math.max(-2.4, Math.min(2.4, cur[0] + _moveDeltaWorld[0]));
-    const nextY = Math.max(-1.25, Math.min(2.0, cur[1] + _moveDeltaWorld[1]));
-    const nextZ = Math.max(-2.6, Math.min(2.6, cur[2] + _moveDeltaWorld[2]));
+    const awPlaced = state.envId === 'calib_room'
+      ? { pos: [Math.max(-3.0, Math.min(3.0, cur[0] + _moveDeltaWorld[0])), Math.max(-1.6, Math.min(2.2, cur[1] + _moveDeltaWorld[1])), Math.max(-3.0, Math.min(3.0, cur[2] + _moveDeltaWorld[2]))] }
+      : clampHeadPosToRoomAirWall([cur[0] + _moveDeltaWorld[0], cur[1] + _moveDeltaWorld[1], cur[2] + _moveDeltaWorld[2]], state.envId);
     const resPlaced = setHeadPose({
-      x: nextX - sensorX,
-      y: nextY - sensorY,
-      z: nextZ - sensorZ,
+      x: awPlaced.pos[0] - sensorX,
+      y: awPlaced.pos[1] - sensorY,
+      z: awPlaced.pos[2] - sensorZ,
     }, true);
     state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
     saveCurrentClipSceneTuning({ immediate: false });
+    if (state.placementOpen) syncRoom6DofUi(false);
     return resPlaced;
   }
 
@@ -4739,30 +4860,40 @@ function moveInteractivePose(dx, dy, dz) {
   const worldDx = rightX * rawDx + fwdX * rawDz;
   const worldDz = rightZ * rawDx + fwdZ * rawDz;
 
-  const maxRoomX = 1.65;
-  const nextX = Math.max(-maxRoomX, Math.min(maxRoomX, cur[0] + worldDx));
-  const nextY = Math.max(-0.85, Math.min(0.85, cur[1] + rawDy));
-  const nextZ = Math.max(-maxZForward, Math.min(1.55, cur[2] + worldDz));
+  const targetX = cur[0] + worldDx;
+  const targetY = cur[1] + rawDy;
+  const targetZ = Math.max(-maxZForward, cur[2] + worldDz);
+  const aw = state.envId === 'calib_room'
+    ? { pos: [Math.max(-3.0, Math.min(3.0, targetX)), Math.max(-1.6, Math.min(2.2, targetY)), Math.max(-maxZForward, Math.min(3.0, targetZ))] }
+    : clampHeadPosToRoomAirWall([targetX, targetY, targetZ], state.envId);
   // Subtract live ARKit/ARCore sensor offset so pinch/drag/slider combine cleanly with physical 6DoF tracking!
   const res = setHeadPose({
-    x: nextX - sensorX,
-    y: nextY - sensorY,
-    z: nextZ - sensorZ,
+    x: aw.pos[0] - sensorX,
+    y: aw.pos[1] - sensorY,
+    z: aw.pos[2] - sensorZ,
   }, true);
   state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
   saveCurrentClipSceneTuning({ immediate: false });
+  if (state.placementOpen) syncRoom6DofUi(false);
   return res;
 }
 
 function setInteractiveZ(zForwardM) {
   const cur = poseController.sample(performance.now()).pos;
   const maxZForward = syncSubjectCloseUpLimit();
-  const nextZForward = Math.max(-0.50, Math.min(maxZForward, Number(zForwardM) || 0));
+  const wb = getRoomWalkableBounds(state.envId);
+  const minZForward = Math.min(-0.50, -(wb.maxZ || 0.80));
+  const maxZFwdEff = Math.max(maxZForward, -(wb.minZ || -1.50));
+  const nextZForward = Math.max(minZForward, Math.min(maxZFwdEff, Number(zForwardM) || 0));
   const man = poseController._manualPos || [0, 0, 0];
   const sensorZ = cur[2] - man[2];
-  const res = setHeadPose({ x: man[0], y: man[1], z: -nextZForward - sensorZ }, true);
+  const aw = state.envId === 'calib_room'
+    ? { pos: [cur[0], cur[1], -nextZForward] }
+    : clampHeadPosToRoomAirWall([cur[0], cur[1], -nextZForward], state.envId);
+  const res = setHeadPose({ x: man[0], y: man[1], z: aw.pos[2] - sensorZ }, true);
   state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
   saveCurrentClipSceneTuning({ immediate: false });
+  if (state.placementOpen) syncRoom6DofUi(false);
   return res;
 }
 
@@ -4782,6 +4913,7 @@ function setEnvironment(rawEnvId) {
   }
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
+  syncRoom6DofUi(true);
   if (changed && state.ready && state.clipId && !captureMode && !evalMode) {
     applyClipSceneTuningForPair(state.clipId, next, { preserveExplicitPose: false, resetToSmartOnMiss: true });
   }
@@ -4960,6 +5092,7 @@ function syncPlacementUi() {
   if (dragPlaceLabelEl && state.dragPlaceMode) {
     dragPlaceLabelEl.textContent = `✋「${postureLabel}」摆位中 · 俯仰 ${p.pitchDeg}° 偏转 ${p.yawDeg}° · 单指转角 / 双指移位`;
   }
+  syncRoom6DofUi(false);
 }
 
 function toggleMonoMoreMenu(open) {
@@ -6828,6 +6961,9 @@ window.__MICRO6DOF_TEST__ = {
   cyclePlaybackRate: () => cyclePlaybackRate({ toast: false }),
   PLAYBACK_SPEED_PRESETS,
   getRoomShellInfo: () => renderer?.spatialEnv?.getRoomShellInfo?.() || null,
+  getAirWallState: () => getActiveAirWallState(),
+  getRoomWalkableBounds: (envId = state.envId) => getRoomWalkableBounds(envId),
+  getRoomVantagePresets: (envId = state.envId) => getRoomVantagePresets(envId),
   getSpatialEnvCatalog: () => getSpatialEnvCatalog(),
   refreshRoomsManifest: (opts = {}) => refreshOnlineSpatialRooms(opts),
   getNativeVrOverlayState: () => ({
@@ -7583,6 +7719,48 @@ bindPlacementSlider('place-roll', 'rollDeg');
 bindPlacementSlider('place-y', 'offsetY');
 bindPlacementSlider('place-x', 'offsetX');
 bindPlacementSlider('place-z', 'offsetZ');
+
+// Custom Full-Room 6DoF Camera Coordinate & Viewpoint Controls (Mono -> VR seamless handoff)
+const bindCamPoseSlider = (id, key) => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('input', () => {
+    const val = Number(el.value);
+    if (!Number.isFinite(val)) return;
+    const snap = poseController.getManualPoseSnapshot();
+    const next = {
+      x: key === 'x' ? val : snap.x,
+      y: key === 'y' ? val : snap.y,
+      z: key === 'z' ? val : snap.z,
+      yawDeg: key === 'yawDeg' ? val : snap.yawDeg,
+      pitchDeg: key === 'pitchDeg' ? val : snap.pitchDeg,
+      rollDeg: snap.rollDeg || 0,
+    };
+    const aw = state.envId === 'calib_room'
+      ? { pos: [next.x, next.y, next.z] }
+      : clampHeadPosToRoomAirWall([next.x, next.y, next.z], state.envId);
+    setHeadPose({
+      x: aw.pos[0],
+      y: aw.pos[1],
+      z: aw.pos[2],
+      yawDeg: next.yawDeg,
+      pitchDeg: next.pitchDeg,
+      rollDeg: next.rollDeg,
+    }, true);
+    state.monoHomePose = sanitizeHomePose(poseController.getManualPoseSnapshot());
+    saveCurrentClipSceneTuning({ immediate: false });
+    syncRoom6DofUi(false);
+  });
+};
+bindCamPoseSlider('cam-x', 'x');
+bindCamPoseSlider('cam-y', 'y');
+bindCamPoseSlider('cam-z', 'z');
+bindCamPoseSlider('cam-yaw', 'yawDeg');
+bindCamPoseSlider('cam-pitch', 'pitchDeg');
+bindElClick('btn-cam-pose-origin', () => {
+  applyCustomRoomVantage({ x: 0, y: 0, z: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 });
+  monoToast.show('已回到房间中心', 1200);
+});
 
 // VR Long-Press Hand-Control Touch Sheet actions (Item 3)
 bindElClick('btn-vts-exit-vr', () => {
