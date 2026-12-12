@@ -1812,14 +1812,6 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         }
     }
 
-    func clearRamOnly() {
-        lock.lock()
-        entries.removeAll()
-        lruOrder.removeAll()
-        totalBytes = 0
-        lock.unlock()
-    }
-
     static func diskCacheDir() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
             return nil
