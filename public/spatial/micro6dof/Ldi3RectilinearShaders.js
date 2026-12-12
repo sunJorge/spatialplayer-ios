@@ -639,8 +639,8 @@ void main() {
     if (stretchSlopeAll > stripeLimit) discard;
   } else if (uDebugCoverage == 0 && uOpaqueLayer == 0 && effMidObliqueF > 0.02) {
     float midSlopeLimit = uVideoBgRemoved == 1
-      ? mix(34.0, 13.0, effMidObliqueF)
-      : mix(16.0, 5.8, effMidObliqueF);
+      ? mix(34.0, 14.0, effMidObliqueF)
+      : mix(22.0, 11.5, effMidObliqueF);
     if (stretchSlopeAll > midSlopeLimit) discard;
   }
 

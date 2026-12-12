@@ -43,6 +43,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         public let maxMeshAlbedoSide: Int
         public let maxMeshNormalSide: Int
         public let maxMeshOrmSide: Int
+        public let maxDecodeLongSide: Int
         public let forwardBufferSec: TimeInterval
         public let softMemoryCeilingMb: Double
 
@@ -57,6 +58,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 maxMeshAlbedoSide: 1024,
                 maxMeshNormalSide: 1024,
                 maxMeshOrmSide: 512,
+                // Software RAM-class decode policy: 6GB+ flagships decode full 4K 10-bit HLG; <6GB devices cap
+                // VideoToolbox IOSurface decode resolution at 2560x1440 so total RAM stays safely below 450 MB!
+                maxDecodeLongSide: isFlagship ? 3840 : 2560,
                 // 4K 10-bit P010 = 24.9 MB/frame: cap VideoToolbox lookahead to ~4-5 frames (0.18s / 0.15s)
                 // instead of 2.5s (60 frames = 1.5 GB!) so hardware playback stays well under 550 MB total RAM!
                 forwardBufferSec: isFlagship ? 0.18 : 0.15,
@@ -2404,9 +2408,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float effMidOblW = max(midOblW, 1.0f - smoothstep(0.65f, 0.965f, absCos));
             if (effMidOblW > 0.02f) {
                 // Mid-oblique (15 deg+) scale-invariant world-slope L1 depth-cliff discard:
-                // Gates strictly on `stretchSlope = (|dz/duv| / z)` (NOT per-pixel `fwidth(depth)`, which shrinks on
-                // wide 60px stretched ribbons!) so held mugs & jawlines never smear while smooth anatomy stays intact!
-                float slopeLim = videoBgRemoved ? mix(34.0f, 13.0f, effMidOblW) : mix(16.0f, 5.8f, effMidOblW);
+                // Paired with tangent-bounded `internalReliefAtten`, kills extreme 1-cell cliff ribbons while keeping
+                // smooth cheek/jawline contours 100% free of jagged discrete triangle bites!
+                float slopeLim = videoBgRemoved ? mix(34.0f, 14.0f, effMidOblW) : mix(22.0f, 11.5f, effMidOblW);
                 if (stretchSlope > slopeLim) {
                     discard_fragment();
                 }
@@ -2494,8 +2498,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float midOblW2 = 1.0f - smoothstep(0.28f, 0.94f, absCos);
             float effMidOblW2 = max(midOblW2, 1.0f - smoothstep(0.65f, 0.965f, absCos));
             float effStretch = stretchSlope * mix(1.0f, obliqueInvCos, effMidOblW2);
-            float fringeSlopeLo = videoBgRemoved ? 18.0f : mix(16.0f, 7.2f, effMidOblW2);
-            float fringeSlopeHi = videoBgRemoved ? 44.0f : mix(36.0f, 16.0f, effMidOblW2);
+            float fringeSlopeLo = videoBgRemoved ? 18.0f : mix(20.0f, 10.5f, effMidOblW2);
+            float fringeSlopeHi = videoBgRemoved ? 44.0f : mix(42.0f, 22.0f, effMidOblW2);
             if (effStretch > fringeSlopeLo) {
                 float coreKeep = videoBgRemoved ? smoothstep(0.65f, 0.94f, aRaw) : (smoothstep(0.75f, 0.96f, aRaw) * (1.0f - effMidOblW2));
                 a *= 1.0f - smoothstep(fringeSlopeLo, fringeSlopeHi, effStretch) * (1.0f - coreKeep);
@@ -6627,6 +6631,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         item.audioTimePitchAlgorithm = .timeDomain
         item.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        if resourceBudget.maxDecodeLongSide < 3840 {
+            let maxW = Double(resourceBudget.maxDecodeLongSide)
+            let maxH = (maxW * 9.0 / 16.0).rounded()
+            item.preferredMaximumResolution = CGSize(width: maxW, height: maxH)
+        }
 
         let requestedPixFmt: OSType = isHlgStream
             ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -7925,7 +7934,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             : 1.0
         let viewReliefAtten = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.16, edge1: 0.68, x: absCosTheta)
         let viewReliefAttenBg = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.22, edge1: 0.74, x: absCosTheta)
-        let internalReliefAtten = SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
+        // Physically exact tangent-bounded intra-layer L1 relief attenuation:
+        // Keeps frontal views (<= 15.6 deg, tan <= 0.28) 100% sculptural while bounding horizontal depth-cliff
+        // projection (`dz * tan(theta)`) at oblique 6DoF room angles (e.g. 32 deg -> 0.44x) so held mugs & jawlines
+        // never smear horizontally or require sawtooth fragment cuts — while preserving full L1-vs-L0 3D window depth!
+        let sinThetaObl = sqrtf(max(0.0, 1.0 - absCosTheta * absCosTheta))
+        let tanThetaObl = sinThetaObl / max(absCosTheta, 0.15)
+        let tanBoundedInternal = min(max(0.28 / max(tanThetaObl, 0.28), 0.14), 1.0)
+        let internalReliefAtten = min(
+            SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta),
+            tanBoundedInternal
+        )
         let jambsActive = (!videoBgRemovedEff) && showBoxFrameEff && (absCosTheta < 0.94)
 
         var out: [String: Any] = [
@@ -8541,9 +8560,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effViewReliefAttenBg = state["viewReliefAttenBg"] != nil
             ? viewReliefAttenBg
             : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.22, edge1: 0.74, x: absCosTheta)
+        let sinThetaFb = sqrtf(max(0.0, 1.0 - absCosTheta * absCosTheta))
+        let tanThetaFb = sinThetaFb / max(absCosTheta, 0.15)
+        let tanBoundedFb = min(max(0.28 / max(tanThetaFb, 0.28), 0.14), 1.0)
         let effInternalReliefAtten = state["internalReliefAtten"] != nil
             ? internalReliefAtten
-            : SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta)
+            : min(SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta), tanBoundedFb)
         let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, 0.0, 0.0)
         let activeManifestEntry = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(

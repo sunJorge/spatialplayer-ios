@@ -3612,8 +3612,12 @@ export class VisionWindowRenderer {
       : (physicalDepth
         ? (zFgRef * (0.85 + 2.65 * Math.max(0.55, effShaderInternalAtten)) * (1.0 - 0.18 * macroClose))
         : (zFgRef * (0.30 + 0.34 * shaderInternalAtten) * (1.0 - 0.72 * macroClose)));
+    const tanViewTheta = Math.hypot(localHx, localHy) / Math.max(0.25, dzToSubject);
+    const obliqueTanScale = tanViewTheta > 0.42
+      ? Math.max(0.24, Math.min(1.0, 0.42 / tanViewTheta))
+      : 1.0;
     const effInternalReliefAtten = physicalDepth
-      ? effShaderInternalAtten * (1.0 - 0.25 * macroClose)
+      ? effShaderInternalAtten * obliqueTanScale * (1.0 - 0.25 * macroClose)
       : shaderInternalAtten * (1.0 - 0.65 * macroClose);
     const cliffGuardMin = physicalDepth ? 0.52 : 0.22;
     const walkInFrac = Math.max(0.0, Math.min(1.0, (0.18 - dzToGlass) / 0.12));
