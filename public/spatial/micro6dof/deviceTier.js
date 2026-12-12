@@ -10,6 +10,53 @@
  *   - `desktop_hd` : Desktop WebGL2 GPUs & headless capture -> uncapped HD quality.
  */
 
+export const SOFTWARE_RESOURCE_BUDGETS = Object.freeze({
+  flagship: Object.freeze({
+    maxSplatPoints: 1200000,
+    maxCachedRoomPanos: 1,
+    maxCachedMeshRooms: 1,
+    maxRoomPanoLongSide: 4096,
+    maxMeshAlbedoSide: 1024,
+    maxMeshNormalSide: 1024,
+    maxMeshOrmSide: 512,
+    forwardBufferSec: 2.5,
+    softMemoryCeilingMb: 512,
+  }),
+  standard: Object.freeze({
+    maxSplatPoints: 650000,
+    maxCachedRoomPanos: 1,
+    maxCachedMeshRooms: 1,
+    maxRoomPanoLongSide: 4096,
+    maxMeshAlbedoSide: 1024,
+    maxMeshNormalSide: 1024,
+    maxMeshOrmSide: 512,
+    forwardBufferSec: 2.0,
+    softMemoryCeilingMb: 420,
+  }),
+  perf: Object.freeze({
+    maxSplatPoints: 260000,
+    maxCachedRoomPanos: 1,
+    maxCachedMeshRooms: 1,
+    maxRoomPanoLongSide: 2048,
+    maxMeshAlbedoSide: 1024,
+    maxMeshNormalSide: 512,
+    maxMeshOrmSide: 512,
+    forwardBufferSec: 1.5,
+    softMemoryCeilingMb: 320,
+  }),
+});
+
+export function getResourceBudgetForTier(tierId) {
+  const id = String(tierId || '').trim().toLowerCase();
+  if (id === 'desktop_hd' || id === 'ios_flagship' || id === 'mobile_hd' || id === 'android_flagship') {
+    return SOFTWARE_RESOURCE_BUDGETS.flagship;
+  }
+  if (id === 'ios_standard') {
+    return SOFTWARE_RESOURCE_BUDGETS.standard;
+  }
+  return SOFTWARE_RESOURCE_BUDGETS.perf;
+}
+
 export const TIER_PROFILES = Object.freeze({
   qiyu_perf: Object.freeze({
     id: 'qiyu_perf',
@@ -355,10 +402,20 @@ export function detectDeviceTier({
 } = {}) {
   const override = String(overrideTier || '').trim().toLowerCase();
   if (override && TIER_PROFILES[override]) {
-    return { ...TIER_PROFILES[override], gpuRenderer: readGlRendererString(gl), forced: true };
+    return {
+      ...TIER_PROFILES[override],
+      resourceBudget: getResourceBudgetForTier(override),
+      gpuRenderer: readGlRendererString(gl),
+      forced: true,
+    };
   }
   if (captureMode) {
-    return { ...TIER_PROFILES.desktop_hd, gpuRenderer: readGlRendererString(gl), forced: false };
+    return {
+      ...TIER_PROFILES.desktop_hd,
+      resourceBudget: getResourceBudgetForTier('desktop_hd'),
+      gpuRenderer: readGlRendererString(gl),
+      forced: false,
+    };
   }
 
   const ua = userAgent != null
@@ -373,7 +430,12 @@ export function detectDeviceTier({
       || /Qiyu|iQiyiVR|AiqiyiVR/i.test(ua)
     );
   if (qiyuDetected) {
-    return { ...TIER_PROFILES.qiyu_perf, gpuRenderer: gpu, forced: false };
+    return {
+      ...TIER_PROFILES.qiyu_perf,
+      resourceBudget: getResourceBudgetForTier('qiyu_perf'),
+      gpuRenderer: gpu,
+      forced: false,
+    };
   }
 
   const isIos = /iPhone|iPad|iPod/i.test(ua)
@@ -390,13 +452,19 @@ export function detectDeviceTier({
       const profile = isFlagshipIos ? TIER_PROFILES.ios_flagship : TIER_PROFILES.ios_standard;
       return {
         ...profile,
+        resourceBudget: getResourceBudgetForTier(profile.id),
         deviceModel: model,
         potentialEdrHeadroom: Number.isFinite(Number(potentialEdrHeadroom)) ? Number(potentialEdrHeadroom) : null,
         gpuRenderer: gpu,
         forced: false,
       };
     }
-    return { ...TIER_PROFILES.mobile_hd, gpuRenderer: gpu, forced: false };
+    return {
+      ...TIER_PROFILES.mobile_hd,
+      resourceBudget: getResourceBudgetForTier('mobile_hd'),
+      gpuRenderer: gpu,
+      forced: false,
+    };
   }
 
   if (isAndroid) {
@@ -404,10 +472,26 @@ export function detectDeviceTier({
     const isLegacyGpu = /Adreno.*(?:3\d\d|4\d\d|5\d\d|6[0-3]\d)|Mali-(?:T[678]\d\d|G5\d|G71(?!\d)|G72|G76)|PowerVR/i.test(gpu);
     const isHighEndAndroidGpu = /Adreno.*(?:6[5-9]\d|7\d\d|8\d\d)|Mali-G7[89]|Mali-G71\d|Immortalis|Xclipse/i.test(gpu);
     if (isLegacyGpu || (!isHighEndAndroidGpu && /Android\s+(?:[5-9]|10)\b/i.test(ua))) {
-      return { ...TIER_PROFILES.mobile_perf, gpuRenderer: gpu, forced: false };
+      return {
+        ...TIER_PROFILES.mobile_perf,
+        resourceBudget: getResourceBudgetForTier('mobile_perf'),
+        gpuRenderer: gpu,
+        forced: false,
+      };
     }
-    return { ...TIER_PROFILES.android_flagship, id: 'mobile_hd', gpuRenderer: gpu, forced: false };
+    return {
+      ...TIER_PROFILES.android_flagship,
+      id: 'mobile_hd',
+      resourceBudget: getResourceBudgetForTier('android_flagship'),
+      gpuRenderer: gpu,
+      forced: false,
+    };
   }
 
-  return { ...TIER_PROFILES.desktop_hd, gpuRenderer: gpu, forced: false };
+  return {
+    ...TIER_PROFILES.desktop_hd,
+    resourceBudget: getResourceBudgetForTier('desktop_hd'),
+    gpuRenderer: gpu,
+    forced: false,
+  };
 }

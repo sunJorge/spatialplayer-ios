@@ -1771,8 +1771,8 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         let contentType: String
     }
 
-    static let maxEntryBytes: Int = 64 * 1024 * 1024
-    static let maxTotalBytes: Int = 96 * 1024 * 1024
+    static let maxEntryBytes: Int = 24 * 1024 * 1024
+    static let maxTotalBytes: Int = 36 * 1024 * 1024
     static let maxDiskEntryBytes: Int = 256 * 1024 * 1024
     static let maxDiskTotalBytes: Int64 = 2 * 1024 * 1024 * 1024
     static let maxSpzEntryBytes: Int = 64 * 1024 * 1024
@@ -1789,10 +1789,36 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
     private var diskGeneration: UInt64 = 0
     private var nextPrefetchToken: UInt64 = 0
     private var inFlightTasks: [String: (token: UInt64, task: URLSessionTask)] = [:]
+    private var memoryWarningObserver: NSObjectProtocol?
     private let diskIoQueue = DispatchQueue(
         label: "com.antigravity.spatialplayer.proxy.diskcache",
         qos: .utility
     )
+
+    init() {
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.clearRamOnly()
+        }
+    }
+
+    deinit {
+        if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+            memoryWarningObserver = nil
+        }
+    }
+
+    func clearRamOnly() {
+        lock.lock()
+        entries.removeAll()
+        lruOrder.removeAll()
+        totalBytes = 0
+        lock.unlock()
+    }
 
     static func diskCacheDir() -> URL? {
         guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {

@@ -255,7 +255,7 @@ public final class SpatialGameLoopRunner {
             var clipRec: [String: Any] = ["clipId": cid]
             NSLog("[SpatialGameLoop] Starting clip \(idx + 1)/\(clipIds.count): \(cid)")
             let jsScript = buildClipScenarioScript(clipId: cid, isFirst: idx == 0, postBase: baseUrl)
-            switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 120.0) {
+            switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 150.0) {
             case .success(let resStr):
                 if let resData = resStr.data(using: .utf8),
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
@@ -941,6 +941,52 @@ public final class SpatialGameLoopRunner {
             const bedSbsPng = await captureEvalPngDataUrl();
             const bedSbsFile = targetClip + '__bedroom_custom_sbs.png';
             const bedSbsUp = await uploadPng(bedSbsFile, bedSbsPng);
+            const pssAfterBedroomSbs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+
+            // 9a-2. VR Background Removal (`videoBgRemoved = true`) inside cozy_pink_bedroom (verifies clean silhouette + floor contact shadow + HDR harmony!)
+            await api.setViewMode('mono');
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(true); }
+            const bedCutoutPose = { x: -0.38, y: 0.0, z: 0.12, yawDeg: 14, pitchDeg: -4, rollDeg: 0 };
+            api.setHeadPose(bedCutoutPose);
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'mono',
+              videoBgRemoved: true,
+              manualHeadPose: { ...bedCutoutPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const bedCutoutPng = await captureEvalPngDataUrl();
+            const bedCutoutFile = targetClip + '__bedroom_cutout_mono.png';
+            const bedCutoutUp = await uploadPng(bedCutoutFile, bedCutoutPng);
+            const pssAfterBedroomCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
+            await sd.setViewConfig({ videoBgRemoved: false });
+
+            // 9a-3. 3DGS Bullet-Time `scene` (subject-placed) inside cozy_pink_bedroom
+            let bed3dgsSceneUp = { saved: false };
+            const bed3dgsSceneFile = targetClip + '__bedroom_3dgs_scene.png';
+            let pssAfterBedroom3dgs = null;
+            try {
+              await api.enterBulletTime({ placementMode: 'scene' });
+              await api.syncBulletTimeSort();
+              api.setHeadPose(bedCutoutPose);
+              await sd.setViewConfig({
+                environmentId: 'cozy_pink_bedroom',
+                viewMode: 'mono',
+                manualHeadPose: { ...bedCutoutPose },
+                manualOffset: { clear: true }
+              });
+              await api.syncBulletTimeSort();
+              await settleFrames(10);
+              const bed3dgsPng = await captureEvalPngDataUrl();
+              bed3dgsSceneUp = await uploadPng(bed3dgsSceneFile, bed3dgsPng);
+              pssAfterBedroom3dgs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+              await api.exitBulletTime();
+              await settleFrames(4);
+            } catch (_btSceneErr) {
+              try { await api.exitBulletTime(); } catch (_e2) {}
+            }
 
             // 9b. seaside_villa_suite deep custom 6DoF Mono, VR SBS & Soft Air-Wall Boundary
             await api.setViewMode('mono');
@@ -957,6 +1003,7 @@ public final class SpatialGameLoopRunner {
             const villaMonoPng = await captureEvalPngDataUrl();
             const villaMonoFile = targetClip + '__villa_custom_mono.png';
             const villaMonoUp = await uploadPng(villaMonoFile, villaMonoPng);
+            const pssAfterVillaMono = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
 
             await api.setViewMode('sbs');
             await sd.setViewConfig({
@@ -980,12 +1027,15 @@ public final class SpatialGameLoopRunner {
             const airWallPng = await captureEvalPngDataUrl();
             const airWallFile = targetClip + '__villa_airwall.png';
             const airWallUp = await uploadPng(airWallFile, airWallPng);
+            const pssAfterAirWall = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
             const rAirSnap = await sd.setViewConfig({ viewMode: 'mono' });
             const awState = (rAirSnap && rAirSnap.poseState && rAirSnap.poseState.airWall) ? rAirSnap.poseState.airWall : null;
 
             // Restore clean neutral state
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({
               viewMode: 'mono',
+              videoBgRemoved: false,
               environmentId: 'alpine_terrace',
               leverArm: [0, 0, 0],
               manualHeadPose: { clear: true },
@@ -996,7 +1046,7 @@ public final class SpatialGameLoopRunner {
 
             fullRoomRes.skipped = false;
             fullRoomRes.ok = Boolean(
-              bedMonoUp.saved && bedSbsUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved &&
+              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved &&
               (rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox === true) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
               (rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false) &&
@@ -1011,9 +1061,18 @@ public final class SpatialGameLoopRunner {
             fullRoomRes.vrHandoffRollDeg = Math.round(vrHandoffRollDeg * 1000) / 1000;
             fullRoomRes.vrHandoffPosRetained = vrHandoffPosRetained;
             fullRoomRes.airWall = awState;
+            fullRoomRes.pssMbByStage = {
+              afterBedroomSbs: pssAfterBedroomSbs,
+              afterBedroomCutout: pssAfterBedroomCutout,
+              afterBedroom3dgs: pssAfterBedroom3dgs,
+              afterVillaMono: pssAfterVillaMono,
+              afterAirWall: pssAfterAirWall
+            };
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
               bedroomCustomSbs: bedSbsUp.saved ? bedSbsFile : null,
+              bedroomCutoutMono: bedCutoutUp.saved ? bedCutoutFile : null,
+              bedroom3dgsScene: bed3dgsSceneUp.saved ? bed3dgsSceneFile : null,
               villaCustomMono: villaMonoUp.saved ? villaMonoFile : null,
               villaCustomSbs: villaSbsUp.saved ? villaSbsFile : null,
               villaAirWall: airWallUp.saved ? airWallFile : null

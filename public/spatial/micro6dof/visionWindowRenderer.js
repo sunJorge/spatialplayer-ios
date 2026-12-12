@@ -2504,6 +2504,13 @@ export class VisionWindowRenderer {
     const next = Boolean(active) && !this.captureMode;
     this._nativePlayerV2Active = next;
     this._nativeV2OverlayCleared = false;
+    const isRealNativeHost = typeof window !== 'undefined' && Boolean(
+      window.webkit?.messageHandlers?.bridge ||
+      (window.Capacitor && typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() === 'ios')
+    );
+    if (this.spatialEnv && typeof this.spatialEnv.setExternalGpuManaged === 'function') {
+      this.spatialEnv.setExternalGpuManaged(next && isRealNativeHost);
+    }
     if (next && this.hdrEdrPresenter) {
       this.hdrEdrPresenter.setActive(false);
     }

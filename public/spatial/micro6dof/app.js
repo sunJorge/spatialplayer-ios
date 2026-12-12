@@ -3496,6 +3496,7 @@ function getSavedClipSceneTuning(clipId = state.clipId, envId = state.envId, pos
     homePose: sanitizeHomePose(entry.homePose),
     windowScale: Number.isFinite(Number(entry.windowScale)) ? Number(entry.windowScale) : null,
     windowDistM: Number.isFinite(Number(entry.windowDistM)) ? Number(entry.windowDistM) : null,
+    videoBgRemoved: typeof entry.videoBgRemoved === 'boolean' ? entry.videoBgRemoved : null,
     ts: Number(entry.ts) || 0,
   };
 }
@@ -3506,6 +3507,7 @@ function hasActiveClipSceneTuning() {
     isNonDefaultPlacement(state.placementPose) ||
     state.explicitCalibOverrides?.windowScale ||
     state.explicitCalibOverrides?.windowDistM ||
+    state.videoBgRemoved ||
     state._clipScenePersistTimer
   );
 }
@@ -3550,6 +3552,7 @@ function saveCurrentClipSceneTuning({ immediate = true } = {}) {
     homePose: sanitizeHomePose(state.monoHomePose),
     windowScale: state.explicitCalibOverrides?.windowScale ? vrBoxUi.calib.windowScale : null,
     windowDistM: state.explicitCalibOverrides?.windowDistM ? vrBoxUi.calib.windowDistM : null,
+    videoBgRemoved: Boolean(state.videoBgRemoved),
     ts: Date.now(),
   };
   saveClipSceneTuningMap(map);
@@ -3596,6 +3599,13 @@ function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = fal
       if (Object.keys(calibPatch).length > 0) {
         vrBoxUi.updateCalib(calibPatch, false);
       }
+      if (typeof saved.videoBgRemoved === 'boolean') {
+        state.videoBgRemoved = saved.videoBgRemoved;
+        if (renderer && typeof renderer.setVideoBgRemoved === 'function') {
+          renderer.setVideoBgRemoved(saved.videoBgRemoved);
+        }
+        if (typeof updateVideoBgRemovedUi === 'function') updateVideoBgRemovedUi();
+      }
       syncNativePlayerV2ViewConfig();
       return { restored: true, tuning: saved };
     }
@@ -3632,6 +3642,13 @@ function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = fal
       poseController.setManualPose(state.monoHomePose);
       pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
     }
+    if (resetToSmartOnMiss) {
+      state.videoBgRemoved = false;
+      if (renderer && typeof renderer.setVideoBgRemoved === 'function') {
+        renderer.setVideoBgRemoved(false);
+      }
+      if (typeof updateVideoBgRemovedUi === 'function') updateVideoBgRemovedUi();
+    }
     syncNativePlayerV2ViewConfig();
     return { restored: false, smart };
   } finally {
@@ -3648,6 +3665,11 @@ function resetCurrentClipSceneToSmartDefault({ toast = true } = {}) {
   }
   state.explicitCalibOverrides.windowScale = false;
   state.explicitCalibOverrides.windowDistM = false;
+  state.videoBgRemoved = false;
+  if (renderer && typeof renderer.setVideoBgRemoved === 'function') {
+    renderer.setVideoBgRemoved(false);
+  }
+  if (typeof updateVideoBgRemovedUi === 'function') updateVideoBgRemovedUi();
   vrBoxUi.updateCalib({ windowScale: DEFAULT_VR_CALIB.windowScale, windowDistM: DEFAULT_VR_CALIB.windowDistM }, false);
   state.monoHomePose = { ...DEFAULT_HOME_POSE };
   poseController.setManualPose(state.monoHomePose);
@@ -4388,7 +4410,7 @@ function updateVideoBgRemovedUi() {
   }
 }
 
-function setVideoBgRemoved(enabled, { toast = false } = {}) {
+function setVideoBgRemoved(enabled, { toast = false, persist = true } = {}) {
   const next = Boolean(enabled);
   state.videoBgRemoved = next;
   if (renderer && typeof renderer.setVideoBgRemoved === 'function') {
@@ -4396,6 +4418,9 @@ function setVideoBgRemoved(enabled, { toast = false } = {}) {
   }
   syncNativePlayerV2ViewConfig();
   updateVideoBgRemovedUi();
+  if (persist) {
+    saveCurrentClipSceneTuning({ immediate: true });
+  }
   if (state.ready) renderCurrentFrame(false);
   if (toast) {
     const msg = next ? '已移除视频背景 · 主体直接置入当前 6DoF 房间' : '已恢复完整空间视频视窗';
@@ -4920,7 +4945,7 @@ function setInteractiveZ(zForwardM) {
 function setEnvironment(rawEnvId) {
   const next = normalizeSpatialEnvId(rawEnvId);
   const changed = state.envId !== next;
-  if (changed && state.ready && state.clipId && !captureMode && !evalMode) {
+  if (changed && state.clipId && !captureMode && !evalMode) {
     // Save any tuned parameters on the outgoing (clipId, envId) pair before switching scenes
     if (hasActiveClipSceneTuning()) {
       saveCurrentClipSceneTuning({ immediate: true });
@@ -4934,7 +4959,7 @@ function setEnvironment(rawEnvId) {
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
   syncRoom6DofUi(true);
-  if (changed && state.ready && state.clipId && !captureMode && !evalMode) {
+  if (changed && state.clipId && !captureMode && !evalMode) {
     applyClipSceneTuningForPair(state.clipId, next, { preserveExplicitPose: false, resetToSmartOnMiss: true });
   }
   syncNativePlayerV2ViewConfig();

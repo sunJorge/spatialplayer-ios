@@ -934,12 +934,19 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     0.75
   );
   let exposureGain = 1.0;
-  if (isRealRoom && !hdrActive) {
+  if (isRealRoom) {
     const lumaRatio = roomLuma / Math.max(0.05, clipLuma);
-    exposureGain = clampNum(Math.pow(lumaRatio, videoBgRemoved ? 0.22 : 0.15), 0.86, 1.16);
+    if (hdrActive) {
+      // Gentle HDR-safe room exposure matching (preserves XDR highlight headroom & avoids white clip)
+      exposureGain = clampNum(Math.pow(lumaRatio, videoBgRemoved ? 0.14 : 0.09), 0.92, 1.09);
+    } else {
+      exposureGain = clampNum(Math.pow(lumaRatio, videoBgRemoved ? 0.22 : 0.15), 0.86, 1.16);
+    }
   }
-  const shadowLift = (isRealRoom && roomLight.daylight !== false && !hdrActive)
-    ? clampNum((roomLuma - 0.14) * (videoBgRemoved ? 0.045 : 0.022), 0.0, 0.020)
+  const shadowLift = (isRealRoom && roomLight.daylight !== false)
+    ? (hdrActive
+      ? clampNum((roomLuma - 0.16) * (videoBgRemoved ? 0.025 : 0.012), 0.0, 0.010)
+      : clampNum((roomLuma - 0.14) * (videoBgRemoved ? 0.045 : 0.022), 0.0, 0.020))
     : 0.0;
   const roomSat = clampNum(Number(roomLight.saturation) || 0.22, 0.05, 0.70);
   const clipSat = clampNum(Number(clipLight?.saturation) || 0.26, 0.05, 0.80);

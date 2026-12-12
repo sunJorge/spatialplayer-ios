@@ -1898,11 +1898,11 @@ void main() {
     }
   }
   vec3 finalCol = applyRoomHdrHarmony(baseSrgb);
-  // Sleek Apple-Vision-style orthonormal surface-tangent hairline air-wall shimmer (vertical + horizontal lines on all walls & chamfers)
+  // Sleek Apple-Vision-style orthonormal surface-tangent dual-scale hairline air-wall shimmer (no muddy grey ring!)
   if (uAirWallPos.w > 0.01) {
     float dW = length(vWorldPos - uAirWallPos.xyz);
-    float radial = exp(-(dW * dW) / 0.14);
-    float ring = exp(-pow((dW - 0.28) / 0.032, 2.0)) * 0.42;
+    float radial = exp(-(dW * dW) / 0.16);
+    float innerHalo = exp(-(dW * dW) / 0.045);
     vec3 dPdx = dFdx(vWorldPos);
     vec3 dPdy = dFdy(vWorldPos);
     vec3 rawN = cross(dPdx * 1024.0, dPdy * 1024.0);
@@ -1922,9 +1922,13 @@ void main() {
       (abs(dot(dPdx, tanV)) + abs(dot(dPdy, tanV))) * 8.0
     );
     vec2 gDist = abs(fract(gCoord - 0.5) - 0.5) / max(gFw, vec2(0.002));
-    float gridLine = 1.0 - smoothstep(0.25, 1.35, min(gDist.x, gDist.y));
-    float cue = uAirWallPos.w * (radial * (0.08 + 0.30 * gridLine) + ring * 0.18);
-    finalCol = mix(finalCol, vec3(0.58, 0.90, 1.0), clamp(cue, 0.0, 0.36));
+    float fineGrid = 1.0 - smoothstep(0.22, 1.18, min(gDist.x, gDist.y));
+    vec2 gMajorCoord = gCoord * 0.5;
+    vec2 gMajorDist = abs(fract(gMajorCoord - 0.5) - 0.5) / max(gFw * 0.5, vec2(0.002));
+    float majorGrid = 1.0 - smoothstep(0.25, 1.25, min(gMajorDist.x, gMajorDist.y));
+    float gridLine = clamp(majorGrid * 0.85 + fineGrid * 0.42, 0.0, 1.0);
+    float cue = uAirWallPos.w * (radial * (0.045 + 0.32 * gridLine) + innerHalo * 0.075);
+    finalCol = mix(finalCol, vec3(0.68, 0.93, 1.0), clamp(cue, 0.0, 0.38));
   }
   outColor = vec4(finalCol, 1.0);
 }
@@ -1970,14 +1974,23 @@ const PROP_SHADOW_FS = `
 precision highp float;
 in vec2 vUv;
 uniform float uStrength;
+uniform float uRectness;
 out vec4 outColor;
 void main() {
   vec2 d = (vUv - vec2(0.5)) * 2.0;
-  float r2 = dot(d, d);
-  if (r2 >= 1.0) discard;
-  float a = uStrength * exp(-r2 * 3.1) * (1.0 - smoothstep(0.55, 1.0, r2));
+  float rCircle = length(d);
+  float rect = clamp(uRectness, 0.0, 0.90);
+  // Rounded-box SDF maps furniture legs/corners cleanly into grounded umbra + soft penumbra
+  vec2 q = abs(d) - vec2(0.44);
+  float sdBox = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.32;
+  float rBox = clamp(sdBox + 0.76, 0.0, 1.5);
+  float r = mix(rCircle, rBox, rect);
+  float r2 = r * r;
+  if (r >= 1.0) discard;
+  float umbra = exp(-r2 * mix(3.1, 2.35, rect));
+  float a = uStrength * umbra * (1.0 - smoothstep(0.56, 1.0, r));
   if (a < 0.004) discard;
-  outColor = vec4(0.03, 0.03, 0.04, a);
+  outColor = vec4(0.025, 0.025, 0.035, a);
 }
 `;
 
@@ -3394,7 +3407,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       glslVersion: THREE.GLSL3,
       vertexShader: PROP_SHADOW_VS,
       fragmentShader: PROP_SHADOW_FS,
-      uniforms: { uStrength: { value: 0.34 } },
+      uniforms: { uStrength: { value: 0.34 }, uRectness: { value: 0.0 } },
       transparent: true,
       depthWrite: false,
       depthTest: true,
@@ -3402,7 +3415,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._activePropEntries = [];
     this._disposables.push(this._propUnitQuadGeom, this._propShadowGeom, this._propShadowMat);
 
-    // 0c. Real 3D Volumetric Furniture Meshes Group (`spatial_rooms_manifest/2` meshes[] .sm3d + _albedo.jpg + radial contact shadow)
+    // 0c. Real 3D Volumetric Furniture Meshes Group (`spatial_rooms_manifest/2` meshes[] .sm3d + _albedo.jpg + oriented footprint contact shadow)
     this._roomMeshesGroup = new THREE.Group();
     this._roomMeshesGroup.renderOrder = -8;
     this._roomMeshPlaceholderGeom = new THREE.BufferGeometry();
@@ -3410,7 +3423,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       glslVersion: THREE.GLSL3,
       vertexShader: PROP_SHADOW_VS,
       fragmentShader: PROP_SHADOW_FS,
-      uniforms: { uStrength: { value: 0.34 } },
+      uniforms: { uStrength: { value: 0.34 }, uRectness: { value: 0.68 } },
       transparent: true,
       depthWrite: false,
       depthTest: true,
@@ -3422,6 +3435,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._sm3dGeomCache = new Map(); // meshUrl -> { geom, parsed, ready, failed, promise }
     this._sm3dTexCache = new Map();  // texUrl  -> { tex, ready, failed, callbacks }
     this._immersiveTheater = false;
+    this._externalGpuManaged = false;
     this._disposed = false;
     this._autoLoadManifest = opts.autoLoadManifest !== false;
     this._disposables.push(this._roomMeshPlaceholderGeom, this._roomMeshShadowMat);
@@ -3901,9 +3915,22 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
     this._roomMeshesGroup.visible = !this._immersiveTheater;
     const exposure = Number.isFinite(entry.exposure) ? entry.exposure : 0.98;
-    const isSeaside = envId === 'seaside_villa_suite';
-    const keyDir = isSeaside ? new THREE.Vector3(0.35, 0.68, -0.64) : new THREE.Vector3(0.20, 0.65, -0.73);
-    const keyColor = isSeaside ? new THREE.Vector3(2.35, 2.28, 2.16) : new THREE.Vector3(2.20, 2.02, 1.88);
+    // Manifest-driven physical PBR key lighting (R1 generic — no hardcoded room switches!)
+    const lt = entry.lighting || {};
+    const rawKd = Array.isArray(lt.keyDir) && lt.keyDir.length >= 3 ? lt.keyDir : [0.20, 0.65, -0.73];
+    const keyDir = new THREE.Vector3(
+      Number(rawKd[0]) || 0.0,
+      Math.max(0.48, Number(rawKd[1]) || 0.62),
+      Number(rawKd[2]) || -0.70
+    ).normalize();
+    const rawKr = Array.isArray(lt.keyRgb) && lt.keyRgb.length >= 3 ? lt.keyRgb : [1.0, 0.97, 0.93];
+    const krMean = Math.max(0.35, ((Number(rawKr[0]) || 1.0) + (Number(rawKr[1]) || 1.0) + (Number(rawKr[2]) || 1.0)) / 3.0);
+    const keyScale = lt.daylight === false ? 1.55 : 2.18;
+    const keyColor = new THREE.Vector3(
+      Math.min(2.65, Math.max(1.20, ((Number(rawKr[0]) || 1.0) / krMean) * keyScale)),
+      Math.min(2.65, Math.max(1.20, ((Number(rawKr[1]) || 1.0) / krMean) * keyScale)),
+      Math.min(2.65, Math.max(1.20, ((Number(rawKr[2]) || 1.0) / krMean) * keyScale))
+    );
     const activePanoTex = this._panoMat?.uniforms?.uTexReady?.value > 0.5 ? this._panoMat.uniforms.uPanoTex.value : null;
 
     for (const spec of entry.meshes) {
@@ -3955,6 +3982,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       const shadowMesh = new THREE.Mesh(this._propShadowGeom, this._roomMeshShadowMat);
       shadowMesh.name = `${spec.id}_shadow`;
       shadowMesh.position.set(px, py + 0.004, pz);
+      shadowMesh.rotation.y = (spec.yawDeg * Math.PI) / 180;
       shadowMesh.scale.set(shadowRadius * 2, 1, shadowRadius * 2);
       shadowMesh.renderOrder = -9;
       shadowMesh.visible = false;
@@ -3993,6 +4021,31 @@ export class VisionSpatialEnvironment extends THREE.Group {
         rec.geomLoaded = true;
         rec.vertexCount = geomEntry.parsed ? geomEntry.parsed.vertexCount : 0;
         rec.indexCount = geomEntry.parsed ? geomEntry.parsed.indexCount : 0;
+        // Fit oriented contact AO shadow to real parsed .sm3d mesh footprint bbox + yawDeg when elongated or larger than shadowRadiusM
+        const bMin = geomEntry.parsed?.bboxMin;
+        const bMax = geomEntry.parsed?.bboxMax;
+        if (Array.isArray(bMin) && Array.isArray(bMax) && bMin.length >= 3 && bMax.length >= 3) {
+          const sc = Math.max(0.1, Number(spec.scale) || 1.0);
+          const spanX = Math.max(0, (bMax[0] - bMin[0]) * 0.5 * sc);
+          const spanZ = Math.max(0, (bMax[2] - bMin[2]) * 0.5 * sc);
+          const aspect = spanZ > 1e-4 ? (spanX / spanZ) : 1.0;
+          const isElongated = aspect > 1.22 || aspect < 0.82;
+          const exceedsRadius = (spanX * 1.15 > shadowRadius) || (spanZ * 1.15 > shadowRadius);
+          if (isElongated || exceedsRadius) {
+            const cxL = (bMin[0] + bMax[0]) * 0.5 * sc;
+            const czL = (bMin[2] + bMax[2]) * 0.5 * sc;
+            const yawR = ((Number(spec.yawDeg) || 0) * Math.PI) / 180;
+            const cY = Math.cos(yawR);
+            const sY = Math.sin(yawR);
+            const wxOff = cxL * cY + czL * sY;
+            const wzOff = -cxL * sY + czL * cY;
+            const halfX = Math.max(spanX * 1.18, isElongated ? shadowRadius * sc * 0.72 : shadowRadius, 0.14);
+            const halfZ = Math.max(spanZ * 1.18, isElongated ? shadowRadius * sc * 0.72 : shadowRadius, 0.14);
+            shadowMesh.position.set(px + wxOff, py + 0.004, pz + wzOff);
+            shadowMesh.rotation.y = yawR;
+            shadowMesh.scale.set(halfX * 2.0, 1.0, halfZ * 2.0);
+          }
+        }
         tryReveal();
       });
 
@@ -4131,6 +4184,36 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
   }
 
+  setExternalGpuManaged(managed) {
+    const next = Boolean(managed);
+    if (this._externalGpuManaged === next) return next;
+    this._externalGpuManaged = next;
+    if (next) {
+      // Native Metal V2 owns 100% of 3D room rendering -> evict duplicate WebGL2 4K panos & PBR mesh textures!
+      this._clearActiveRoomMeshes();
+      this._clearActiveProps();
+      if (this._panoMat?.uniforms?.uPanoTex) {
+        this._panoMat.uniforms.uPanoTex.value = null;
+        this._panoMat.uniforms.uTexReady.value = 0;
+      }
+      for (const entry of this._panoCache.values()) {
+        if (entry?.tex && typeof entry.tex.dispose === 'function') {
+          try { entry.tex.dispose(); } catch (_) {}
+        }
+      }
+      this._panoCache.clear();
+      for (const entry of this._sm3dTexCache.values()) {
+        if (entry?.tex && typeof entry.tex.dispose === 'function') {
+          try { entry.tex.dispose(); } catch (_) {}
+        }
+      }
+      this._sm3dTexCache.clear();
+    } else if (isReal6DofRoomId(this.envId)) {
+      this._applyRealRoomConfig(this.envId);
+    }
+    return next;
+  }
+
   _applyRealRoomConfig(envId) {
     const entry = this.getRoomManifestEntry(envId);
     if (!entry) return;
@@ -4154,6 +4237,15 @@ export class VisionSpatialEnvironment extends THREE.Group {
       Number.isFinite(Number(rb.left)) &&
       Number.isFinite(Number(rb.right))
     );
+    if (this._externalGpuManaged) {
+      this._activeRoomBox = useExactBox ? rb : null;
+      this._activeShellHasDepth = Boolean(useExactBox || entry.depthUrl);
+      this._panoBoxMesh.visible = false;
+      this._panoSkyMesh.visible = false;
+      this._clearActiveRoomMeshes();
+      this._clearActiveProps();
+      return;
+    }
     if (useExactBox) {
       const polySig = Array.isArray(rb.polygon) ? rb.polygon.map((p) => `${p[0]},${p[1]}`).join(';') : '';
       const boxKey = `${rb.front}|${rb.back}|${rb.left}|${rb.right}|${rb.floorY}|${rb.ceilY}|${polySig}`;
