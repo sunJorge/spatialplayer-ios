@@ -649,6 +649,7 @@ export class BulletTime3dgsController {
     const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
     this._isMobileDevice = /Android|iPhone|iPad|iPod/i.test(ua);
     this._maxCacheEntries = this.deviceTier?.bulletMaxCacheEntries ?? (this._isMobileDevice ? 1 : 3);
+    this._maxSplatPointsBudget = Number(this.deviceTier?.resourceBudget?.maxSplatPoints) || 1200000;
     this._usingMobileAsset = false;
     this._usingNativeHdAsset = false;
     this._portalCenterLocal = new THREE.Vector2(0, 0);
@@ -1038,6 +1039,9 @@ export class BulletTime3dgsController {
     if (!tier || typeof tier !== 'object') return;
     this.deviceTier = tier;
     this._maxCacheEntries = Math.max(1, Number(tier?.bulletMaxCacheEntries ?? this._maxCacheEntries ?? 1));
+    if (Number.isFinite(Number(tier?.resourceBudget?.maxSplatPoints))) {
+      this._maxSplatPointsBudget = Number(tier.resourceBudget.maxSplatPoints);
+    }
     if (this._spark) {
       this._spark.maxStdDev = tier?.bulletMaxStdDev ?? this._spark.maxStdDev;
       this._spark.minPixelRadius = tier?.bulletMinPixelRadius ?? this._spark.minPixelRadius;
@@ -1190,8 +1194,10 @@ export class BulletTime3dgsController {
       const groundPortraitInRealRoom = isRealRoom && this.placementMode === 'scene' && isPortraitSubject && !isBustOrCloseup;
       const heightFill = groundPortraitInRealRoom
         ? 0.84
-        : (isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84));
-      const widthFill = isCloseOrLandscape ? 0.86 : 0.88;
+        : (isRealRoom && this.placementMode === 'scene' && isBustOrCloseup
+            ? 0.90
+            : (isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84)));
+      const widthFill = isCloseOrLandscape ? 0.90 : 0.88;
 
       const cx = Number(sub.centroid_gl[0]) || 0;
       const bMinCvY = Array.isArray(sub.bounds_min_cv) ? Number(sub.bounds_min_cv[1]) : ((Number(sub.centroid_cv?.[1]) || 0) - 0.5 * rawH);

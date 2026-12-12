@@ -222,7 +222,10 @@ void main() {
         float zNearTmp = clamp(uInvDepthScale / max(invNear, 1e-4), 0.08, uMaxDepth);
         float bleedDz = max(0.0, zCurTmp - zNearTmp);
         float fringeBias = 1.0 - smoothstep(0.25, 0.88, aC);
-        float edgeGate = max(max(edgeProx, fringeBias), smoothstep(0.014, 0.032, dSlope));
+        // Restrict max-dilation pull strictly to silhouette/fringe regions so interior face cliffs (cheek/jawline)
+        // never form hard 2-ring dilation ledges that later tear or punch sawtooth holes at oblique 6DoF room angles!
+        float silWeight = max(edgeProx, fringeBias);
+        float edgeGate = max(silWeight, smoothstep(0.014, 0.032, dSlope) * smoothstep(0.02, 0.25, silWeight));
         float pullW = edgeGate * smoothstep(uBgAnchorZ * 0.018, uBgAnchorZ * 0.09, bleedDz);
         invD = mix(invD, invNear, pullW);
       } else {
@@ -231,6 +234,21 @@ void main() {
           invD = mix(invD, invFgFloor, smoothstep(0.5, 0.95, edgeProx));
         }
       }
+    }
+    // Mid-oblique (>15 deg) local 5-tap inverse-depth cliff softener for solid L1 interior transitions:
+    // Spreads sharp internal depth steps (cheek-to-hair, mug-to-torso) cleanly across 2-3 grid cells so triangles
+    // stay smooth & smear-free at 32 deg room views without punching sawtooth holes through solid anatomy!
+    float absCosPre = clamp(uObliqueCos, 0.05, 1.0);
+    float oblSoftW = max(1.0 - smoothstep(0.30, 0.94, absCosPre), 1.0 - smoothstep(0.65, 0.965, absCosPre));
+    if (oblSoftW > 0.01 && dSlope > 0.003 && edgeProx < 0.25) {
+      vec2 duvS = vec2(0.010, 0.010);
+      float sL = decodeInverseDepthRect(uTexture, uv + vec2(-duvS.x, 0.0), uDepthRect, uDecode12Bit, 1);
+      float sR = decodeInverseDepthRect(uTexture, uv + vec2( duvS.x, 0.0), uDepthRect, uDecode12Bit, 1);
+      float sD = decodeInverseDepthRect(uTexture, uv + vec2(0.0, -duvS.y), uDepthRect, uDecode12Bit, 1);
+      float sU = decodeInverseDepthRect(uTexture, uv + vec2(0.0,  duvS.y), uDepthRect, uDecode12Bit, 1);
+      float invDLocAvg = (invD + sL + sR + sD + sU) * 0.2;
+      float softAmt = smoothstep(0.003, 0.015, dSlope) * 0.72 * oblSoftW * (1.0 - smoothstep(0.08, 0.25, edgeProx));
+      invD = mix(invD, invDLocAvg, clamp(softAmt, 0.0, 0.75));
     }
   }
   float zRaw = clamp(uInvDepthScale / invD, 0.08, uMaxDepth);
@@ -579,6 +597,7 @@ uniform float uRoomAmbientStrength; // 0.0 capture/dark, 0.06 framed real room, 
 uniform vec3 uClipHarmonyTint;  // Per-(clip+scene) smart white-balance harmony tint
 uniform vec4 uClipHarmonyParams; // (exposureGain, shadowLift, satScale, strength)
 uniform int uVideoBgRemoved;    // 1 = VR background-removed mode -> DCT noise-floor crush & inward RGB decontam
+uniform float uBustBottomFade;  // 1.0 = soft bottom-crop dissolve for bust/closeup bg-removed clips (0.0 for full_body)
 
 in vec2 vUv;
 in float vDepth;
@@ -638,9 +657,11 @@ void main() {
       : (uSolidOpaquePass == 1 ? mix(24.0, 5.5, obliqueFactor) : mix(22.0, 4.5, obliqueFactor));
     if (stretchSlopeAll > stripeLimit) discard;
   } else if (uDebugCoverage == 0 && uOpaqueLayer == 0 && effMidObliqueF > 0.02) {
-    float midSlopeLimit = uVideoBgRemoved == 1
-      ? mix(34.0, 14.0, effMidObliqueF)
-      : mix(22.0, 11.5, effMidObliqueF);
+    // Keep L1_solid (uSolidOpaquePass == 1) free of jagged sawtooth cheek/jawline bites at 15..55 deg 6DoF room
+    // viewpoints by discarding ONLY extreme catastrophic cliffs; smooth geometry + tangent-bounded relief handles normal steps!
+    float midSlopeLimit = uSolidOpaquePass == 1
+      ? (uVideoBgRemoved == 1 ? mix(68.0, 34.0, effMidObliqueF) : mix(54.0, 26.0, effMidObliqueF))
+      : (uVideoBgRemoved == 1 ? mix(40.0, 18.0, effMidObliqueF) : mix(28.0, 14.0, effMidObliqueF));
     if (stretchSlopeAll > midSlopeLimit) discard;
   }
 
@@ -653,6 +674,10 @@ void main() {
     fFr = fRawFr * fRawFr * (3.0 - 2.0 * fRawFr);
     if (fFr <= 0.003) discard;
   }
+  float bustBotAlpha = (uDebugCoverage == 0 && uVideoBgRemoved == 1 && uBustBottomFade > 0.5 && uVr180Mode == 0)
+    ? smoothstep(0.004, 0.085, vUv.y)
+    : 1.0;
+  if (bustBotAlpha <= 0.003) discard;
 
   float a = 1.0;
   vec2 fringeTang = vec2(0.0);
@@ -663,9 +688,9 @@ void main() {
     vec2 alphaUv = mapRectInset(vUv, uAlphaRect);
     float aRaw = texture(uTexture, alphaUv).r;
     // FAST EARLY-OUT FOR SOLID PASS (l1SolidMesh): skips 100% of 8/10-tap AA texture fetches on background & solid core!
-    // Never write L1 depth where frustum-edge feathering makes L1 semi-transparent (prevents punching holes through L0!).
+    // Never write L1 depth where frustum-edge feathering or bust bottom-crop dissolve makes L1 semi-transparent!
     if (uSolidOpaquePass == 1) {
-      if (aRaw < uAlphaCutoff || fFr < 0.965) discard;
+      if (aRaw < uAlphaCutoff || fFr < 0.965 || bustBotAlpha < 0.965) discard;
       a = 1.0;
     } else {
       // Evaluate screen-space derivatives BEFORE any conditional branch or discard (uniform 2x2 quad lanes on mobile GPUs!)
@@ -780,8 +805,8 @@ void main() {
       if (a < uAlphaCutoff) discard;
       // Partition strictly on raw pre-AA alpha aRaw (exact complement of l1SolidMesh aRaw < uAlphaCutoff)
       // so AA smoothing near 0.965 NEVER discards a silhouette pixel in BOTH passes -> zero 1px jagged edge notches!
-      if (uDebugCoverage == 0 && aRaw >= uAlphaMax && fFr >= 0.965) discard;
-      a *= fFr;
+      if (uDebugCoverage == 0 && aRaw >= uAlphaMax && fFr >= 0.965 && bustBotAlpha >= 0.965) discard;
+      a *= fFr * bustBotAlpha;
     }
   }
 

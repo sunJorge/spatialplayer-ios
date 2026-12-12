@@ -251,6 +251,7 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       uClipHarmonyTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
       uClipHarmonyParams: { value: new THREE.Vector4(1.0, 0.0, 1.0, 0.0) },
       uVideoBgRemoved: { value: 0 },
+      uBustBottomFade: { value: 0.0 },
     });
 
     for (let li = 0; li < NUM_LAYERS; li++) {
@@ -597,6 +598,17 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     }
     this._syncL1TwoPassState();
     return this._bgRemoved;
+  }
+
+  setBustBottomFade(enabled) {
+    const next = Boolean(enabled);
+    this._bustBottomFade = next;
+    for (const mat of this._allMaterials()) {
+      if (mat.uniforms?.uBustBottomFade) {
+        mat.uniforms.uBustBottomFade.value = next ? 1.0 : 0.0;
+      }
+    }
+    return next;
   }
 
   setLayerVisible(idx, visible) {

@@ -1978,17 +1978,21 @@ uniform float uRectness;
 out vec4 outColor;
 void main() {
   vec2 d = (vUv - vec2(0.5)) * 2.0;
-  float rCircle = length(d);
   float rect = clamp(uRectness, 0.0, 0.90);
-  // Rounded-box SDF maps furniture legs/corners cleanly into grounded umbra + soft penumbra
-  vec2 q = abs(d) - vec2(0.44);
-  float sdBox = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 0.32;
-  float rBox = clamp(sdBox + 0.76, 0.0, 1.5);
-  float r = mix(rCircle, rBox, rect);
-  float r2 = r * r;
-  if (r >= 1.0) discard;
-  float umbra = exp(-r2 * mix(3.1, 2.35, rect));
-  float a = uStrength * umbra * (1.0 - smoothstep(0.56, 1.0, r));
+  float boxT = smoothstep(0.0, 0.70, rect);
+  // Pure rounded-box SDF (cornerR smoothly interpolates from circle 0.76 -> grounded furniture footprint 0.22):
+  // Never discards furniture corners/legs at (±0.80, ±0.80), casting solid contact AO right under all 4 legs!
+  vec2 halfBox = mix(vec2(0.76), vec2(0.84), boxT);
+  float cornerR = mix(0.76, 0.22, boxT);
+  vec2 q = abs(d) - (halfBox - vec2(cornerR));
+  float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - cornerR;
+  float penumbra = mix(0.24, 0.16, boxT);
+  if (sd >= penumbra) discard;
+  float tOut = clamp(sd / max(penumbra, 1e-4), 0.0, 1.0);
+  float edgeFade = 1.0 - tOut * tOut * (3.0 - 2.0 * tOut);
+  float r2 = dot(d, d);
+  float coreW = mix(exp(-r2 * 2.8), mix(1.0, 0.76, clamp((sd + 0.55) / 0.55, 0.0, 1.0)), boxT);
+  float a = uStrength * coreW * edgeFade;
   if (a < 0.004) discard;
   outColor = vec4(0.025, 0.025, 0.035, a);
 }
@@ -3434,6 +3438,11 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._activeMeshEntries = [];
     this._sm3dGeomCache = new Map(); // meshUrl -> { geom, parsed, ready, failed, promise }
     this._sm3dTexCache = new Map();  // texUrl  -> { tex, ready, failed, callbacks }
+    const rb = opts.resourceBudget || null;
+    this._maxCachedRoomPanos = Math.max(1, Number(rb?.maxCachedRoomPanos) || 1);
+    this._maxCachedMeshRooms = Math.max(1, Number(rb?.maxCachedMeshRooms) || 1);
+    this._cachedMeshRoomOrder = [];
+    this._cachedMeshUrlsByRoom = new Map();
     this._immersiveTheater = false;
     this._externalGpuManaged = false;
     this._disposed = false;
@@ -3907,12 +3916,60 @@ export class VisionSpatialEnvironment extends THREE.Group {
     );
   }
 
+  _evictRoomMeshCachesToBudget(keepEnvId) {
+    const keep = String(keepEnvId || '');
+    if (keep) {
+      this._cachedMeshRoomOrder = this._cachedMeshRoomOrder.filter((id) => id !== keep);
+      this._cachedMeshRoomOrder.push(keep);
+    }
+    const activeUrls = new Set();
+    for (const id of this._cachedMeshRoomOrder.slice(-this._maxCachedMeshRooms)) {
+      const urls = this._cachedMeshUrlsByRoom.get(id);
+      if (urls) {
+        for (const u of urls) activeUrls.add(u);
+      }
+    }
+    while (this._cachedMeshRoomOrder.length > this._maxCachedMeshRooms) {
+      const evictEnv = this._cachedMeshRoomOrder.shift();
+      if (!evictEnv || evictEnv === keep) continue;
+      const urls = this._cachedMeshUrlsByRoom.get(evictEnv);
+      this._cachedMeshUrlsByRoom.delete(evictEnv);
+      if (!urls) continue;
+      for (const u of urls) {
+        if (activeUrls.has(u)) continue;
+        const texEntry = this._sm3dTexCache.get(u);
+        if (texEntry) {
+          if (texEntry.tex && typeof texEntry.tex.dispose === 'function') {
+            try { texEntry.tex.dispose(); } catch (_) {}
+          }
+          this._sm3dTexCache.delete(u);
+        }
+        const geomEntry = this._sm3dGeomCache.get(u);
+        if (geomEntry) {
+          if (geomEntry.geom && typeof geomEntry.geom.dispose === 'function') {
+            try { geomEntry.geom.dispose(); } catch (_) {}
+          }
+          this._sm3dGeomCache.delete(u);
+        }
+      }
+    }
+  }
+
   _syncRoomMeshes(envId, entry) {
     this._clearActiveRoomMeshes();
     if (!entry || !Array.isArray(entry.meshes) || entry.meshes.length === 0) {
       this._roomMeshesGroup.visible = false;
       return;
     }
+    const roomUrls = new Set();
+    for (const spec of entry.meshes) {
+      if (spec.meshUrl) roomUrls.add(spec.meshUrl);
+      if (spec.textureUrl) roomUrls.add(spec.textureUrl);
+      if (spec.normalUrl) roomUrls.add(spec.normalUrl);
+      if (spec.ormUrl) roomUrls.add(spec.ormUrl);
+    }
+    this._cachedMeshUrlsByRoom.set(envId, roomUrls);
+    this._evictRoomMeshCachesToBudget(envId);
     this._roomMeshesGroup.visible = !this._immersiveTheater;
     const exposure = Number.isFinite(entry.exposure) ? entry.exposure : 0.98;
     // Manifest-driven physical PBR key lighting (R1 generic — no hardcoded room switches!)
@@ -4303,6 +4360,16 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
     const entry = { tex: null, ready: false };
     this._panoCache.set(cacheKey, entry);
+    // Enforce software resource budget (`maxCachedRoomPanos`) LRU eviction in WebGL2 too
+    while (this._panoCache.size > this._maxCachedRoomPanos) {
+      const oldestKey = this._panoCache.keys().next().value;
+      if (!oldestKey || oldestKey === cacheKey) break;
+      const oldEntry = this._panoCache.get(oldestKey);
+      this._panoCache.delete(oldestKey);
+      if (oldEntry?.tex && typeof oldEntry.tex.dispose === 'function') {
+        try { oldEntry.tex.dispose(); } catch (_) {}
+      }
+    }
     this._panoMat.uniforms.uTexReady.value = 0;
 
     this._panoLoader.load(

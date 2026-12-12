@@ -903,6 +903,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     return
                 }
                 vc.setWebViewTransparentForNativeHdr(true)
+                let cachedLocalMp4 = ProxyMediaRamCache.lookupCachedLocalMp4Url(forUrlString: chosenUrl)
                 let effectiveTime = metalView.configureNativeVideoPortal(
                     clipId: clipId,
                     videoUrl: chosenUrl,
@@ -916,7 +917,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     muted: muted,
                     volume: volume,
                     playbackRate: playbackRate,
-                    videoBgRemoved: videoBgRemoved
+                    videoBgRemoved: videoBgRemoved,
+                    localFileUrl: cachedLocalMp4
                 )
                 call.resolve([
                     "ok": true,
@@ -1938,6 +1940,51 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
         return Entry(data: nil, fileUrl: urls.binUrl, sizeBytes: expectedSize, contentType: contentType)
     }
 
+    static func lookupCachedLocalMp4Url(forUrlString rawUrl: String) -> URL? {
+        guard let url = URL(string: rawUrl),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let pathOnly = comps.percentEncodedPath.isEmpty ? url.path : comps.percentEncodedPath
+        guard pathOnly.lowercased().hasSuffix(".mp4") else { return nil }
+        let targetWithQuery = (comps.percentEncodedQuery?.isEmpty == false)
+            ? "\(pathOnly)?\(comps.percentEncodedQuery!)"
+            : pathOnly
+        let origin: String
+        if let scheme = url.scheme, let host = url.host {
+            let portPart = url.port.map { ":\($0)" } ?? ""
+            origin = "\(scheme.lowercased())://\(host.lowercased())\(portPart)"
+        } else {
+            origin = ""
+        }
+        let diskKey = canonicalDiskKey(origin: origin, normalizedTarget: targetWithQuery)
+        guard let dir = diskCacheDir(), let urls = diskFileUrls(forDiskKey: diskKey) else { return nil }
+        let fm = FileManager.default
+        guard let metaData = try? Data(contentsOf: urls.metaUrl),
+              let metaObj = try? JSONSerialization.jsonObject(with: metaData, options: []) as? [String: Any],
+              let expectedSize = (metaObj["sizeBytes"] as? NSNumber)?.intValue,
+              expectedSize > 4096,
+              expectedSize <= maxDiskEntryBytes,
+              let attrs = try? fm.attributesOfItem(atPath: urls.binUrl.path),
+              let actualSize = (attrs[.size] as? NSNumber)?.intValue,
+              actualSize == expectedSize else {
+            return nil
+        }
+        // Provide an .mp4 zero-byte hardlink alias so AVURLAsset + AVAssetReader recognizes the MP4 container directly
+        let hex = sha256Hex(diskKey)
+        let mp4Alias = dir.appendingPathComponent("\(hex).mp4", isDirectory: false)
+        if let aliasAttrs = try? fm.attributesOfItem(atPath: mp4Alias.path),
+           let aliasSize = (aliasAttrs[.size] as? NSNumber)?.intValue,
+           aliasSize == expectedSize {
+            return mp4Alias
+        }
+        try? fm.removeItem(at: mp4Alias)
+        if (try? fm.linkItem(at: urls.binUrl, to: mp4Alias)) != nil {
+            return mp4Alias
+        }
+        return nil
+    }
+
     func hasCached(key: String, diskKey: String? = nil) -> Bool {
         lock.lock()
         let inRam = (entries[key] != nil)
@@ -2118,7 +2165,9 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
 
         for (stem, mSize) in metaSizes where binSizes[stem] == nil {
             let metaUrl = dir.appendingPathComponent("\(stem).meta", isDirectory: false)
+            let mp4Url = dir.appendingPathComponent("\(stem).mp4", isDirectory: false)
             try? fm.removeItem(at: metaUrl)
+            try? fm.removeItem(at: mp4Url)
             totalBytes = max(0, totalBytes - mSize)
         }
 
@@ -2134,8 +2183,10 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
             if totalBytes <= targetBytes { break }
             let binUrl = dir.appendingPathComponent("\(stem).bin", isDirectory: false)
             let metaUrl = dir.appendingPathComponent("\(stem).meta", isDirectory: false)
+            let mp4Url = dir.appendingPathComponent("\(stem).mp4", isDirectory: false)
             try? fm.removeItem(at: binUrl)
             try? fm.removeItem(at: metaUrl)
+            try? fm.removeItem(at: mp4Url)
             totalBytes = max(0, totalBytes - (binSizes[stem] ?? 0) - (metaSizes[stem] ?? 0))
         }
     }

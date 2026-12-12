@@ -1946,7 +1946,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     float zNearTmp = clamp(invDepthScale / max(invNear, 1e-4f), 0.08f, maxDepth);
                     float bleedDz = max(0.0f, zCurTmp - zNearTmp);
                     float fringeBias = 1.0f - smoothstep(0.25f, 0.88f, aC);
-                    float edgeGate = max(max(edgeProx, fringeBias), smoothstep(0.014f, 0.032f, dSlope));
+                    // Restrict max-dilation pull strictly to silhouette/fringe regions so interior face cliffs
+                    // never form hard 2-ring dilation ledges that punch sawtooth holes at oblique 6DoF room views!
+                    float silWeight = max(edgeProx, fringeBias);
+                    float edgeGate = max(silWeight, smoothstep(0.014f, 0.032f, dSlope) * smoothstep(0.02f, 0.25f, silWeight));
                     float pullW = edgeGate * smoothstep(zFgRef * 0.018f, zFgRef * 0.09f, bleedDz);
                     invD = mix(invD, invNear, pullW);
                 } else {
@@ -1955,6 +1958,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         invD = mix(invD, invFgFloor, smoothstep(0.5f, 0.95f, edgeProx));
                     }
                 }
+            }
+            // Mid-oblique (>15 deg) local 5-tap inverse-depth cliff softener for solid L1 interior transitions:
+            // Spreads sharp internal depth steps (cheek-to-hair, mug-to-torso) cleanly across 2-3 grid cells so
+            // triangles stay smooth & smear-free at 32 deg room views without punching sawtooth holes in solid faces!
+            float absCosPre = clamp(u.obliqueParams.x, 0.05f, 1.0f);
+            float oblSoftW = max(1.0f - smoothstep(0.30f, 0.94f, absCosPre), 1.0f - smoothstep(0.65f, 0.965f, absCosPre));
+            if (oblSoftW > 0.01f && dSlope > 0.003f && edgeProx < 0.25f) {
+                float2 duvS = float2(0.010f, 0.010f);
+                float sL = decodeInverseDepthFast3Gl(yTex, uv + float2(-duvS.x, 0.0f), u.depthRect, decode12, is10Bit, isFullRange);
+                float sR = decodeInverseDepthFast3Gl(yTex, uv + float2( duvS.x, 0.0f), u.depthRect, decode12, is10Bit, isFullRange);
+                float sD = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f, -duvS.y), u.depthRect, decode12, is10Bit, isFullRange);
+                float sU = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f,  duvS.y), u.depthRect, decode12, is10Bit, isFullRange);
+                float invDLocAvg = (invD + sL + sR + sD + sU) * 0.2f;
+                float softAmt = smoothstep(0.003f, 0.015f, dSlope) * 0.72f * oblSoftW * (1.0f - smoothstep(0.08f, 0.25f, edgeProx));
+                invD = mix(invD, invDLocAvg, clamp(softAmt, 0.0f, 0.75f));
             }
         }
         float zRaw = clamp(invDepthScale / invD, 0.08f, maxDepth);
@@ -2394,6 +2412,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
+        float bustBotAlpha = (videoBgRemoved && u.obliqueParams.z > 0.5f)
+            ? smoothstep(0.004f, 0.085f, uv01.y)
+            : 1.0f;
+        if (bustBotAlpha <= 0.003f) {
+            discard_fragment();
+        }
+
         float alpha = 1.0f;
         float2 fringeTang = float2(0.0f);
         float fringeRgbAaW = 0.0f;
@@ -2401,16 +2426,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float inwardDecontamW = 0.0f;
         if (layerPass == 1) {
             // L1_solid pass: alpha >= 0.965 writes depth FIRST so protruding face/hand occludes far regions
-            if (aRaw < 0.965f || fFr < 0.965f) {
+            if (aRaw < 0.965f || fFr < 0.965f || bustBotAlpha < 0.965f) {
                 discard_fragment();
             }
             float midOblW = 1.0f - smoothstep(0.32f, 0.94f, absCos);
             float effMidOblW = max(midOblW, 1.0f - smoothstep(0.65f, 0.965f, absCos));
             if (effMidOblW > 0.02f) {
-                // Mid-oblique (15 deg+) scale-invariant world-slope L1 depth-cliff discard:
-                // Paired with tangent-bounded `internalReliefAtten`, kills extreme 1-cell cliff ribbons while keeping
-                // smooth cheek/jawline contours 100% free of jagged discrete triangle bites!
-                float slopeLim = videoBgRemoved ? mix(34.0f, 14.0f, effMidOblW) : mix(22.0f, 11.5f, effMidOblW);
+                // Mid-oblique (15 deg+) scale-invariant world-slope L1 depth-cliff guard:
+                // Paired with tangent-bounded `internalReliefAtten` + local 5-tap vertex cliff softener, discards ONLY
+                // catastrophic spike triangles while keeping solid cheek/jawline contours 100% free of sawtooth bites!
+                float slopeLim = videoBgRemoved ? mix(68.0f, 34.0f, effMidOblW) : mix(54.0f, 26.0f, effMidOblW);
                 if (stretchSlope > slopeLim) {
                     discard_fragment();
                 }
@@ -2512,10 +2537,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
             float minKeepA = videoBgRemoved ? 0.020f : 0.012f;
-            if (a <= minKeepA || (aRaw >= 0.965f && fFr >= 0.965f)) {
+            if (a <= minKeepA || (aRaw >= 0.965f && fFr >= 0.965f && bustBotAlpha >= 0.965f)) {
                 discard_fragment();
             }
-            alpha = a * fFr;
+            alpha = a * fFr * bustBotAlpha;
         }
 
         float2 rMinGl = u.rgbRect.xy + halfPx;
@@ -3875,14 +3900,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float2 p = in.uv * 2.0f - 1.0f;
         float rCircle = length(p);
         float rect = clamp(u.params1.x, 0.0f, 0.90f);
-        float rBox = clamp(sdRoundedBox(p, float2(0.76f), 0.32f) + 0.76f, 0.0f, 1.5f);
-        float r = mix(rCircle, rBox, rect);
-        if (r >= 1.0f) {
+        float boxT = smoothstep(0.0f, 0.70f, rect);
+        // Pure rounded-box SDF (cornerR interpolates smoothly from circle 0.76 -> grounded furniture footprint 0.22):
+        // Never discards furniture corners/legs at (+-0.80, +-0.80), casting crisp contact AO under all 4 legs!
+        float2 halfBox = mix(float2(0.76f), float2(0.84f), boxT);
+        float cornerR = mix(0.76f, 0.22f, boxT);
+        float sd = sdRoundedBox(p, halfBox, cornerR);
+        float penumbra = mix(0.24f, 0.16f, boxT);
+        if (sd >= penumbra) {
             discard_fragment();
         }
-        float r2 = r * r;
-        float edgeFade = 1.0f - smoothstep(0.58f, 1.0f, r);
-        float shadowA = exp(-r2 * mix(3.4f, 2.35f, rect)) * edgeFade * clamp(u.params0.x, 0.0f, 0.72f);
+        float tOut = clamp(sd / max(penumbra, 1e-4f), 0.0f, 1.0f);
+        float edgeFade = 1.0f - tOut * tOut * (3.0f - 2.0f * tOut);
+        float r2 = dot(p, p);
+        float coreW = mix(exp(-r2 * 2.8f), mix(1.0f, 0.76f, clamp((sd + 0.55f) / 0.55f, 0.0f, 1.0f)), boxT);
+        float shadowA = coreW * edgeFade * clamp(u.params0.x, 0.0f, 0.75f);
         float ringAmt = 0.0f;
         if (u.params0.y > 0.001f) {
             float rd = (rCircle - 0.62f) / 0.055f;
@@ -4268,10 +4300,19 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
-    // MARK: - AVPlayer & Synchronization State
+    // MARK: - AVPlayer & Bounded Hardware Video Decoder State
 
     private var player: AVPlayer?
     private var videoOutput: AVPlayerItemVideoOutput?
+    private var boundedDecoder: BoundedLocalVideoDecoder?
+    private var videoStagingTask: URLSessionDownloadTask?
+    private var videoStagingFallbackTimer: DispatchWorkItem?
+    private var playerSetupToken: UInt64 = 0
+    private var pendingVideoSeekSec: Double = 0.0
+    private var pendingVideoPlaying: Bool = true
+    private var pendingVideoMuted: Bool = false
+    private var pendingVideoVolume: Float = 1.0
+    private var pendingVideoLocalUrl: URL? = nil
     private var endObserver: NSObjectProtocol?
     private var displayLink: CADisplayLink?
     private var currentVideoUrl: String = ""
@@ -5436,8 +5477,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         stop3dgs(keepVideoActive: true)
         renderMode = .videoPortal
         self.isHlgStream = isHlg
-        if let urlStr = url, !urlStr.isEmpty, urlStr != currentVideoUrl {
-            setupPlayer(urlString: urlStr, seekSec: currentTimeSec, playing: playing, muted: muted, volume: volume)
+        let needsReopen = (boundedDecoder == nil && player == nil && videoStagingTask == nil)
+        if let urlStr = url, !urlStr.isEmpty, (urlStr != currentVideoUrl || needsReopen) {
+            setupPlayer(urlString: urlStr, localFileUrl: nil, seekSec: currentTimeSec, playing: playing, muted: muted, volume: volume)
+        } else if let bd = boundedDecoder {
+            bd.setMuted(muted)
+            bd.setVolume(volume)
+            bd.setPlaybackRate(desiredPlaybackRate)
+            bd.setPlaying(playing)
         } else if let p = player {
             p.currentItem?.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
             p.isMuted = muted
@@ -5463,6 +5510,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func teardownCurrentPlayer() {
+        playerSetupToken &+= 1
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -5479,6 +5527,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         player = nil
         videoOutput = nil
+        videoStagingTask?.cancel()
+        videoStagingTask = nil
+        videoStagingFallbackTimer?.cancel()
+        videoStagingFallbackTimer = nil
+        if let bd = boundedDecoder {
+            bd.stop()
+            boundedDecoder = nil
+        }
         releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
     }
 
@@ -5495,9 +5551,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
               sortShared.hasBuffers() else {
             return nil
         }
-        player?.pause()
-        player?.currentItem?.preferredForwardBufferDuration = 0.04
-        releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
+        let resumeSec = currentPlaybackTimeSec()
+        if resumeSec > 0.01 {
+            pendingVideoSeekSec = resumeSec
+        }
+        teardownCurrentPlayer()
         activeSplatPlacementMode = placementMode
         activeSplatEnvId = envId
         splatFrameRendered = false
@@ -5622,9 +5680,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             )))
                             return
                         }
-                        self.player?.pause()
-                        self.player?.currentItem?.preferredForwardBufferDuration = 0.04
-                        self.releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
+                        let resumeSec = self.currentPlaybackTimeSec()
+                        if resumeSec > 0.01 {
+                            self.pendingVideoSeekSec = resumeSec
+                        }
+                        self.teardownCurrentPlayer()
                         self.splatBuffer = sBuf
                         self.splatCount = unpacked.numPoints
                         self.splatSceneHi = unpacked.sceneHi
@@ -5726,6 +5786,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let r = playbackRate, r.isFinite {
             desiredPlaybackRate = clampedPlaybackRate(r)
         }
+        if let m = muted { pendingVideoMuted = m }
+        if let v = volume { pendingVideoVolume = v }
+        if let s = seekSec, s.isFinite && s >= 0 { pendingVideoSeekSec = s }
+        if let pl = playing { pendingVideoPlaying = pl }
+
+        if let bd = boundedDecoder {
+            if let m = muted { bd.setMuted(m) }
+            if let v = volume { bd.setVolume(v) }
+            if playbackRate != nil { bd.setPlaybackRate(desiredPlaybackRate) }
+            if let s = seekSec, s.isFinite && s >= 0 {
+                bd.seek(to: s)
+            }
+            if let pl = playing {
+                bd.setPlaying(pl)
+            }
+            return
+        }
         guard let p = player else { return }
         if let m = muted { p.isMuted = m }
         if let v = volume { p.volume = v }
@@ -5754,13 +5831,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     public func currentPlaybackTimeSec() -> Double {
-        guard let p = player else { return 0.0 }
+        if let bd = boundedDecoder {
+            return bd.currentTimeSec()
+        }
+        guard let p = player else { return max(0.0, pendingVideoSeekSec) }
         let s = CMTimeGetSeconds(p.currentTime())
         return s.isFinite ? max(0.0, s) : 0.0
     }
 
     public func isPlayerFailed() -> Bool {
+        if let bd = boundedDecoder {
+            return bd.hasFailed()
+        }
         return player?.currentItem?.status == .failed
+    }
+
+    public func activeVideoDecoderKind() -> String {
+        if boundedDecoder != nil { return "bounded_asset_reader" }
+        if player != nil { return "avplayer_fallback" }
+        if videoStagingTask != nil { return "staging_local" }
+        return "none"
     }
 
     public func hasVideoFrame() -> Bool {
@@ -5812,6 +5902,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     public func currentDurationSec() -> Double {
+        if let bd = boundedDecoder {
+            return bd.durationSec
+        }
         guard let item = player?.currentItem else { return 0.0 }
         let d = CMTimeGetSeconds(item.duration)
         return (d.isFinite && d > 0) ? d : 0.0
@@ -5823,6 +5916,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         case .splat3dgs: return (splatBuffer != nil && splatCount > 0) ? 4 : 1
         case .videoPortal:
             if lastPixelBuffer != nil { return 4 }
+            if let bd = boundedDecoder, bd.isReady() { return 3 }
             if player?.currentItem?.status == .readyToPlay { return 3 }
             return 1
         }
@@ -5908,7 +6002,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         muted: Bool = false,
         volume: Float = 1.0,
         playbackRate: Float? = nil,
-        videoBgRemoved: Bool? = nil
+        videoBgRemoved: Bool? = nil,
+        localFileUrl: URL? = nil
     ) -> Double {
         guard isMetalReady else { return 0.0 }
         stateLock.lock()
@@ -5957,9 +6052,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let clampedSec = (currentTimeSec.isFinite && currentTimeSec >= 0.0) ? currentTimeSec : 0.0
         let clampedVol = volume.isFinite ? min(max(volume, 0.0), 1.0) : 1.0
         let effectiveTime: Double
-        if !videoUrl.isEmpty && videoUrl != currentVideoUrl {
-            setupPlayer(urlString: videoUrl, seekSec: clampedSec, playing: playing, muted: muted, volume: clampedVol)
+        let needsReopen = (boundedDecoder == nil && player == nil && videoStagingTask == nil)
+        if !videoUrl.isEmpty && (videoUrl != currentVideoUrl || needsReopen) {
+            setupPlayer(
+                urlString: videoUrl,
+                localFileUrl: localFileUrl,
+                seekSec: clampedSec,
+                playing: playing,
+                muted: muted,
+                volume: clampedVol
+            )
             effectiveTime = clampedSec
+        } else if let bd = boundedDecoder {
+            bd.setMuted(muted)
+            bd.setVolume(clampedVol)
+            bd.setPlaybackRate(desiredPlaybackRate)
+            let curSec = currentPlaybackTimeSec()
+            if abs(curSec - clampedSec) > 0.08 {
+                bd.seek(to: clampedSec)
+                effectiveTime = clampedSec
+            } else {
+                effectiveTime = curSec
+            }
+            bd.setPlaying(playing)
         } else if let p = player {
             p.currentItem?.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
             p.isMuted = muted
@@ -6592,8 +6707,68 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         emitPlayerStateIfNeeded(force: true)
     }
 
-    private func setupPlayer(urlString: String, seekSec: Double, playing: Bool, muted: Bool, volume: Float) {
+    private static func boundedVideoStagingDir() -> URL {
+        return FileManager.default.temporaryDirectory.appendingPathComponent("SpatialBoundedVideo", isDirectory: true)
+    }
+
+    private static func fnv1aHex64(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for b in input.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    private static func stagedBoundedVideoUrl(for urlString: String) -> URL {
+        return boundedVideoStagingDir().appendingPathComponent("\(fnv1aHex64(urlString)).mp4", isDirectory: false)
+    }
+
+    private static func existingStagedBoundedVideoUrl(for urlString: String) -> URL? {
+        let dst = stagedBoundedVideoUrl(for: urlString)
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: dst.path),
+              let sz = (attrs[.size] as? NSNumber)?.int64Value,
+              sz > 4096 else {
+            return nil
+        }
+        try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: dst.path)
+        return dst
+    }
+
+    private static func pruneBoundedVideoStagingDir(keepPath: String, maxFiles: Int = 3) {
+        let dir = boundedVideoStagingDir()
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let sorted = items.sorted { a, b in
+            let ma = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let mb = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return ma > mb
+        }
+        if sorted.count <= maxFiles { return }
+        for u in sorted.dropFirst(maxFiles) {
+            if u.path != keepPath {
+                try? fm.removeItem(at: u)
+            }
+        }
+    }
+
+    private func setupPlayer(
+        urlString: String,
+        localFileUrl: URL? = nil,
+        seekSec: Double,
+        playing: Bool,
+        muted: Bool,
+        volume: Float
+    ) {
         teardownCurrentPlayer()
+        let myToken = playerSetupToken
         var seedHi: Float = 0.95
         var seedMid: Float = 0.22
         var seedProbeLuma: Float = 0.32
@@ -6619,6 +6794,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         guard let url = URL(string: urlString) else { return }
         currentVideoUrl = urlString
+        pendingVideoSeekSec = seekSec
+        pendingVideoPlaying = playing
+        pendingVideoMuted = muted
+        pendingVideoVolume = volume
+        pendingVideoLocalUrl = localFileUrl
 
         // Ensure audio plays cleanly even when iPhone silent switch is toggled
         do {
@@ -6626,6 +6806,118 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             try AVAudioSession.sharedInstance().setActive(true)
         } catch {}
 
+        let requestedPixFmt: OSType = isHlgStream
+            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+
+        // 1. Direct bounded 3-frame hardware VideoToolbox decoder (`BoundedLocalVideoDecoder` via AVAssetReader):
+        //    Eliminates AVPlayerItemVideoOutput's unbounded 35-60 frame (~1.0-1.5 GB) 4K 10-bit IOSurface lookahead
+        //    queue while keeping full hardware 10-bit P010 zero-copy CVMetalTextureCache performance (< 100 MB video RAM)!
+        if let loc = localFileUrl, FileManager.default.fileExists(atPath: loc.path) {
+            if startBoundedDecoder(fileUrl: loc, requestedPixFmt: requestedPixFmt) {
+                return
+            }
+        }
+        if url.isFileURL && FileManager.default.fileExists(atPath: url.path) {
+            if startBoundedDecoder(fileUrl: url, requestedPixFmt: requestedPixFmt) {
+                return
+            }
+        }
+        if let stagedHit = SpatialHdrMetalView.existingStagedBoundedVideoUrl(for: urlString) {
+            if startBoundedDecoder(fileUrl: stagedHit, requestedPixFmt: requestedPixFmt) {
+                return
+            }
+        }
+
+        // 2. Fast local/loopback HTTP staging (<10ms on localhost EvalLoopback / cached ProxyMediaServer):
+        //    Stages to a tiny 3-file LRU temp folder and opens BoundedLocalVideoDecoder directly so AVPlayer's
+        //    1.4 GB IOSurface pool is NEVER even allocated; falls back to AVPlayer if loopback takes > 1.2s (cold WAN).
+        let hostLower = (url.host ?? "").lowercased()
+        if (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") &&
+           (hostLower == "127.0.0.1" || hostLower == "localhost") {
+            let fallbackItem = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      self.playerSetupToken == myToken,
+                      self.renderMode == .videoPortal,
+                      self.boundedDecoder == nil,
+                      self.player == nil else {
+                    return
+                }
+                self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
+            }
+            self.videoStagingFallbackTimer = fallbackItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.20, execute: fallbackItem)
+
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            cfg.urlCache = nil
+            cfg.timeoutIntervalForRequest = 15.0
+            cfg.timeoutIntervalForResource = 60.0
+            let session = URLSession(configuration: cfg)
+            let dstUrl = SpatialHdrMetalView.stagedBoundedVideoUrl(for: urlString)
+            let task = session.downloadTask(with: url) { [weak self] tmpUrl, response, error in
+                defer { session.finishTasksAndInvalidate() }
+                var stagedOkUrl: URL? = nil
+                if error == nil,
+                   let http = response as? HTTPURLResponse,
+                   (200...206).contains(http.statusCode),
+                   let src = tmpUrl {
+                    let fm = FileManager.default
+                    let dir = SpatialHdrMetalView.boundedVideoStagingDir()
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                    if let attrs = try? fm.attributesOfItem(atPath: src.path),
+                       let sz = (attrs[.size] as? NSNumber)?.int64Value,
+                       sz > 4096, sz <= 256 * 1024 * 1024 {
+                        try? fm.removeItem(at: dstUrl)
+                        if (try? fm.moveItem(at: src, to: dstUrl)) != nil {
+                            SpatialHdrMetalView.pruneBoundedVideoStagingDir(keepPath: dstUrl.path, maxFiles: 3)
+                            stagedOkUrl = dstUrl
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    guard let self = self, self.playerSetupToken == myToken else { return }
+                    self.videoStagingTask = nil
+                    self.videoStagingFallbackTimer?.cancel()
+                    self.videoStagingFallbackTimer = nil
+                    guard self.renderMode == .videoPortal else { return }
+                    if let readyFile = stagedOkUrl, self.player == nil {
+                        if self.startBoundedDecoder(fileUrl: readyFile, requestedPixFmt: requestedPixFmt) {
+                            return
+                        }
+                    }
+                    if self.boundedDecoder == nil && self.player == nil {
+                        self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
+                    }
+                }
+            }
+            self.videoStagingTask = task
+            task.resume()
+            return
+        }
+
+        // 3. Direct remote streaming fallback (cold WAN HTTPS without loopback proxy)
+        setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
+    }
+
+    private func startBoundedDecoder(fileUrl: URL, requestedPixFmt: OSType) -> Bool {
+        guard let dec = BoundedLocalVideoDecoder(
+            fileUrl: fileUrl,
+            requestedPixFmt: requestedPixFmt,
+            seekSec: pendingVideoSeekSec,
+            playing: pendingVideoPlaying,
+            muted: pendingVideoMuted,
+            volume: pendingVideoVolume,
+            playbackRate: desiredPlaybackRate,
+            loopPlayback: loopPlayback
+        ) else {
+            return false
+        }
+        self.boundedDecoder = dec
+        return true
+    }
+
+    private func setupAvPlayerFallback(url: URL, requestedPixFmt: OSType) {
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
@@ -6637,22 +6929,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             item.preferredMaximumResolution = CGSize(width: maxW, height: maxH)
         }
 
-        let requestedPixFmt: OSType = isHlgStream
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: Int(requestedPixFmt),
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         let out = AVPlayerItemVideoOutput(pixelBufferAttributes: attrs)
+        out.suppressesPlayerRendering = true
         item.add(out)
         self.videoOutput = out
 
         let p = AVPlayer(playerItem: item)
         p.actionAtItemEnd = .none
         p.automaticallyWaitsToMinimizeStalling = false
-        p.isMuted = muted
-        p.volume = volume
+        p.isMuted = pendingVideoMuted
+        p.volume = pendingVideoVolume
         self.player = p
 
         endObserver = NotificationCenter.default.addObserver(
@@ -6667,11 +6957,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if seekSec > 0.05 {
-            let cm = CMTime(seconds: seekSec, preferredTimescale: 600)
+        if pendingVideoSeekSec > 0.05 {
+            let cm = CMTime(seconds: pendingVideoSeekSec, preferredTimescale: 600)
             p.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
         }
-        if playing {
+        if pendingVideoPlaying {
             applyPlayWithDesiredRate(p)
         }
     }
@@ -6732,7 +7022,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let dur = currentDurationSec()
         let ready = currentReadyStateInt()
         let modeStr = currentRenderModeName()
-        let playingNow = (renderMode == .videoPortal) && ((player?.rate ?? 0) > 0.01)
+        let playingNow: Bool
+        if renderMode != .videoPortal {
+            playingNow = false
+        } else if let bd = boundedDecoder {
+            playingNow = bd.isPlayingNow()
+        } else if let p = player {
+            playingNow = p.rate > 0.01
+        } else {
+            playingNow = (videoStagingTask != nil) && pendingVideoPlaying
+        }
         let failedNow = isPlayerFailed()
         let rateNow = desiredPlaybackRate
         let bgRemNow = v2VideoBgRemoved
@@ -7398,6 +7697,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effW = (winPxWRaw.isFinite && winPxWRaw > 0.0) ? winPxWRaw : max(cropW, 1.0)
         let effH = (winPxHRaw.isFinite && winPxHRaw > 0.0) ? winPxHRaw : max(cropH, 1.0)
         let aspect = min(max(effW / max(effH, 1.0), 0.25), 4.0)
+        // VR Background Removal (`videoBgRemoved == true`) places the subject directly inside the 6DoF room
+        // with NO cinema frame — disable cinema-theater upscaling so cutout subjects match real-world room
+        // furniture scale AND match 3DGS Bullet-Time `scene` mode 1:1 with zero jarring shrink!
+        let effImmersive = immersiveTheater && !videoBgRemoved
 
         let (rawFx, rawFy) = SpatialHdrMetalView.extractRawFocalLengths(spatialMeta: spatialMeta)
         let roomAdj = SpatialHdrMetalView.computeRealRoomScaleAdjust(
@@ -7406,7 +7709,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             fx: rawFx,
             fy: rawFy,
             isRealRoom: isRealRoom,
-            immersiveTheater: immersiveTheater,
+            immersiveTheater: effImmersive,
             winDistOverride: winDistOverride,
             winScaleOverride: winScaleOverride,
             roomFloorY: roomFloorY,
@@ -7419,6 +7722,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let scale: Float
         let longEdgeDeg: Float
         let baseYOffsetM: Float
+        let isRealRoomImmersive = isRealRoom && effImmersive
+        let inRealRoomImmersive = isRealRoomImmersive && winDistOverride == nil && winScaleOverride == nil
 
         if roomAdj.applied {
             winDistM = roomAdj.targetDistM
@@ -7430,7 +7735,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let metaWinDistRaw = SpatialHdrMetalView.numericFloat(vwDict["window_dist_m"]) ?? 0.0
             let rsoWinDistRaw = SpatialHdrMetalView.numericFloat(rsoDict["recommended_window_dist_m"]) ?? 0.0
             let rsoWinDist: Float? = (rsoWinDistRaw.isFinite && rsoWinDistRaw > 0.0) ? min(max(rsoWinDistRaw, 1.05), 2.00) : nil
-            let inRealRoomImmersive = isRealRoom && immersiveTheater && winDistOverride == nil && winScaleOverride == nil
             let baseDist: Float = rsoWinDist ?? ((metaWinDistRaw.isFinite && metaWinDistRaw > 0.0) ? metaWinDistRaw : 1.40)
             let rawDist = winDistOverride ?? (inRealRoomImmersive ? max(baseDist, 1.88) : baseDist)
             winDistM = min(max((rawDist.isFinite && rawDist > 0.0) ? rawDist : 1.40, 0.65), 2.50)
@@ -7447,8 +7751,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let metaLongDegRaw = SpatialHdrMetalView.numericFloat(vwDict["long_edge_deg"])
                 ?? SpatialHdrMetalView.numericFloat(winDict["long_edge_deg"])
             let rawLongDeg: Float
-            if immersiveTheater {
-                if inRealRoomImmersive {
+            if effImmersive {
+                if isRealRoomImmersive {
                     rawLongDeg = (aspect >= 1.2) ? 74.0 : 64.0
                 } else {
                     rawLongDeg = (aspect >= 1.2) ? 62.0 : 52.0
@@ -7473,20 +7777,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let isUprightPlacement = abs(placementPitchDeg) <= 12.0 && abs(placementRollDeg) <= 12.0
         var effWinDistM = winDistM
-        if isIndoorRoom && !immersiveTheater && winDistOverride == nil, let sd = smartDistM, sd.isFinite && sd > 0.65 {
+        if isIndoorRoom && !effImmersive && winDistOverride == nil, let sd = smartDistM, sd.isFinite && sd > 0.65 {
             let maxInside = (frontWallDistM != nil && frontWallDistM! > 0.85) ? (frontWallDistM! - 0.18) : sd
             if effWinDistM > maxInside {
                 effWinDistM = min(max(sd, 0.80), 2.40)
             }
         }
         var effBaseYOffsetM = baseYOffsetM
-        if isRealRoom && !immersiveTheater && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
+        if isRealRoom && !effImmersive && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
             effBaseYOffsetM = min(max(sby, -0.75), 0.35)
         }
 
         let winW: Float
         let winH: Float
-        if isRealRoom && !immersiveTheater {
+        if isRealRoom && !effImmersive {
             // Depth-invariant physical world height (meters) matched to real room architecture & furniture!
             // Moving winDistM / offsetZ farther away obeys true perspective instead of inflating into giants.
             let basePhysH: Float
@@ -7511,13 +7815,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
             winH = min(max(clampedH, 0.32), 2.40)
             winW = winH * aspect
-        } else if !immersiveTheater {
+        } else if !effImmersive {
             // Even outside real rooms, keep physical meters locked to reference distance across depth slider changes
             let longEdgeM = 2.0 * refDistForLock * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
             winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
             winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
         } else {
-            let longEdgeM = 2.0 * effWinDistM * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
+            // Distance-invariant physical meters even in framed immersive mode -> true perspective scaling when pushed far!
+            let immRefDist = (isRealRoom && effImmersive) ? max(refDistForLock, 1.88) : refDistForLock
+            let longEdgeM = 2.0 * immRefDist * tanf(longEdgeDeg * 0.5 * .pi / 180.0) * scale
             winW = aspect >= 1.0 ? longEdgeM : (longEdgeM * aspect)
             winH = aspect >= 1.0 ? (longEdgeM / aspect) : longEdgeM
         }
@@ -8111,9 +8417,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let isCloseOrLandscape = (sceneWinW > sceneWinH * 1.15)
                 || (rawD / max(rawH, rawW) < 0.24)
                 || (zCoreMed > 0.0 && zCoreMed < 0.42)
-            let heightFill: Float = isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84)
-            let widthFill: Float = isCloseOrLandscape ? 0.86 : 0.88
-
             let cx = centroidGl.x
             let cy: Float = (bMinCv != nil && bMaxCv != nil) ? (-0.5 * (bMinCv!.y + bMaxCv!.y)) : centroidGl.y
             let cz = (abs(centroidGl.z) > 1e-4) ? centroidGl.z : -0.53
@@ -8130,23 +8433,19 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 ? min(max(zCore - bMinCv!.z, 0.08), 0.65)
                 : min(max(rawD * 0.42, 0.08), 0.45)
             let maxFrontScale = max(0.45, (sceneWinDistM - 0.24) / frontHalfD)
-            let baseScale = min(
-                (sceneWinH * heightFill) / rawH,
-                min((sceneWinW * widthFill) / rawW, maxFrontScale)
-            )
-            effScale = baseScale * bScale
             splatLocalMat.columns.1.y = -1.0
             splatLocalMat.columns.2.z = -1.0
             splatLocalMat.columns.3 = SIMD4<Float>(-cx, -cy, -cz, 1.0)
+
+            let widthFill: Float = isCloseOrLandscape ? 0.90 : 0.88
+            let wScaleLim = min((sceneWinW * widthFill) / rawW, maxFrontScale)
             let rsoDict3d = v2SpatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
             let framingKind3d = (rsoDict3d["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let isBustOrCloseup3d = (framingKind3d == "portrait_closeup")
-                || (!isPortraitSubject && framingKind3d != "full_body")
-                || isCloseOrLandscape
-            let isUprightScene3d = envSpec.isRoomShellEnv
-                && v2BulletMode == "scene"
-                && abs(v2PlacementPitchDeg) <= 12.0
-                && abs(v2PlacementRollDeg) <= 12.0
+            let isUprightScene3d = envSpec.isRoomShellEnv && v2BulletMode == "scene"
+                && abs(v2PlacementPitchDeg) <= 12.0 && abs(v2PlacementRollDeg) <= 12.0
+            let isBustOrCloseup3d = (framingKind3d == "portrait_closeup") || (!isPortraitSubject && framingKind3d != "full_body") || isCloseOrLandscape
+            let heightFill: Float = (isUprightScene3d && isBustOrCloseup3d) ? 0.90 : (isPortraitSubject ? 0.72 : (isCloseOrLandscape ? 0.80 : 0.84))
+            effScale = min((sceneWinH * heightFill) / rawH, wScaleLim) * bScale
             if isUprightScene3d && !isBustOrCloseup3d {
                 let subHalfH = 0.5 * rawH * effScale
                 baseAnchorY = min(max(effectiveRoomFloorY + subHalfH + 0.06, -0.52), -0.05)
@@ -8383,7 +8682,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         guard (state["mode"] as? String) != "splat3dgs", state["modelMat"] != nil else { return }
 
         var gotNewFrame = false
-        if let out = videoOutput {
+        if let bd = boundedDecoder {
+            if bd.hasFailed() {
+                let failUrlStr = currentVideoUrl
+                bd.stop()
+                boundedDecoder = nil
+                if let fallbackUrl = URL(string: failUrlStr) {
+                    let reqFmt: OSType = isHlgStream
+                        ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+                        : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    setupAvPlayerFallback(url: fallbackUrl, requestedPixFmt: reqFmt)
+                }
+            } else if let frame = bd.popFrame(nowHostSec: CACurrentMediaTime()) {
+                lastPixelBuffer = frame.pb
+                gotNewFrame = frame.isNew
+            }
+        } else if let out = videoOutput {
             let itemTime = out.itemTime(forHostTime: CACurrentMediaTime())
             if out.hasNewPixelBuffer(forItemTime: itemTime),
                let pb = out.copyPixelBuffer(forItemTime: itemTime, itemTimeForDisplay: nil) {
@@ -8566,7 +8880,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effInternalReliefAtten = state["internalReliefAtten"] != nil
             ? internalReliefAtten
             : min(SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta), tanBoundedFb)
-        let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, 0.0, 0.0)
+        let rsoDictObl = v2SpatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
+        let framingKindObl = (rsoDictObl["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let isBustOrCloseupVideo = (framingKindObl == "portrait_closeup")
+            || (framingKindObl != "full_body" && srcW > srcH * 1.15)
+        let bustBottomFadeFlag: Float = (videoBgRemoved && isBustOrCloseupVideo) ? 1.0 : 0.0
+        let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, bustBottomFadeFlag, 0.0)
         let activeManifestEntry = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
@@ -11334,6 +11653,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let hdrActive = isHdrActiveNow()
         let fpsNow = measuredFps
         let modeStr = currentRenderModeName()
+        let videoDecoderKindNow = activeVideoDecoderKind()
         let deltasCopy = frameDeltasMs
         let droppedCopy = droppedFrameCount
         let isNativeV2 = nativeV2Configured
@@ -11382,6 +11702,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "activeBackend": isNativeV2 ? "metal_hdr" : "legacy_metal",
                         "poseState": poseSnap,
                         "renderMode": modeStr,
+                        "videoDecoderKind": videoDecoderKindNow,
                         "maxP3Luma": tuple.maxLuma,
                         "meanShadowLuma": tuple.meanShadowLuma,
                         "physFootprintMb": footprintNowMb,
@@ -13846,5 +14167,518 @@ private enum SpzCodec {
             generateMipmaps: true,
             commandQueue: commandQueue
         )
+    }
+}
+
+// MARK: - Bounded 3-Frame Hardware VideoToolbox Decoder (AVAssetReader Pull-Based Ring)
+//
+// Eliminates AVPlayerItemVideoOutput's unbounded 35-60 frame (~1.0-1.5 GB) 4K 10-bit P010 IOSurface
+// lookahead queue on iOS by pulling hardware-decoded CVPixelBuffers on demand into a strict 3-slot FIFO
+// ring buffer (~74.6 MB max for 4K 10-bit P010, ~37.3 MB for 4K 8-bit, ~13.4 MB for 2304x1296 mobile),
+// paired with a zero-video-track audio-only AVMutableComposition AVPlayer whenever the clip has audio.
+private final class BoundedLocalVideoDecoder: @unchecked Sendable {
+    private struct DecodedFrame {
+        let unwrappedPts: Double
+        let mediaPts: Double
+        let pb: CVPixelBuffer
+    }
+
+    private static let maxRingFrames: Int = 3
+
+    private let asset: AVURLAsset
+    private let videoTrack: AVAssetTrack
+    private let requestedPixFmt: OSType
+    private let loopPlayback: Bool
+    public let durationSec: Double
+
+    private let decodeQueue = DispatchQueue(
+        label: "com.antigravity.spatialplayer.boundeddecode",
+        qos: .userInitiated
+    )
+    private let cond = NSCondition()
+    private var ring: [DecodedFrame] = []
+    private var stopped: Bool = false
+    private var failedFlag: Bool = false
+    private var readyFlag: Bool = false
+    private var playing: Bool
+    private var playbackRate: Float
+    private var clockAnchorMediaSec: Double
+    private var clockAnchorHostSec: Double
+    private var hasPoppedAny: Bool = false
+    private var lastPoppedMediaPts: Double
+    private var pendingSeekSec: Double? = nil
+    private var seekGen: UInt64 = 0
+
+    private var audioPlayer: AVPlayer?
+    private var audioEndObserver: NSObjectProtocol?
+
+    init?(
+        fileUrl: URL,
+        requestedPixFmt: OSType,
+        seekSec: Double,
+        playing: Bool,
+        muted: Bool,
+        volume: Float,
+        playbackRate: Float,
+        loopPlayback: Bool
+    ) {
+        let avAsset = AVURLAsset(url: fileUrl)
+        guard let vTrack = avAsset.tracks(withMediaType: .video).first else {
+            return nil
+        }
+        let rawDur = CMTimeGetSeconds(avAsset.duration)
+        let trackDur = CMTimeGetSeconds(vTrack.timeRange.duration)
+        let effDur: Double
+        if rawDur.isFinite && rawDur > 0.05 {
+            effDur = rawDur
+        } else if trackDur.isFinite && trackDur > 0.05 {
+            effDur = trackDur
+        } else {
+            effDur = 0.0
+        }
+
+        let clampedSeek = (seekSec.isFinite && seekSec > 0.0)
+            ? ((effDur > 0.05) ? min(seekSec, max(0.0, effDur - 0.04)) : seekSec)
+            : 0.0
+        let safeRate = (playbackRate.isFinite && playbackRate > 0.05) ? min(max(playbackRate, 0.25), 2.5) : 1.0
+
+        self.asset = avAsset
+        self.videoTrack = vTrack
+        self.requestedPixFmt = requestedPixFmt
+        self.loopPlayback = loopPlayback
+        self.durationSec = effDur
+        self.playing = playing
+        self.playbackRate = safeRate
+        self.clockAnchorMediaSec = clampedSeek
+        self.clockAnchorHostSec = CACurrentMediaTime()
+        self.lastPoppedMediaPts = clampedSeek
+        self.ring.reserveCapacity(BoundedLocalVideoDecoder.maxRingFrames + 1)
+
+        // Build audio-only AVMutableComposition player (ZERO video track -> 0 bytes of VideoToolbox IOSurface!)
+        if let aTrack = avAsset.tracks(withMediaType: .audio).first {
+            let comp = AVMutableComposition()
+            if let compAudio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                let durTime = avAsset.duration.isValid && avAsset.duration.seconds > 0.05
+                    ? avAsset.duration
+                    : aTrack.timeRange.duration
+                try? compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: durTime), of: aTrack, at: .zero)
+                let aItem = AVPlayerItem(asset: comp)
+                aItem.audioTimePitchAlgorithm = .timeDomain
+                let ap = AVPlayer(playerItem: aItem)
+                ap.actionAtItemEnd = .none
+                ap.automaticallyWaitsToMinimizeStalling = false
+                ap.isMuted = muted
+                ap.volume = volume
+                self.audioPlayer = ap
+                self.audioEndObserver = NotificationCenter.default.addObserver(
+                    forName: .AVPlayerItemDidPlayToEndTime,
+                    object: aItem,
+                    queue: .main
+                ) { [weak self, weak ap] _ in
+                    guard let self = self, self.loopPlayback, let playerRef = ap else { return }
+                    playerRef.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                    if self.isPlayingNow() {
+                        playerRef.rate = self.currentRate()
+                    }
+                }
+                if clampedSeek > 0.05 {
+                    let cm = CMTime(seconds: clampedSeek, preferredTimescale: 600)
+                    ap.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+                if playing {
+                    ap.rate = safeRate
+                }
+            }
+        }
+
+        decodeQueue.async { [weak self] in
+            self?.runDecodeLoop(initialSeekSec: clampedSeek)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func currentRate() -> Float {
+        cond.lock()
+        let r = playbackRate
+        cond.unlock()
+        return r
+    }
+
+    func isPlayingNow() -> Bool {
+        cond.lock()
+        let p = playing && !stopped && !failedFlag
+        cond.unlock()
+        return p
+    }
+
+    func isReady() -> Bool {
+        cond.lock()
+        let r = readyFlag && !stopped
+        cond.unlock()
+        return r
+    }
+
+    func hasFailed() -> Bool {
+        cond.lock()
+        let f = failedFlag
+        cond.unlock()
+        return f
+    }
+
+    private func currentUnwrappedTimeLocked(nowHostSec: Double) -> Double {
+        if playing && hasPoppedAny {
+            return clockAnchorMediaSec + max(0.0, nowHostSec - clockAnchorHostSec) * Double(playbackRate)
+        }
+        return clockAnchorMediaSec
+    }
+
+    func currentTimeSec() -> Double {
+        cond.lock()
+        let unwrapped = currentUnwrappedTimeLocked(nowHostSec: CACurrentMediaTime())
+        let fallbackPts = lastPoppedMediaPts
+        cond.unlock()
+        if durationSec > 0.05 {
+            let m = unwrapped.truncatingRemainder(dividingBy: durationSec)
+            return m.isFinite ? max(0.0, m) : fallbackPts
+        }
+        return max(0.0, fallbackPts)
+    }
+
+    func setPlaying(_ nextPlaying: Bool) {
+        let now = CACurrentMediaTime()
+        let rateToUse: Float
+        cond.lock()
+        if playing != nextPlaying {
+            clockAnchorMediaSec = currentUnwrappedTimeLocked(nowHostSec: now)
+            clockAnchorHostSec = now
+            playing = nextPlaying
+        }
+        rateToUse = playbackRate
+        cond.signal()
+        cond.unlock()
+
+        if let ap = audioPlayer {
+            DispatchQueue.main.async {
+                if nextPlaying {
+                    ap.rate = rateToUse
+                } else {
+                    ap.pause()
+                }
+            }
+        }
+    }
+
+    func setPlaybackRate(_ nextRate: Float) {
+        let safeRate = (nextRate.isFinite && nextRate > 0.05) ? min(max(nextRate, 0.25), 2.5) : 1.0
+        let now = CACurrentMediaTime()
+        let isPlay: Bool
+        cond.lock()
+        clockAnchorMediaSec = currentUnwrappedTimeLocked(nowHostSec: now)
+        clockAnchorHostSec = now
+        playbackRate = safeRate
+        isPlay = playing
+        cond.unlock()
+
+        if let ap = audioPlayer {
+            DispatchQueue.main.async {
+                if isPlay {
+                    ap.rate = safeRate
+                }
+            }
+        }
+    }
+
+    func setMuted(_ muted: Bool) {
+        if let ap = audioPlayer {
+            DispatchQueue.main.async {
+                ap.isMuted = muted
+            }
+        }
+    }
+
+    func setVolume(_ volume: Float) {
+        let clamped = volume.isFinite ? min(max(volume, 0.0), 1.0) : 1.0
+        if let ap = audioPlayer {
+            DispatchQueue.main.async {
+                ap.volume = clamped
+            }
+        }
+    }
+
+    func seek(to targetSec: Double) {
+        let clamped = (targetSec.isFinite && targetSec > 0.0)
+            ? ((durationSec > 0.05) ? min(targetSec, max(0.0, durationSec - 0.04)) : targetSec)
+            : 0.0
+        let now = CACurrentMediaTime()
+        cond.lock()
+        seekGen &+= 1
+        pendingSeekSec = clamped
+        ring.removeAll(keepingCapacity: true)
+        hasPoppedAny = false
+        clockAnchorMediaSec = clamped
+        clockAnchorHostSec = now
+        lastPoppedMediaPts = clamped
+        cond.broadcast()
+        cond.unlock()
+
+        if let ap = audioPlayer {
+            DispatchQueue.main.async {
+                let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+                ap.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+            }
+        }
+    }
+
+    func stop() {
+        cond.lock()
+        if stopped {
+            cond.unlock()
+            return
+        }
+        stopped = true
+        ring.removeAll(keepingCapacity: false)
+        cond.broadcast()
+        cond.unlock()
+
+        let obs = audioEndObserver
+        let ap = audioPlayer
+        audioEndObserver = nil
+        audioPlayer = nil
+        if obs != nil || ap != nil {
+            let cleanup = {
+                if let o = obs {
+                    NotificationCenter.default.removeObserver(o)
+                }
+                if let p = ap {
+                    p.pause()
+                    p.replaceCurrentItem(with: nil)
+                }
+            }
+            if Thread.isMainThread {
+                cleanup()
+            } else {
+                DispatchQueue.main.async(execute: cleanup)
+            }
+        }
+    }
+
+    func popFrame(nowHostSec: Double) -> (pb: CVPixelBuffer, isNew: Bool)? {
+        cond.lock()
+        defer { cond.unlock() }
+        guard !stopped, !ring.isEmpty else { return nil }
+
+        // Deliver frame 0 immediately (even while paused or right after seek!) so there is zero blank wait.
+        if !hasPoppedAny {
+            let first = ring.removeFirst()
+            hasPoppedAny = true
+            clockAnchorMediaSec = first.unwrappedPts
+            clockAnchorHostSec = nowHostSec
+            lastPoppedMediaPts = first.mediaPts
+            cond.signal()
+            return (first.pb, true)
+        }
+
+        guard playing else { return nil }
+
+        var targetUnwrapped = clockAnchorMediaSec + max(0.0, nowHostSec - clockAnchorHostSec) * Double(playbackRate)
+
+        // Gentle audio-clock drift alignment when an audio track is playing
+        if let ap = audioPlayer, ap.rate > 0.01, durationSec > 0.05 {
+            let aSec = CMTimeGetSeconds(ap.currentTime())
+            if aSec.isFinite && aSec >= 0.0 {
+                let loopIdx = floor(targetUnwrapped / durationSec)
+                let expectedMod = targetUnwrapped - loopIdx * durationSec
+                var err = aSec - expectedMod
+                if err > durationSec * 0.5 { err -= durationSec }
+                if err < -durationSec * 0.5 { err += durationSec }
+                if abs(err) > 0.05 && abs(err) < 0.80 {
+                    clockAnchorMediaSec += err * 0.35
+                    targetUnwrapped = clockAnchorMediaSec + max(0.0, nowHostSec - clockAnchorHostSec) * Double(playbackRate)
+                }
+            }
+        }
+
+        var chosen: DecodedFrame? = nil
+        while let head = ring.first, head.unwrappedPts <= targetUnwrapped + 0.004 {
+            chosen = ring.removeFirst()
+        }
+
+        if let f = chosen {
+            lastPoppedMediaPts = f.mediaPts
+            // If host clock jumped far ahead (e.g. app pause/stall), re-anchor cleanly instead of fast-forwarding
+            if targetUnwrapped - f.unwrappedPts > 0.45 {
+                clockAnchorMediaSec = f.unwrappedPts
+                clockAnchorHostSec = nowHostSec
+            }
+            if ring.count < BoundedLocalVideoDecoder.maxRingFrames {
+                cond.signal()
+            }
+            return (f.pb, true)
+        }
+        if ring.count < BoundedLocalVideoDecoder.maxRingFrames {
+            cond.signal()
+        }
+        return nil
+    }
+
+    private func openReader(startSec: Double) -> (AVAssetReader, AVAssetReaderTrackOutput)? {
+        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: Int(requestedPixFmt),
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        let output = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: settings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        if startSec > 0.02 {
+            reader.timeRange = CMTimeRange(
+                start: CMTime(seconds: startSec, preferredTimescale: 600),
+                duration: .positiveInfinity
+            )
+        }
+        guard reader.startReading() else { return nil }
+        return (reader, output)
+    }
+
+    private func runDecodeLoop(initialSeekSec: Double) {
+        var activeReader: AVAssetReader? = nil
+        var activeOutput: AVAssetReaderTrackOutput? = nil
+        var loopBaseSec: Double = 0.0
+        var lastMediaPts: Double = initialSeekSec
+        var mySeekGen: UInt64 = 0
+
+        cond.lock()
+        mySeekGen = seekGen
+        cond.unlock()
+
+        if let pair = openReader(startSec: initialSeekSec) {
+            activeReader = pair.0
+            activeOutput = pair.1
+        } else {
+            cond.lock()
+            failedFlag = true
+            cond.broadcast()
+            cond.unlock()
+            return
+        }
+
+        defer {
+            activeReader?.cancelReading()
+        }
+
+        while true {
+            var needReopenAtSec: Double? = nil
+            cond.lock()
+            while !stopped && pendingSeekSec == nil && ring.count >= BoundedLocalVideoDecoder.maxRingFrames {
+                cond.wait()
+            }
+            if stopped {
+                cond.unlock()
+                return
+            }
+            if let reqSeek = pendingSeekSec {
+                pendingSeekSec = nil
+                mySeekGen = seekGen
+                needReopenAtSec = reqSeek
+            }
+            cond.unlock()
+
+            if let seekStart = needReopenAtSec {
+                activeReader?.cancelReading()
+                activeReader = nil
+                activeOutput = nil
+                loopBaseSec = 0.0
+                lastMediaPts = seekStart
+                if let pair = openReader(startSec: seekStart) {
+                    activeReader = pair.0
+                    activeOutput = pair.1
+                } else {
+                    cond.lock()
+                    failedFlag = true
+                    cond.broadcast()
+                    cond.unlock()
+                    return
+                }
+            }
+
+            guard let reader = activeReader, let output = activeOutput else {
+                return
+            }
+
+            var gotSample = false
+            var decodedFrame: DecodedFrame? = nil
+            autoreleasepool {
+                if let sbuf = output.copyNextSampleBuffer() {
+                    gotSample = true
+                    let rawPts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sbuf))
+                    if let imgBuf = CMSampleBufferGetImageBuffer(sbuf) {
+                        let mPts = rawPts.isFinite ? max(0.0, rawPts) : lastMediaPts
+                        lastMediaPts = mPts
+                        decodedFrame = DecodedFrame(
+                            unwrappedPts: loopBaseSec + mPts,
+                            mediaPts: mPts,
+                            pb: imgBuf
+                        )
+                    }
+                }
+            }
+
+            if let frame = decodedFrame {
+                cond.lock()
+                if !stopped && pendingSeekSec == nil && mySeekGen == seekGen {
+                    ring.append(frame)
+                    readyFlag = true
+                }
+                cond.unlock()
+                continue
+            }
+
+            if gotSample {
+                // Sample had no image buffer (e.g. metadata frame) -> keep reading
+                continue
+            }
+
+            // EOF or reader failure
+            let st = reader.status
+            reader.cancelReading()
+            activeReader = nil
+            activeOutput = nil
+
+            if st == .failed {
+                cond.lock()
+                if !stopped {
+                    failedFlag = true
+                }
+                cond.broadcast()
+                cond.unlock()
+                return
+            }
+
+            if loopPlayback {
+                let step = (durationSec > 0.05) ? durationSec : max(lastMediaPts + 0.033, 0.10)
+                loopBaseSec += step
+                lastMediaPts = 0.0
+                if let pair = openReader(startSec: 0.0) {
+                    activeReader = pair.0
+                    activeOutput = pair.1
+                } else {
+                    cond.lock()
+                    failedFlag = true
+                    cond.broadcast()
+                    cond.unlock()
+                    return
+                }
+            } else {
+                cond.lock()
+                while !stopped && pendingSeekSec == nil {
+                    cond.wait()
+                }
+                cond.unlock()
+            }
+        }
     }
 }

@@ -1,6 +1,7 @@
 import { normalizeMetadata, clampPhysPose, computeCandB2Pose, resolveCooptOpticsDefaults, computeSmartClipSceneMatch } from './poseEnvelope.js';
 import { VisionWindowRenderer } from './visionWindowRenderer.js';
 import { isFlagshipNative3dgsTier } from './bulletTime3dgs.js';
+import { getResourceBudgetForTier } from './deviceTier.js';
 import { bindMicro6dofControls } from './micro6dofControls.js';
 import {
   SPATIAL_ENV_CATALOG,
@@ -3733,7 +3734,7 @@ async function configureNativePlayerV2({
   const encClipId = encodeURIComponent(state.clipId || '');
   const primaryFileName = meta.video_file || 'spatial_micro6dof.mp4';
   const mobileFileName = meta.mobile_video_file || meta.media?.mobile_60fps || 'spatial_micro6dof_mobile.mp4';
-  const preferMobile = Boolean(state.usingMobileStream || (meta.mobile_video_url && shouldUseMobile60fpsStream()));
+  const preferMobile = Boolean(state.usingMobileStream || (meta.mobile_video_url && shouldUseMobile60fpsStream(meta)));
   const primaryRemoteUrl = apiUrl(meta.video_url || `/spatial_library/${encClipId}/${encodeURIComponent(primaryFileName)}`);
   const mobileRemoteUrl = meta.mobile_video_url ? apiUrl(meta.mobile_video_url) : '';
   const hdrRemoteUrl = meta.hdr_video_url ? apiUrl(meta.hdr_video_url) : '';
@@ -6238,11 +6239,31 @@ function cycleBulletMoment() {
   }
 }
 
-function shouldUseMobile60fpsStream() {
+function shouldUseMobile60fpsStream(clipMeta = state.meta) {
   if (state.qualityPreference === 'mobile') return true;
   if (state.qualityPreference === 'hd') return false;
   if (qs.get('mobileVideo') === '1') return true;
   if (qs.get('mobileVideo') === '0') return false;
+  if (renderer?.deviceTier?.preferMobileVideo) {
+    return true;
+  }
+  // Enforce software RAM-class decode budget (`maxDecodeLongSide`, e.g. 2560 on <6GB ios_standard):
+  // Apple AVPlayerItem.preferredMaximumResolution is HLS-only (no-op on progressive MP4s), so actually select
+  // the 2304x1296 mobile rendition when the 4K stream exceeds the tier's software decode ceiling!
+  const effectiveTierId = state.nativeCapabilities?.deviceTier || renderer?.deviceTier?.id || '';
+  const budget = (effectiveTierId ? getResourceBudgetForTier(effectiveTierId) : null)
+    || renderer?.deviceTier?.resourceBudget
+    || null;
+  if (budget && Number.isFinite(budget.maxDecodeLongSide) && budget.maxDecodeLongSide < 3840) {
+    const srcMeta = clipMeta && typeof clipMeta === 'object' ? clipMeta : null;
+    const hasMobileUrl = Boolean(srcMeta?.mobile_video_url || srcMeta?.mobile_video_file || srcMeta?.media?.mobile_60fps);
+    const primW = Number(srcMeta?.video_width || srcMeta?.media?.width || srcMeta?.hdr?.width || 0);
+    const primH = Number(srcMeta?.video_height || srcMeta?.media?.height || srcMeta?.hdr?.height || 0);
+    const primLong = Math.max(primW, primH);
+    if (hasMobileUrl && primLong > budget.maxDecodeLongSide) {
+      return true;
+    }
+  }
   if (renderer?.deviceTier) {
     return Boolean(renderer.deviceTier.preferMobileVideo);
   }
@@ -6459,7 +6480,7 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
     }
     clipSelect.value = clipId;
   }
-  const preferMobile = Boolean(rawMeta.mobile_video_url) && shouldUseMobile60fpsStream();
+  const preferMobile = Boolean(rawMeta.mobile_video_url) && shouldUseMobile60fpsStream(rawMeta);
   state.usingMobileStream = preferMobile;
   state.usingHdrStream = false;
   state.hdrCalibResult = null;

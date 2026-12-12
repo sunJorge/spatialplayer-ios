@@ -1639,6 +1639,7 @@ export class VisionWindowRenderer {
       onAssetLoaded: opts.onEnvAssetLoaded,
       mobilePerf: isMobilePerfTier(this.deviceTier),
       maxAnisotropy: uiMaxAniso,
+      resourceBudget: this.deviceTier?.resourceBudget || null,
     });
     this.worldScene.add(this.spatialEnv);
     this._lastAirWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [0, 0, 0] };
@@ -3140,6 +3141,9 @@ export class VisionWindowRenderer {
     this.ldiMesh.setHdrSceneRange(this._hdrSceneHiSmooth, this._hdrSceneMidSmooth);
     this.ldiMesh.setHdrTuning(this._hdrTuning);
     this.ldiMesh.setBgRemoved(this._videoBgRemoved);
+    if (typeof this.ldiMesh.setBustBottomFade === 'function') {
+      this.ldiMesh.setBustBottomFade(Boolean(this._bustBottomFade));
+    }
     this._syncLdiRoomAmbientUniforms();
     this._attachLdiToOffscreen();
     this._glowSeeded = false;
@@ -3214,7 +3218,10 @@ export class VisionWindowRenderer {
       : (envFloorMap[this.spatialEnv.envId] ?? (inRealRoom ? -1.35 : -1.08));
     this._activeEnvFloorY = envFloorY;
 
-    const effImmersive = Boolean(this.immersiveTheater && !this.captureMode);
+    // VR Background Removal (`videoBgRemoved === true`) places the subject directly inside the 6DoF room
+    // with NO cinema frame — so disable cinema-theater upscaling so cutout subjects match real-world room
+    // furniture scale AND match 3DGS Bullet-Time `scene` mode 1:1 with zero jarring shrink!
+    const effImmersive = Boolean(this.immersiveTheater && !this._videoBgRemoved && !this.captureMode);
     const scaleAdj = computeRealRoomScaleAdjust(
       this.meta.winSpec,
       this.meta.intrinsics,
@@ -3271,10 +3278,11 @@ export class VisionWindowRenderer {
     // so placing the subject farther away obeys true perspective instead of inflating into a giant!
     // Apply smart room-furniture physical height on indoor architectural rooms OR any clip with real_scale_optics.
     const isIndoorArchRoom = inRealRoom && !roomMeta?.roomMetrics?.isOutdoor;
-    const useSmartPhysicalH = inRealRoom && !effImmersive && !this.captureMode
+    const useHumanSmartPhysicalH = inRealRoom && !this.captureMode
       && (isIndoorArchRoom || Boolean(cooptOptics?.hasRealScaleOptics));
-    const clampIndoorDist = (d) => {
-      if (!isIndoorArchRoom || userCustomDist || effImmersive || this.captureMode) return d;
+    const useSmartPhysicalH = useHumanSmartPhysicalH && !effImmersive;
+    const clampIndoorDist = (d, ignoreImmersive = false) => {
+      if (!isIndoorArchRoom || userCustomDist || (!ignoreImmersive && effImmersive) || this.captureMode) return d;
       if (!Number.isFinite(smartMatch?.smartDistM)) return d;
       const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
       const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
@@ -3286,28 +3294,35 @@ export class VisionWindowRenderer {
           ? scaleAdj.windowDistM
           : (Number.isFinite(this.meta.vision_window?.window_dist_m) ? this.meta.vision_window.window_dist_m : 1.40));
 
+    const framingKindResolved = String(
+      smartMatch?.framingKind || cooptOptics?.framingKind || this.meta?.real_scale_optics?.framing_kind || ''
+    ).trim();
+
     // Always preserve classic 1:1 human-scale metrics for Bullet-Time 'scene' ("人物置入空间") mode
     // so wide Immersive Theater cinema screens never oversize the 3DGS subject standing on the terrace!
     this.humanWinMetrics = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
-      windowDistM: clampIndoorDist(humanDistM),
+      windowDistM: clampIndoorDist(humanDistM, true),
       windowScale: effWindowScale,
       longEdgeDeg: humanLongEdgeDeg,
       featherOverride: this.featherOverride,
       immersiveTheater: false,
-      physicalHeightM: useSmartPhysicalH ? smartMatch.physicalHeightM : undefined,
+      physicalHeightM: useHumanSmartPhysicalH ? smartMatch.physicalHeightM : undefined,
       lockPhysicalScale: !this.captureMode,
       referenceDistM: refDistForLock,
     });
+    this.humanWinMetrics.framingKind = framingKindResolved;
 
-    const inRealRoomImmersive = inRealRoom && effImmersive && !userCustomDist && !userCustomScale;
+    const isRealRoomImmersive = inRealRoom && effImmersive;
+    const inRealRoomImmersiveDefaultDist = isRealRoomImmersive && !userCustomDist && !userCustomScale;
     const winAspectPx = (this.meta.winSpec?.winW || 576) / Math.max(1, this.meta.winSpec?.winH || 1024);
     const rawFinalWindowDistM = (scaleAdj.active && Number.isFinite(scaleAdj.windowDistM))
       ? scaleAdj.windowDistM
-      : (inRealRoomImmersive ? Math.max(effWindowDistM, 1.88) : effWindowDistM);
+      : (inRealRoomImmersiveDefaultDist ? Math.max(effWindowDistM, 1.88) : effWindowDistM);
     const finalWindowDistM = clampIndoorDist(rawFinalWindowDistM);
     const finalLongEdgeDeg = (scaleAdj.active && Number.isFinite(scaleAdj.longEdgeDeg))
       ? scaleAdj.longEdgeDeg
-      : (inRealRoomImmersive ? (winAspectPx >= 1.2 ? 74.0 : 64.0) : undefined);
+      : (isRealRoomImmersive ? (winAspectPx >= 1.2 ? 74.0 : 64.0) : undefined);
+    const immRefDistM = isRealRoomImmersive ? Math.max(refDistForLock, 1.88) : refDistForLock;
     const m = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
       windowDistM: finalWindowDistM,
       windowScale: effWindowScale,
@@ -3315,10 +3330,17 @@ export class VisionWindowRenderer {
       featherOverride: this.featherOverride,
       immersiveTheater: effImmersive,
       physicalHeightM: useSmartPhysicalH ? smartMatch.physicalHeightM : undefined,
-      lockPhysicalScale: !effImmersive && !this.captureMode,
-      referenceDistM: refDistForLock,
+      lockPhysicalScale: !this.captureMode,
+      referenceDistM: effImmersive ? immRefDistM : refDistForLock,
     });
+    m.framingKind = framingKindResolved;
     this.winMetrics = m;
+    const isBustOrCloseupVideo = framingKindResolved === 'portrait_closeup'
+      || (framingKindResolved !== 'full_body' && m.aspect >= 1.15);
+    this._bustBottomFade = Boolean(this._videoBgRemoved && isBustOrCloseupVideo);
+    if (this.ldiMesh && typeof this.ldiMesh.setBustBottomFade === 'function') {
+      this.ldiMesh.setBustBottomFade(this._bustBottomFade);
+    }
 
     // Match 3D architectural recessed window reveal depth (~18.5 cm in world meters, scaled with window size)
     const revealDepthM = Math.max(0.14, Math.min(0.24, Math.min(m.widthM, m.heightM) * 0.28));
