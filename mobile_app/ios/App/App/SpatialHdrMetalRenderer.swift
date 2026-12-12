@@ -4852,8 +4852,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         ml.framebufferOnly = true
         applyLayerPixelFormat(hdrRequested: self.hdrOutputEnabled)
 
+        // CRITICAL: Default kCVMetalTextureCacheMaximumTextureAgeKey is 1.0s, which pins 30-60 completed
+        // 4K 10-bit P010 CVPixelBuffer IOSurfaces (~750-1,490 MB!) inside MTLDevice.currentAllocatedSize
+        // and defeats bounded video decoding & 3DGS teardown! Setting max age = 0.0 evicts every completed
+        // frame immediately on CVMetalTextureCacheFlush so VTDecompressionSession reuses a tiny 4-6 frame pool.
+        let cacheAttrs: [CFString: Any] = [
+            kCVMetalTextureCacheMaximumTextureAgeKey: NSNumber(value: 0.0)
+        ]
         var cache: CVMetalTextureCache?
-        if CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache) == kCVReturnSuccess {
+        if CVMetalTextureCacheCreate(kCFAllocatorDefault, cacheAttrs as CFDictionary, dev, nil, &cache) == kCVReturnSuccess {
             self.textureCache = cache
         }
 
@@ -5550,6 +5557,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if flushCache, let cache = textureCache {
             CVMetalTextureCacheFlush(cache, 0)
+            if clearPixelBuffer {
+                // Flush once more after the last in-flight GPU command buffer retires so 0 video IOSurfaces remain pinned.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    guard let self = self, let c = self.textureCache else { return }
+                    CVMetalTextureCacheFlush(c, 0)
+                }
+            }
         }
     }
 
