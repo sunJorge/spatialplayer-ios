@@ -724,13 +724,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 clockOffsetToMediaSec = 0.0
                 hasClockOffset = true
             } else {
-                let diff = mediaNowSec - nowSec
-                if !hasClockOffset || abs(diff - clockOffsetToMediaSec) > 0.25 {
-                    clockOffsetToMediaSec = diff
-                    hasClockOffset = true
-                } else {
-                    clockOffsetToMediaSec += (diff - clockOffsetToMediaSec) * 0.15
-                }
+                // Snap exact media->eval offset on synthetic replay frames so tight-loop or bursty replay
+                // never lags behind sensor timestamps and zero-clamps rawHorizon!
+                clockOffsetToMediaSec = mediaNowSec - nowSec
+                hasClockOffset = true
             }
 
             // Camera exposure timestamp (ARKit frame.timestamp) for zero-lag time-aligned fusion & velocity prediction
@@ -1056,13 +1053,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let tSec = rawTSec + imuEpochOffsetSec
             let alignedMs = tSec * 1000.0
             if isEvalSource {
-                let diff = mediaNowSec - tSec
-                if !hasClockOffset || abs(diff - clockOffsetToMediaSec) > 0.25 {
-                    clockOffsetToMediaSec = diff
-                    hasClockOffset = true
-                } else {
-                    clockOffsetToMediaSec += (diff - clockOffsetToMediaSec) * 0.15
-                }
+                clockOffsetToMediaSec = mediaNowSec - tSec
+                hasClockOffset = true
             }
 
             let rawOmega = SIMD3<Float>(Float(wx), Float(wy), Float(wz))
@@ -1239,6 +1231,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         func evaluate(nowSec: Double, frameLock: Bool) -> Snapshot {
             lock.lock()
             defer { lock.unlock() }
+            // Convert display photon target time into sensor clock domain (0 offset on live iOS Mach uptime)
+            let targetSensorSec = hasClockOffset ? (nowSec - clockOffsetToMediaSec) : nowSec
+            return evaluateLocked(targetSensorSec: targetSensorSec, frameLock: frameLock)
+        }
+
+        func evaluateAtSensorSec(_ targetSensorSec: Double, frameLock: Bool) -> Snapshot {
+            lock.lock()
+            defer { lock.unlock() }
+            return evaluateLocked(targetSensorSec: targetSensorSec, frameLock: frameLock)
+        }
+
+        private func evaluateLocked(targetSensorSec: Double, frameLock: Bool) -> Snapshot {
             if manualOverrideActive {
                 return Snapshot(
                     headPos: manualPos,
@@ -1261,8 +1265,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     resetSeq: resetSeq
                 )
             }
-            // Convert display photon target time into sensor clock domain (0 offset on live iOS Mach uptime)
-            let targetSensorSec = hasClockOffset ? (nowSec - clockOffsetToMediaSec) : nowSec
             var qOut = smoothedQuat
             let refOrientSec = max(lastImuMonoSec, lastCapSec)
             let dtRot = (refOrientSec > 0.0) ? min(max(targetSensorSec - refOrientSec, 0.0), 0.028) : 0.0
@@ -3983,6 +3985,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeRoomMeshesAllLoaded: Bool = false
     private var activeRoomLoadSettledEnvId: String = ""
     private var roomMeshCache: [String: CachedRoomMeshAsset] = [:] // keyed by "\(envId)|\(meshId)", guarded by roomAssetLock
+    private var roomMeshCacheRoomOrder: [String] = []
     private var activeRoomFloorY: Float = -1.35
     private var activeRoomExposure: Float = 0.98
     private var activeRoomUCenterOffset: Float = 0.50
@@ -4425,7 +4428,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             )
             if step >= 24 {
                 let evalSec = (tNowMs * 0.001) + 0.022
-                let pred = eng5.evaluate(nowSec: evalSec + (CACurrentMediaTime() - tNowMs * 0.001), frameLock: false)
+                let pred = eng5.evaluateAtSensorSec(evalSec, frameLock: false)
                 let trueX = swayAmp * sin(2.0 * Double.pi * swayFreq * (tSec + 0.022))
                 let errMm = abs(Double(pred.headPos.x) - trueX) * 1000.0
                 swaySumSq += errMm * errMm
@@ -4596,9 +4599,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private func evictIdleRoomCachesForMemoryWarning() {
         roomAssetLock.lock()
-        let keepKey = activePanoKey
-        roomPanoCache = roomPanoCache.filter { $0.key == keepKey }
-        roomPanoCacheOrder = roomPanoCacheOrder.filter { $0 == keepKey }
+        let keepPano = activePanoKey
+        roomPanoCache = roomPanoCache.filter { $0.key == keepPano }
+        roomPanoCacheOrder = roomPanoCacheOrder.filter { $0 == keepPano }
+        let keepRoomPrefix = activeRoomMeshesEnvId.isEmpty ? "" : "\(activeRoomMeshesEnvId)|"
+        if keepRoomPrefix.isEmpty {
+            roomMeshCache.removeAll()
+            roomMeshCacheRoomOrder.removeAll()
+        } else {
+            roomMeshCache = roomMeshCache.filter { $0.key.hasPrefix(keepRoomPrefix) }
+            roomMeshCacheRoomOrder = roomMeshCacheRoomOrder.filter { $0 == activeRoomMeshesEnvId }
+        }
         roomAssetLock.unlock()
     }
 
@@ -9408,6 +9419,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     )
                     self.roomAssetLock.lock()
                     self.roomMeshCache[cacheKey] = cachedEntryAsset
+                    self.roomMeshCacheRoomOrder.removeAll { $0 == canonicalId }
+                    self.roomMeshCacheRoomOrder.append(canonicalId)
+                    let maxMeshRooms = (ProcessInfo.processInfo.physicalMemory >= (6 as UInt64) * 1024 * 1024 * 1024) ? 2 : 1
+                    while self.roomMeshCacheRoomOrder.count > maxMeshRooms {
+                        let evictEnv = self.roomMeshCacheRoomOrder.removeFirst()
+                        if evictEnv != canonicalId {
+                            let evictPrefix = "\(evictEnv)|"
+                            self.roomMeshCache = self.roomMeshCache.filter { !$0.key.hasPrefix(evictPrefix) }
+                        }
+                    }
                     self.roomAssetLock.unlock()
                 }
 

@@ -259,8 +259,18 @@ public final class SpatialGameLoopRunner {
             case .success(let resStr):
                 if let resData = resStr.data(using: .utf8),
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
-                    clipRec["ok"] = (resObj["ok"] as? Bool) ?? false
+                    var clipOk = (resObj["ok"] as? Bool) ?? false
                     var scDict = (resObj["scenarios"] as? [String: Any]) ?? [:]
+                    if let roomDict = scDict["fullroom_custom_6dof_rooms"] as? [String: Any],
+                       (roomDict["skipped"] as? Bool) != true,
+                       (roomDict["ok"] as? Bool) == false {
+                        clipOk = false
+                    }
+                    if let sanityDict = scDict["native_interactive_sanity"] as? [String: Any],
+                       (sanityDict["skipped"] as? Bool) != true,
+                       (sanityDict["ok"] as? Bool) == false {
+                        clipOk = false
+                    }
                     // 10. Direct Swift NativePoseFusionEngine zero-head-lock hardware self-test (no WKWebView bridge overhead)
                     var fusionSnap: [String: Any] = ["skipped": true]
                     let fSem = DispatchSemaphore(value: 0)
@@ -271,9 +281,14 @@ public final class SpatialGameLoopRunner {
                         fSem.signal()
                     }
                     _ = fSem.wait(timeout: .now() + 3.0)
+                    if (fusionSnap["skipped"] as? Bool) != true,
+                       (fusionSnap["ok"] as? Bool) == false {
+                        clipOk = false
+                    }
                     scDict["zero_headlock_pose_fusion"] = fusionSnap
+                    clipRec["ok"] = clipOk
                     clipRec["scenarios"] = scDict
-                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipRec["ok"] ?? false) fusionOk=\(fusionSnap["ok"] ?? false)")
+                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipOk) fusionOk=\(fusionSnap["ok"] ?? false)")
                 } else {
                     clipRec["ok"] = false
                     clipRec["error"] = "Unparseable JS scenario result"
