@@ -14084,7 +14084,32 @@ private enum SpzCodec {
                        let d = data,
                        !d.isEmpty,
                        d.count <= 32 * 1024 * 1024 {
-                        validData = d
+                        let isJsonTarget = trimmed.lowercased().split(separator: "?").first?.hasSuffix(".json") == true
+                        let mime = (http.mimeType ?? "").lowercased()
+                        var looksLikeHtmlOrError = !isJsonTarget && (
+                            mime.contains("text/html") ||
+                            mime.contains("application/xhtml") ||
+                            mime.contains("application/json")
+                        )
+                        if !isJsonTarget && !looksLikeHtmlOrError {
+                            let prefixSlice = d.prefix(64)
+                            var idx = prefixSlice.startIndex
+                            if prefixSlice.count >= 3 &&
+                               prefixSlice[idx] == 0xEF &&
+                               prefixSlice[prefixSlice.index(idx, offsetBy: 1)] == 0xBB &&
+                               prefixSlice[prefixSlice.index(idx, offsetBy: 2)] == 0xBF {
+                                idx = prefixSlice.index(idx, offsetBy: 3)
+                            }
+                            while idx < prefixSlice.endIndex && prefixSlice[idx] <= 0x20 {
+                                idx = prefixSlice.index(after: idx)
+                            }
+                            if idx < prefixSlice.endIndex && (prefixSlice[idx] == 0x3C || prefixSlice[idx] == 0x7B) {
+                                looksLikeHtmlOrError = true
+                            }
+                        }
+                        if !looksLikeHtmlOrError {
+                            validData = d
+                        }
                     }
                     latch.complete(data: validData)
                 }

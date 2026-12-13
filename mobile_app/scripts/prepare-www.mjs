@@ -303,6 +303,33 @@ if (fs.existsSync(micro6dofHtmlSrc) && fs.existsSync(micro6dofDirSrc)) {
       return offlineRoomAssetFilter(clean.slice('assets/'.length));
     },
   });
+
+  // Ensure previously synced Capacitor platform asset directories never retain stale online-only rooms/audio
+  // even if someone runs `prepare-www.mjs` without `npx cap sync`.
+  if (!cli.outDir && !process.env.SPATIAL_WWW_OUT_DIR) {
+    const platformAssetDirs = [
+      path.join(mobileRoot, 'ios', 'App', 'App', 'public', 'spatial', 'micro6dof', 'assets'),
+      path.join(mobileRoot, 'android', 'app', 'src', 'main', 'assets', 'public', 'spatial', 'micro6dof', 'assets'),
+    ];
+    const pruneExcludedAssets = (dir, relPrefix = '') => {
+      if (!fs.existsSync(dir)) return;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          pruneExcludedAssets(full, rel);
+          try {
+            if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+          } catch (_) {}
+        } else if (ent.isFile() && !offlineRoomAssetFilter(rel)) {
+          try { fs.unlinkSync(full); } catch (_) {}
+        }
+      }
+    };
+    for (const pDir of platformAssetDirs) {
+      pruneExcludedAssets(pDir);
+    }
+  }
 } else if (clientHtmlContent) {
   fs.writeFileSync(path.join(wwwDir, 'index.html'), clientHtmlContent, 'utf8');
 } else {

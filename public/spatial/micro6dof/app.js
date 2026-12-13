@@ -15,6 +15,8 @@ import {
   getRoomWalkableBounds,
   getSpatialEnvCatalog,
   getSpatialEnvIds,
+  isOfflineBundledRoomId,
+  isReal6DofRoomId,
   normalizeSpatialEnvId,
   projectViewerPlaceDeltaToWorld,
   refreshRoomsManifest,
@@ -1048,12 +1050,19 @@ function resolveRemoteAudioAssetUrl(file) {
   return resolved;
 }
 
+let bootNativeProxySynced = !Boolean(
+  state.serverBaseUrl && window.Capacitor?.Plugins?.SpatialDisplay?.configureRemoteServer
+);
+
 function notifyRemoteAssetServerChanged() {
+  if (bootNativeProxySynced && typeof renderer !== 'undefined' && renderer?.spatialEnv?._manifestLoaded) {
+    renderer.spatialEnv.setDeferRoomAssetLoad?.(false);
+  }
   if (typeof renderer !== 'undefined' && renderer?.spatialEnv?.notifyRemoteServerChanged) {
     renderer.spatialEnv.notifyRemoteServerChanged();
   }
   if (typeof spatialAudio !== 'undefined' && spatialAudio?.retryWantedSamples) {
-    spatialAudio.retryWantedSamples();
+    spatialAudio.retryWantedSamples({ serverChanged: true });
   }
 }
 
@@ -1070,11 +1079,13 @@ async function syncNativeRemoteServerProxy() {
   state.activeFetchBaseUrl = state.serverBaseUrl;
   state.usingNativeProxy = false;
   if (!state.serverBaseUrl) {
+    bootNativeProxySynced = true;
     notifyRemoteAssetServerChanged();
     return null;
   }
   const displayPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   if (!displayPlugin || typeof displayPlugin.configureRemoteServer !== 'function') {
+    bootNativeProxySynced = true;
     notifyRemoteAssetServerChanged();
     return null;
   }
@@ -1083,6 +1094,7 @@ async function syncNativeRemoteServerProxy() {
       url: state.serverDisplayUrl || state.serverBaseUrl,
       token: state.serverToken || '',
     });
+    bootNativeProxySynced = true;
     if (res && res.ok && typeof res.proxyBaseUrl === 'string' && res.proxyBaseUrl.trim()) {
       state.activeFetchBaseUrl = res.proxyBaseUrl.trim().replace(/\/+$/, '');
       state.usingNativeProxy = true;
@@ -1092,6 +1104,7 @@ async function syncNativeRemoteServerProxy() {
     notifyRemoteAssetServerChanged();
     return res || null;
   } catch (_) {
+    bootNativeProxySynced = true;
     notifyRemoteAssetServerChanged();
     return null;
   }
@@ -2012,8 +2025,19 @@ vrBoxUi.setServerModalState(
 );
 
 try {
+  const targetBootEnv = pendingInitialEnvParam || state.envId;
   const shouldDeferInitialRoomAssets = Boolean(
-    pendingInitialEnvParam && normalizeSpatialEnvId(pendingInitialEnvParam) !== pendingInitialEnvParam
+    !captureMode &&
+    qs.get('simSmoke') !== '1' &&
+    targetBootEnv &&
+    (
+      normalizeSpatialEnvId(targetBootEnv) !== targetBootEnv ||
+      (
+        isReal6DofRoomId(targetBootEnv) &&
+        !isOfflineBundledRoomId(targetBootEnv) &&
+        (isSlimClientBundleShell() || Boolean(state.serverBaseUrl))
+      )
+    )
   );
   renderer = new VisionWindowRenderer(canvas, {
     featherOverride,
@@ -2172,11 +2196,15 @@ function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
   if (pendingInitialEnvParam && list.some((e) => e.id === pendingInitialEnvParam)) {
     const target = pendingInitialEnvParam;
     pendingInitialEnvParam = '';
-    renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
+    if (bootNativeProxySynced || isOfflineBundledRoomId(target)) {
+      renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
+    }
     if (state.envId !== target) {
       setEnvironment(target);
       return list;
     }
+  } else if (bootNativeProxySynced && renderer?.spatialEnv?._manifestLoaded) {
+    renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
   }
   const validEnvId = normalizeSpatialEnvId(state.envId);
   if (validEnvId !== state.envId) {
@@ -3431,10 +3459,15 @@ async function refreshLocalCacheStatus() {
 }
 
 async function clearLocalCache(scope = 'all') {
+  const effScope = String(scope || 'all').toLowerCase();
   const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   if (!dispPlugin || typeof dispPlugin.clearCache !== 'function') {
+    let clearedWeb = false;
+    if (effScope === 'all' || effScope === 'rooms') {
+      clearedWeb = await clearWebAssetCaches();
+    }
     if (localCacheStatusEl) localCacheStatusEl.textContent = '本地缓存：浏览器自动管理';
-    return { ok: false, unsupported: true };
+    return { ok: clearedWeb, webOnly: true, unsupported: true };
   }
   if (btnCacheClear) {
     btnCacheClear.disabled = true;
@@ -5570,6 +5603,7 @@ function setEnvironment(rawEnvId) {
     persistDualPref(LAST_ENV_STORAGE_KEY, next);
   }
   syncPoseTranslationGain(vrBoxUi.getCalib());
+  renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
   if (renderer) renderer.setEnvironment(next);
   spatialAudio.setScene(next, getRoomMetadata(next));
   syncRoom6DofUi(true);

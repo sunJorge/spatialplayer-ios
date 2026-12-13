@@ -43,8 +43,25 @@ export const SPATIAL_ENV_CATALOG = Object.freeze([
 
 const ASSETS_BASE_URL = new URL('./assets/', import.meta.url).href;
 export const ROOM_ASSET_CACHE_NAME = 'spatial-room-assets-v1';
+export const MAX_ROOM_CACHE_ENTRIES = 160;
 export const OFFLINE_BUNDLED_ROOM_IDS = Object.freeze(['cl_alpine_deck']);
 const OFFLINE_BUNDLED_ROOM_SET = new Set(OFFLINE_BUNDLED_ROOM_IDS);
+
+function isHtmlOrJsonErrorPayload(ab, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml') || ct.includes('application/json')) {
+    return true;
+  }
+  if (!(ab instanceof ArrayBuffer) || ab.byteLength <= 0) return true;
+  const u8 = new Uint8Array(ab, 0, Math.min(64, ab.byteLength));
+  let i = 0;
+  if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) i = 3;
+  while (i < u8.length && u8[i] <= 0x20) i++;
+  if (i < u8.length && (u8[i] === 0x3c || u8[i] === 0x7b)) {
+    return true;
+  }
+  return false;
+}
 
 export function isOfflineBundledRoomId(envId) {
   return OFFLINE_BUNDLED_ROOM_SET.has(String(envId || '').trim().toLowerCase());
@@ -3774,6 +3791,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._deferRoomAssetLoad = Boolean(opts.deferRoomAssetLoad);
     this._cacheStorage = opts.cacheStorage;
     this._roomCacheStats = { hits: 0, puts: 0, networkFetches: 0 };
+    this._serverEpoch = 0;
+    this._serverFetchAbort = null;
+    this._lastServerConfigSig = '';
     this._maxAnisotropy = Math.max(1, Math.min(8, Number(opts.maxAnisotropy) || 4));
     this._disposables = [];
     this._panoCache = new Map();
@@ -4097,9 +4117,52 @@ export class VisionSpatialEnvironment extends THREE.Group {
   }
 
   notifyRemoteServerChanged() {
+    const cfg = this._getRemoteServerConfig();
+    const nextSig = `${cfg.serverBaseUrl}|${cfg.token}|${cfg.isClientBundleShell ? 1 : 0}`;
+    if (nextSig !== this._lastServerConfigSig) {
+      this._lastServerConfigSig = nextSig;
+      this._abortInflightRoomServerFetches();
+    }
     if (!this._disposed && !this._deferRoomAssetLoad && isReal6DofRoomId(this.envId)) {
       this._applyRealRoomConfig(this.envId);
     }
+  }
+
+  _getServerFetchSignal() {
+    if (typeof AbortController === 'undefined') return undefined;
+    if (!this._serverFetchAbort || this._serverFetchAbort.signal.aborted) {
+      this._serverFetchAbort = new AbortController();
+    }
+    return this._serverFetchAbort.signal;
+  }
+
+  _abortInflightRoomServerFetches() {
+    this._serverEpoch += 1;
+    if (this._serverFetchAbort) {
+      try { this._serverFetchAbort.abort(); } catch (_) {}
+      this._serverFetchAbort = null;
+    }
+    for (const [k, v] of Array.from(this._panoCache.entries())) {
+      if (!v?.ready) this._panoCache.delete(k);
+    }
+    for (const [k, v] of Array.from(this._sm3dGeomCache.entries())) {
+      if (!v?.ready) this._sm3dGeomCache.delete(k);
+    }
+    for (const [k, v] of Array.from(this._sm3dTexCache.entries())) {
+      if (!v?.ready) this._sm3dTexCache.delete(k);
+    }
+    for (const [k, v] of Array.from(this._propTexCache.entries())) {
+      if (!v?.ready) this._propTexCache.delete(k);
+    }
+    for (const [k, v] of Array.from(this._aliveCache.entries())) {
+      if (!v?.ready) this._aliveCache.delete(k);
+    }
+    for (const v of this._depthShellCache.values()) {
+      if (v && !v.fromDepthMap && v.loading) {
+        v.loading = false;
+      }
+    }
+    this._skyLoadingUrl = '';
   }
 
   _getCacheStorage() {
@@ -4199,21 +4262,65 @@ export class VisionSpatialEnvironment extends THREE.Group {
     };
   }
 
-  async _fetchRoomAssetBytes(spec, mimeHint = 'application/octet-stream') {
+  async _persistRoomAssetCache(cacheWrite) {
+    if (!cacheWrite || !cacheWrite.cacheKeyUrl || !cacheWrite.copy || cacheWrite.copy.byteLength <= 0) return;
+    const cs = this._getCacheStorage();
+    if (!cs || typeof cs.open !== 'function') return;
+    try {
+      const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
+      await cache.put(
+        cacheWrite.cacheKeyUrl,
+        new Response(cacheWrite.copy, {
+          status: 200,
+          headers: {
+            'Content-Type': cacheWrite.contentType || 'application/octet-stream',
+            'Content-Length': String(cacheWrite.copy.byteLength),
+          },
+        })
+      );
+      this._roomCacheStats.puts += 1;
+      if (typeof cache.keys === 'function' && typeof cache.delete === 'function') {
+        const keys = await cache.keys();
+        if (Array.isArray(keys) && keys.length > MAX_ROOM_CACHE_ENTRIES) {
+          const excess = keys.length - MAX_ROOM_CACHE_ENTRIES;
+          for (let i = 0; i < excess; i++) {
+            await cache.delete(keys[i]).catch(() => {});
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  async _evictRoomAssetCache(cacheKeyUrl) {
+    if (!cacheKeyUrl) return;
+    const cs = this._getCacheStorage();
+    if (!cs || typeof cs.open !== 'function') return;
+    try {
+      const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
+      if (typeof cache.delete === 'function') {
+        await cache.delete(cacheKeyUrl);
+      }
+    } catch (_) {}
+  }
+
+  async _fetchRoomAssetBytes(spec, mimeHint = 'application/octet-stream', { skipCacheRead = false } = {}) {
     const cs = this._getCacheStorage();
     const cacheKeyUrl = spec?.cacheKeyUrl || '';
     const canUseCache = Boolean(spec?.usePersistentCache && cacheKeyUrl && cs && typeof cs.open === 'function');
 
-    if (canUseCache) {
+    if (!skipCacheRead && canUseCache) {
       try {
         const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
         const hit = await cache.match(cacheKeyUrl);
         if (hit && hit.ok) {
+          const ct = (hit.headers && typeof hit.headers.get === 'function' && hit.headers.get('content-type')) || mimeHint;
           const ab = await hit.arrayBuffer();
-          if (ab && ab.byteLength > 0) {
+          if (ab && ab.byteLength > 0 && !isHtmlOrJsonErrorPayload(ab, ct)) {
             this._roomCacheStats.hits += 1;
-            const ct = (hit.headers && typeof hit.headers.get === 'function' && hit.headers.get('content-type')) || mimeHint;
-            return { arrayBuffer: ab, contentType: ct, fromCache: true };
+            return { arrayBuffer: ab, contentType: ct, fromCache: true, cacheWrite: null };
+          }
+          if (typeof cache.delete === 'function') {
+            await cache.delete(cacheKeyUrl).catch(() => {});
           }
         }
       } catch (_) {}
@@ -4226,40 +4333,32 @@ export class VisionSpatialEnvironment extends THREE.Group {
       throw err;
     }
 
+    const cfg = this._getRemoteServerConfig();
+    this._lastServerConfigSig = `${cfg.serverBaseUrl}|${cfg.token}|${cfg.isClientBundleShell ? 1 : 0}`;
+    const signal = this._getServerFetchSignal();
     let lastErr = null;
     for (const url of urls) {
       try {
-        const res = await fetch(url);
+        const res = await fetch(url, signal ? { signal } : undefined);
         if (!res || !res.ok) {
           lastErr = new Error(`HTTP ${res ? res.status : 0}`);
           continue;
         }
+        const ct = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || mimeHint;
         const ab = await res.arrayBuffer();
-        if (!ab || ab.byteLength <= 0) {
-          lastErr = new Error('Empty room asset response');
+        if (!ab || ab.byteLength <= 0 || isHtmlOrJsonErrorPayload(ab, ct)) {
+          lastErr = new Error('Invalid or HTML/JSON redirect room asset response');
           continue;
         }
         this._roomCacheStats.networkFetches += 1;
-        const ct = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || mimeHint;
-        if (canUseCache && /^https?:\/\//i.test(url)) {
-          try {
-            const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
-            await cache.put(
-              cacheKeyUrl,
-              new Response(ab.slice(0), {
-                status: 200,
-                headers: {
-                  'Content-Type': ct,
-                  'Content-Length': String(ab.byteLength),
-                },
-              })
-            );
-            this._roomCacheStats.puts += 1;
-          } catch (_) {}
-        }
-        return { arrayBuffer: ab, contentType: ct, fromCache: false };
+        // Commit to persistent CacheStorage ONLY after image decode / parseSm3dBuffer succeeds!
+        const cacheWrite = (canUseCache && /^https?:\/\//i.test(url))
+          ? { cacheKeyUrl, copy: ab.slice(0), contentType: ct }
+          : null;
+        return { arrayBuffer: ab, contentType: ct, fromCache: false, cacheWrite };
       } catch (err) {
         lastErr = err;
+        if (signal && signal.aborted) break;
       }
     }
     throw lastErr || new Error('Failed to fetch room asset');
@@ -4297,25 +4396,35 @@ export class VisionSpatialEnvironment extends THREE.Group {
       return;
     }
 
-    this._fetchRoomAssetBytes(spec, mimeHint)
-      .then(({ arrayBuffer, contentType }) => {
-        if (this._disposed) return;
-        const blob = new Blob([arrayBuffer], { type: contentType || mimeHint || 'image/jpeg' });
-        const blobUrl = URL.createObjectURL(blob);
-        const img = new Image();
-        img.onload = () => {
-          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
-          onImgLoad(img);
-        };
-        img.onerror = (err) => {
-          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
-          if (onImgError) onImgError(err || new Error('Blob image decode failed'));
-        };
-        img.src = blobUrl;
-      })
-      .catch((err) => {
-        if (onImgError) onImgError(err);
-      });
+    const attemptLoad = (skipCacheRead) => {
+      this._fetchRoomAssetBytes(spec, mimeHint, { skipCacheRead })
+        .then(({ arrayBuffer, contentType, fromCache, cacheWrite }) => {
+          if (this._disposed) return;
+          const blob = new Blob([arrayBuffer], { type: contentType || mimeHint || 'image/jpeg' });
+          const blobUrl = URL.createObjectURL(blob);
+          const img = new Image();
+          img.onload = () => {
+            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+            if (cacheWrite) {
+              this._persistRoomAssetCache(cacheWrite);
+            }
+            onImgLoad(img);
+          };
+          img.onerror = (err) => {
+            try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+            if (fromCache && !skipCacheRead) {
+              this._evictRoomAssetCache(spec.cacheKeyUrl).finally(() => attemptLoad(true));
+              return;
+            }
+            if (onImgError) onImgError(err || new Error('Blob image decode failed'));
+          };
+          img.src = blobUrl;
+        })
+        .catch((err) => {
+          if (onImgError) onImgError(err);
+        });
+    };
+    attemptLoad(false);
   }
 
   _loadTextureWithCache(spec, mimeHint, onTexLoad, onTexError) {
@@ -4549,11 +4658,13 @@ export class VisionSpatialEnvironment extends THREE.Group {
       entry?.depthUrl
     );
     if (!depthSpec.primaryUrl && !depthSpec.cacheKeyUrl) return;
+    const myEpoch = this._serverEpoch;
     shellEntry.loading = true;
     this._loadImageWithCache(
       depthSpec,
       'image/png',
       (img) => {
+        if (this._serverEpoch !== myEpoch) return;
         shellEntry.loading = false;
         try {
           const w = Math.min(512, Math.max(16, img.naturalWidth || img.width || 512));
@@ -4589,6 +4700,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         }
       },
       () => {
+        if (this._serverEpoch !== myEpoch) return;
         shellEntry.loading = false;
         // Metric 3D room shell fallback stays cleanly active (and retries automatically when server connects!)
       }
@@ -4630,10 +4742,33 @@ export class VisionSpatialEnvironment extends THREE.Group {
     if (typeof fetch !== 'function' && !fetchSpec.cacheKeyUrl) return;
     entry = { geom: null, parsed: null, ready: false, failed: false, promise: null };
     this._sm3dGeomCache.set(cacheKey, entry);
-    entry.promise = this._fetchRoomAssetBytes(fetchSpec, 'application/octet-stream')
-      .then(({ arrayBuffer }) => {
-        if (this._disposed) return null;
+    const decodeSm3d = async ({ arrayBuffer, fromCache, cacheWrite }) => {
+      try {
         const parsed = parseSm3dBuffer(arrayBuffer);
+        if (cacheWrite) {
+          await this._persistRoomAssetCache(cacheWrite);
+        }
+        return parsed;
+      } catch (parseErr) {
+        if (fromCache) {
+          await this._evictRoomAssetCache(fetchSpec.cacheKeyUrl);
+          const fresh = await this._fetchRoomAssetBytes(fetchSpec, 'application/octet-stream', { skipCacheRead: true });
+          const parsedFresh = parseSm3dBuffer(fresh.arrayBuffer);
+          if (fresh.cacheWrite) {
+            await this._persistRoomAssetCache(fresh.cacheWrite);
+          }
+          return parsedFresh;
+        }
+        throw parseErr;
+      }
+    };
+    entry.promise = this._fetchRoomAssetBytes(fetchSpec, 'application/octet-stream')
+      .then((fetched) => {
+        if (this._disposed) return null;
+        return decodeSm3d(fetched);
+      })
+      .then((parsed) => {
+        if (!parsed || this._disposed) return null;
         const geom = buildSm3dBufferGeometry(parsed);
         entry.parsed = parsed;
         entry.geom = geom;

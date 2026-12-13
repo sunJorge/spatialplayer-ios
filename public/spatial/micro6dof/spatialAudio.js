@@ -53,11 +53,28 @@ const REVERB_BY_PROFILE = Object.freeze({
 
 const PREF_KEY = 'micro6dof.spatialAudio.enabled.v1';
 export const AUDIO_ASSET_CACHE_NAME = 'spatial-audio-assets-v1';
+export const MAX_AUDIO_CACHE_ENTRIES = 24;
 export const OFFLINE_BUNDLED_AUDIO_FILES = Object.freeze([
   'assets/audio/birds_dawn_loop.m4a',
   'assets/audio/hawk_calls.m4a',
 ]);
 const OFFLINE_BUNDLED_AUDIO_SET = new Set(OFFLINE_BUNDLED_AUDIO_FILES);
+
+function isHtmlOrJsonErrorPayload(ab, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml') || ct.includes('application/json')) {
+    return true;
+  }
+  if (!(ab instanceof ArrayBuffer) || ab.byteLength <= 0) return true;
+  const u8 = new Uint8Array(ab, 0, Math.min(64, ab.byteLength));
+  let i = 0;
+  if (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) i = 3;
+  while (i < u8.length && u8[i] <= 0x20) i++;
+  if (i < u8.length && (u8[i] === 0x3c || u8[i] === 0x7b)) {
+    return true;
+  }
+  return false;
+}
 
 export function isOfflineBundledAudioFile(file) {
   const clean = String(file || '').trim().replace(/\\/g, '/').replace(/^\.?\//, '').replace(/^\/+/, '');
@@ -299,6 +316,9 @@ export class SpatialAudioEngine {
     this._lastWindow = [0, 0, -1.6];
     this._samples = {}; // name -> decoded AudioBuffer
     this._sampleLoads = {}; // name -> in-flight Promise
+    this._inflightSampleUrl = {}; // name -> primary URL used when load started
+    this._serverEpoch = 0;
+    this._serverFetchAbort = null;
   }
 
   setRemoteUrlResolver(resolverFn, { isLocalBundleShell = undefined, retryNow = true } = {}) {
@@ -307,7 +327,23 @@ export class SpatialAudioEngine {
       this.isLocalBundleShell = isLocalBundleShell;
     }
     if (retryNow) {
-      this.retryWantedSamples();
+      this.retryWantedSamples({ serverChanged: true });
+    }
+  }
+
+  _getServerFetchSignal() {
+    if (typeof AbortController === 'undefined') return undefined;
+    if (!this._serverFetchAbort || this._serverFetchAbort.signal.aborted) {
+      this._serverFetchAbort = new AbortController();
+    }
+    return this._serverFetchAbort.signal;
+  }
+
+  _abortInflightServerFetches() {
+    this._serverEpoch += 1;
+    if (this._serverFetchAbort) {
+      try { this._serverFetchAbort.abort(); } catch (_) {}
+      this._serverFetchAbort = null;
     }
   }
 
@@ -357,7 +393,48 @@ export class SpatialAudioEngine {
     return { urls: out, bundledOffline, inBundleShell };
   }
 
-  async _fetchSampleArrayBuffer(spec) {
+  async _persistAudioCacheEntry({ cacheKeyUrl, copy }) {
+    if (!cacheKeyUrl || !copy || copy.byteLength <= 0) return;
+    const cs = this._getCacheStorage();
+    if (!cs || typeof cs.open !== 'function') return;
+    try {
+      const cache = await cs.open(AUDIO_ASSET_CACHE_NAME);
+      await cache.put(
+        cacheKeyUrl,
+        new Response(copy, {
+          status: 200,
+          headers: {
+            'Content-Type': 'audio/mp4',
+            'Content-Length': String(copy.byteLength),
+          },
+        })
+      );
+      this._cacheStats.puts += 1;
+      if (typeof cache.keys === 'function' && typeof cache.delete === 'function') {
+        const keys = await cache.keys();
+        if (Array.isArray(keys) && keys.length > MAX_AUDIO_CACHE_ENTRIES) {
+          const excess = keys.length - MAX_AUDIO_CACHE_ENTRIES;
+          for (let i = 0; i < excess; i++) {
+            await cache.delete(keys[i]).catch(() => {});
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  async _evictAudioCacheEntry(cacheKeyUrl) {
+    if (!cacheKeyUrl) return;
+    const cs = this._getCacheStorage();
+    if (!cs || typeof cs.open !== 'function') return;
+    try {
+      const cache = await cs.open(AUDIO_ASSET_CACHE_NAME);
+      if (typeof cache.delete === 'function') {
+        await cache.delete(cacheKeyUrl);
+      }
+    } catch (_) {}
+  }
+
+  async _fetchSampleArrayBuffer(spec, { skipCacheRead = false, signal = undefined } = {}) {
     const cacheKeyUrl = buildAudioAssetCacheKeyUrl(spec.file);
     const { urls, bundledOffline, inBundleShell } = this._resolveSampleCandidateUrls(spec.file);
     const cs = this._getCacheStorage();
@@ -365,15 +442,19 @@ export class SpatialAudioEngine {
       cacheKeyUrl && cs && typeof cs.open === 'function' && (!bundledOffline || !inBundleShell)
     );
 
-    if (cacheKeyUrl && cs && typeof cs.open === 'function') {
+    if (!skipCacheRead && cacheKeyUrl && cs && typeof cs.open === 'function') {
       try {
         const cache = await cs.open(AUDIO_ASSET_CACHE_NAME);
         const hit = await cache.match(cacheKeyUrl);
         if (hit && hit.ok) {
+          const hitCt = (hit.headers && typeof hit.headers.get === 'function' && hit.headers.get('content-type')) || '';
           const ab = await hit.arrayBuffer();
-          if (ab && ab.byteLength > 0) {
+          if (ab && ab.byteLength > 0 && !isHtmlOrJsonErrorPayload(ab, hitCt)) {
             this._cacheStats.hits += 1;
-            return ab;
+            return { ab, fromCache: true, cacheWrite: null, cacheKeyUrl };
+          }
+          if (typeof cache.delete === 'function') {
+            await cache.delete(cacheKeyUrl).catch(() => {});
           }
         }
       } catch (_) {}
@@ -388,14 +469,15 @@ export class SpatialAudioEngine {
     let lastErr = null;
     for (const url of urls) {
       try {
-        const r = await fetch(url);
+        const r = await fetch(url, signal ? { signal } : undefined);
         if (!r || !r.ok) {
           lastErr = new Error(`HTTP ${r ? r.status : 0}`);
           continue;
         }
+        const ct = (r.headers && typeof r.headers.get === 'function' && r.headers.get('content-type')) || '';
         const ab = await r.arrayBuffer();
-        if (!ab || ab.byteLength <= 0) {
-          lastErr = new Error('Empty audio buffer');
+        if (!ab || ab.byteLength <= 0 || isHtmlOrJsonErrorPayload(ab, ct)) {
+          lastErr = new Error('Invalid or HTML/JSON redirect audio response');
           continue;
         }
         if (bundledOffline && inBundleShell && url === urls[0]) {
@@ -403,39 +485,66 @@ export class SpatialAudioEngine {
         } else {
           this._cacheStats.networkFetches += 1;
         }
-        if (shouldUsePersistentCache && /^https?:\/\//i.test(url)) {
-          try {
-            const cache = await cs.open(AUDIO_ASSET_CACHE_NAME);
-            // Slice a copy before AudioContext.decodeAudioData() detaches the working ArrayBuffer!
-            await cache.put(
-              cacheKeyUrl,
-              new Response(ab.slice(0), {
-                status: 200,
-                headers: {
-                  'Content-Type': 'audio/mp4',
-                  'Content-Length': String(ab.byteLength),
-                },
-              })
-            );
-            this._cacheStats.puts += 1;
-          } catch (_) {}
-        }
-        return ab;
+        // Slice a copy BEFORE AudioContext.decodeAudioData() detaches `ab`, and commit to CacheStorage
+        // ONLY after decodeAudioData succeeds so login HTML / truncated payloads can never poison cache!
+        const cacheWrite = (shouldUsePersistentCache && /^https?:\/\//i.test(url))
+          ? { cacheKeyUrl, copy: ab.slice(0) }
+          : null;
+        return { ab, fromCache: false, cacheWrite, cacheKeyUrl };
       } catch (err) {
         lastErr = err;
+        if (signal && signal.aborted) break;
       }
     }
     throw lastErr || new Error('Failed to fetch audio sample');
   }
 
+  _decodeArrayBuffer(ctxRef, ab) {
+    return new Promise((resolve, reject) => {
+      if (!ctxRef || typeof ctxRef.decodeAudioData !== 'function') {
+        reject(new Error('AudioContext.decodeAudioData unavailable'));
+        return;
+      }
+      let settled = false;
+      const ok = (b) => { if (!settled) { settled = true; resolve(b); } };
+      const fail = (e) => { if (!settled) { settled = true; reject(e || new Error('decodeAudioData failed')); } };
+      try {
+        const maybePromise = ctxRef.decodeAudioData(ab, ok, fail);
+        if (maybePromise && typeof maybePromise.then === 'function') maybePromise.then(ok, fail);
+      } catch (err) {
+        fail(err);
+      }
+    });
+  }
+
   /** Retry any wanted recorded beds / one-shot sprites for the active scene after connecting/switching servers. */
-  retryWantedSamples() {
+  retryWantedSamples({ serverChanged = false } = {}) {
     if (!this.ctx) return false;
     let triggered = false;
     const wantedNames = new Set(Array.isArray(this._scene?.wants) ? this._scene.wants : []);
     for (const c of ONE_SHOTS_BY_ENV[this.envId] || []) {
       if (c?.sprite) wantedNames.add(c.sprite);
     }
+
+    let needAbortStaleInflight = false;
+    for (const name of wantedNames) {
+      if (this._samples[name] || !this._sampleLoads[name]) continue;
+      const spec = SAMPLE_BEDS[name] || ONE_SHOT_SPRITES[name];
+      if (!spec) continue;
+      const nextPrimary = this._resolveSampleCandidateUrls(spec.file).urls[0] || '';
+      const prevPrimary = this._inflightSampleUrl[name] || '';
+      if ((serverChanged || nextPrimary !== prevPrimary) && nextPrimary && nextPrimary !== prevPrimary) {
+        needAbortStaleInflight = true;
+      }
+    }
+    if (needAbortStaleInflight) {
+      this._abortInflightServerFetches();
+      for (const name of Object.keys(this._sampleLoads)) {
+        delete this._sampleLoads[name];
+        delete this._inflightSampleUrl[name];
+      }
+    }
+
     for (const name of wantedNames) {
       if (!this._samples[name] && !this._sampleLoads[name]) {
         this._ensureSample(name);
@@ -450,24 +559,34 @@ export class SpatialAudioEngine {
     const spec = SAMPLE_BEDS[name] || ONE_SHOT_SPRITES[name];
     if (!spec || !this.ctx || this._samples[name] || this._sampleLoads[name] || typeof fetch !== 'function') return;
     const ctxRef = this.ctx;
-    const loadPromise = this._fetchSampleArrayBuffer(spec)
-      .then((ab) => new Promise((resolve, reject) => {
-        if (!ctxRef || typeof ctxRef.decodeAudioData !== 'function') {
-          reject(new Error('AudioContext.decodeAudioData unavailable'));
-          return;
-        }
-        let settled = false;
-        const ok = (b) => { if (!settled) { settled = true; resolve(b); } };
-        const fail = (e) => { if (!settled) { settled = true; reject(e || new Error('decodeAudioData failed')); } };
+    const myEpoch = this._serverEpoch;
+    const signal = this._getServerFetchSignal();
+    const { urls } = this._resolveSampleCandidateUrls(spec.file);
+    this._inflightSampleUrl[name] = urls[0] || '';
+
+    const loadPromise = this._fetchSampleArrayBuffer(spec, { skipCacheRead: false, signal })
+      .then(async ({ ab, fromCache, cacheWrite, cacheKeyUrl }) => {
         try {
-          const maybePromise = ctxRef.decodeAudioData(ab, ok, fail);
-          if (maybePromise && typeof maybePromise.then === 'function') maybePromise.then(ok, fail);
-        } catch (err) {
-          fail(err);
+          const buf = await this._decodeArrayBuffer(ctxRef, ab);
+          if (cacheWrite) {
+            await this._persistAudioCacheEntry(cacheWrite);
+          }
+          return buf;
+        } catch (decodeErr) {
+          if (fromCache) {
+            await this._evictAudioCacheEntry(cacheKeyUrl);
+            const fresh = await this._fetchSampleArrayBuffer(spec, { skipCacheRead: true, signal });
+            const freshBuf = await this._decodeArrayBuffer(ctxRef, fresh.ab);
+            if (fresh.cacheWrite) {
+              await this._persistAudioCacheEntry(fresh.cacheWrite);
+            }
+            return freshBuf;
+          }
+          throw decodeErr;
         }
-      }))
+      })
       .then((buf) => {
-        if (!buf || !this.ctx) return;
+        if (!buf || !this.ctx || myEpoch !== this._serverEpoch) return;
         this._samples[name] = buf;
         if (this.enabled && this._scene && Array.isArray(this._scene.wants) && this._scene.wants.includes(name)) {
           this._teardownScene(1.5);
@@ -475,6 +594,7 @@ export class SpatialAudioEngine {
         }
       })
       .catch((err) => {
+        if (myEpoch !== this._serverEpoch || err?.name === 'AbortError') return;
         if (!err?.offlineDeferred) {
           console.warn('[spatialAudio] recorded bed unavailable, keeping the synthetic one:', name, err?.message || err);
         }
@@ -482,6 +602,7 @@ export class SpatialAudioEngine {
       .finally(() => {
         if (this._sampleLoads[name] === loadPromise) {
           delete this._sampleLoads[name];
+          delete this._inflightSampleUrl[name];
         }
       });
     this._sampleLoads[name] = loadPromise;
