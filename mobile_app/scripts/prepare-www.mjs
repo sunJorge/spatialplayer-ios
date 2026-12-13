@@ -89,7 +89,7 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-const DEFAULT_BUNDLE_VERSION = '2.3.39';
+const DEFAULT_BUNDLE_VERSION = '2.3.40';
 const OFFLINE_BUNDLED_ROOM_IDS = new Set([
   'cozy_pink_bedroom',
   'seaside_villa_suite',
@@ -199,7 +199,7 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.39'
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.40'
 ).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'

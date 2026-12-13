@@ -532,6 +532,196 @@ export function getRoomWalkableBounds(envIdOrMeta) {
   };
 }
 
+export const PLACEMENT_WALL_MARGIN_M = 0.02;
+export const PLACEMENT_OUTDOOR_EXTENT_M = 8.0;
+export const PLACEMENT_SAFETY_LIMITS = Object.freeze({
+  minX: -12.0,
+  maxX: 12.0,
+  minY: -4.0,
+  maxY: 4.0,
+  minZ: -12.0,
+  maxZ: 12.0,
+});
+
+/**
+ * Computes full-room placement bounds for the spatial window / 3DGS anchor so ANY position
+ * the user can reach via 6DoF — all the way to the outermost architectural room walls —
+ * is 100% reachable in placement mode without artificial inner air-walls.
+ */
+export function getRoomPlacementBounds(envIdOrMeta, { winDistM = 1.62, baseYOffsetM = 0 } = {}) {
+  const wb = getRoomWalkableBounds(envIdOrMeta);
+  const safeWinDist = Number.isFinite(Number(winDistM)) && Number(winDistM) > 0.1
+    ? Number(winDistM)
+    : 1.62;
+  const safeBaseY = Number.isFinite(Number(baseYOffsetM)) ? Number(baseYOffsetM) : 0;
+
+  let worldMinX;
+  let worldMaxX;
+  let worldMinY;
+  let worldMaxY;
+  let worldMinZ;
+  let worldMaxZ;
+
+  if (wb.isOutdoor) {
+    worldMinX = Math.min(wb.minX, -PLACEMENT_OUTDOOR_EXTENT_M);
+    worldMaxX = Math.max(wb.maxX, PLACEMENT_OUTDOOR_EXTENT_M);
+    worldMinZ = Math.min(wb.minZ, -PLACEMENT_OUTDOOR_EXTENT_M);
+    worldMaxZ = Math.max(wb.maxZ, PLACEMENT_OUTDOOR_EXTENT_M);
+    worldMinY = Math.min(wb.minY, wb.floorY + 0.06, -1.5);
+    worldMaxY = Math.max(wb.maxY, 3.2);
+  } else {
+    let extLeft = wb.leftWall;
+    let extRight = wb.rightWall;
+    let extFront = wb.frontWall;
+    let extBack = wb.backWall;
+    if (Array.isArray(wb.polygon) && wb.polygon.length >= 4) {
+      const yawRad = ((Number(wb.yawDeg) || 0) * Math.PI) / 180;
+      const cosY = Math.cos(yawRad);
+      const sinY = Math.sin(yawRad);
+      for (const pt of wb.polygon) {
+        const wx = pt[0] * cosY + pt[1] * sinY;
+        const wz = -pt[0] * sinY + pt[1] * cosY;
+        if (-wx > extLeft) extLeft = -wx;
+        if (wx > extRight) extRight = wx;
+        if (-wz > extFront) extFront = -wz;
+        if (wz > extBack) extBack = wz;
+      }
+    }
+    worldMinX = Math.min(wb.minX, -(extLeft - PLACEMENT_WALL_MARGIN_M));
+    worldMaxX = Math.max(wb.maxX, extRight - PLACEMENT_WALL_MARGIN_M);
+    worldMinZ = Math.min(wb.minZ, -(extFront - PLACEMENT_WALL_MARGIN_M));
+    worldMaxZ = Math.max(wb.maxZ, extBack - PLACEMENT_WALL_MARGIN_M);
+    worldMinY = Math.min(wb.minY, wb.floorY + 0.06);
+    worldMaxY = Math.max(wb.maxY, wb.ceilY - 0.06);
+  }
+
+  const clampLim = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const minX = +clampLim(Math.min(-1.5, worldMinX), PLACEMENT_SAFETY_LIMITS.minX, 0).toFixed(2);
+  const maxX = +clampLim(Math.max(1.5, worldMaxX), 0, PLACEMENT_SAFETY_LIMITS.maxX).toFixed(2);
+  const minY = +clampLim(Math.min(-1.4, worldMinY - safeBaseY), PLACEMENT_SAFETY_LIMITS.minY, 0).toFixed(2);
+  const maxY = +clampLim(Math.max(1.4, worldMaxY - safeBaseY), 0, PLACEMENT_SAFETY_LIMITS.maxY).toFixed(2);
+  const minZ = +clampLim(Math.min(-1.5, worldMinZ + safeWinDist), PLACEMENT_SAFETY_LIMITS.minZ, 0).toFixed(2);
+  const maxZ = +clampLim(Math.max(1.5, worldMaxZ + safeWinDist), 0, PLACEMENT_SAFETY_LIMITS.maxZ).toFixed(2);
+
+  return {
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    worldMinX: +worldMinX.toFixed(3),
+    worldMaxX: +worldMaxX.toFixed(3),
+    worldMinY: +worldMinY.toFixed(3),
+    worldMaxY: +worldMaxY.toFixed(3),
+    worldMinZ: +worldMinZ.toFixed(3),
+    worldMaxZ: +worldMaxZ.toFixed(3),
+    winDistM: safeWinDist,
+    baseYOffsetM: safeBaseY,
+    isOutdoor: wb.isOutdoor,
+  };
+}
+
+/**
+ * Projects a viewer-space placement delta (dxRight, dyUp, dzNear) into room world space
+ * using the user's current 6DoF viewing quaternion.
+ *   - dxRight > 0: screen right
+ *   - dyUp > 0:    screen up
+ *   - dzNear > 0:  pull closer toward viewer (-forward); dzNear < 0: push farther (+forward)
+ * At identity quaternion (default gaze), returns (dxRight, dyUp, dzNear) unchanged.
+ */
+export function projectViewerPlaceDeltaToWorld(dxRight, dyUp, dzNear, viewerQuat, out = null) {
+  const vx = Number(dxRight) || 0;
+  const vy = Number(dyUp) || 0;
+  const vz = Number(dzNear) || 0;
+  const res = out || [0, 0, 0];
+  let qx = Number(viewerQuat?.[0]) || 0;
+  let qy = Number(viewerQuat?.[1]) || 0;
+  let qz = Number(viewerQuat?.[2]) || 0;
+  let qw = Number(viewerQuat?.[3]);
+  if (!Number.isFinite(qw)) qw = 1;
+  const len = Math.hypot(qx, qy, qz, qw);
+  if (len < 1e-6) {
+    res[0] = vx;
+    res[1] = vy;
+    res[2] = vz;
+    return res;
+  }
+  qx /= len;
+  qy /= len;
+  qz /= len;
+  qw /= len;
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  res[0] = vx + qw * tx + (qy * tz - qz * ty);
+  res[1] = vy + qw * ty + (qz * tx - qx * tz);
+  res[2] = vz + qw * tz + (qx * ty - qy * tx);
+  return res;
+}
+
+/**
+ * Computes a comfortable placement directly in front of the viewer's current 6DoF coordinate & gaze,
+ * facing the viewer (`yawDeg`) and staying inside the active room's placement bounds.
+ */
+export function computeInFrontOfViewerPlacement({
+  headPos = [0, 0, 0],
+  headQuat = [0, 0, 0, 1],
+  envId = 'alpine_terrace',
+  winDistM = 1.62,
+  baseYOffsetM = 0,
+  preferredDistM = null,
+} = {}) {
+  const bounds = getRoomPlacementBounds(envId, { winDistM, baseYOffsetM });
+  const hx = Number(headPos?.[0]) || 0;
+  const hy = Number(headPos?.[1]) || 0;
+  const hz = Number(headPos?.[2]) || 0;
+  const fwd = projectViewerPlaceDeltaToWorld(0, 0, -1, headQuat);
+  const fLen = Math.hypot(fwd[0], fwd[1], fwd[2]);
+  const fx = fLen > 1e-5 ? fwd[0] / fLen : 0;
+  const fy = fLen > 1e-5 ? fwd[1] / fLen : 0;
+  const fz = fLen > 1e-5 ? fwd[2] / fLen : -1;
+
+  const prefDist = Number.isFinite(Number(preferredDistM)) && Number(preferredDistM) > 0.2
+    ? Number(preferredDistM)
+    : Math.min(bounds.winDistM, 1.85);
+
+  // Slab ray-box intersection from headPos along fwd to room walls so standing near a wall places flush in front of it
+  let tMax = prefDist;
+  const clampRayAxis = (orig, dir, lo, hi) => {
+    if (Math.abs(dir) < 1e-5) return;
+    const targetWall = dir > 0 ? hi : lo;
+    const t = (targetWall - orig) / dir;
+    if (t > 0 && t < tMax) tMax = t;
+  };
+  clampRayAxis(hx, fx, bounds.worldMinX, bounds.worldMaxX);
+  clampRayAxis(hy, fy, bounds.worldMinY, bounds.worldMaxY);
+  clampRayAxis(hz, fz, bounds.worldMinZ, bounds.worldMaxZ);
+  const effDist = Math.max(0.45, Math.min(prefDist, tMax));
+
+  const targetX = hx + fx * effDist;
+  const targetY = hy + fy * effDist;
+  const targetZ = hz + fz * effDist;
+  const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const offsetX = +clampVal(targetX, bounds.minX, bounds.maxX).toFixed(2);
+  const offsetY = +clampVal(targetY - bounds.baseYOffsetM, bounds.minY, bounds.maxY).toFixed(2);
+  const offsetZ = +clampVal(targetZ + bounds.winDistM, bounds.minZ, bounds.maxZ).toFixed(2);
+
+  const horizLen = Math.hypot(fx, fz);
+  const yawDeg = horizLen > 1e-4 ? Math.round((Math.atan2(-fx, -fz) * 180) / Math.PI) : 0;
+  const pitchDeg = Math.round(clampVal((Math.asin(clampVal(fy, -1, 1)) * 180) / Math.PI, -85, 85));
+
+  return {
+    preset: 'custom',
+    pitchDeg,
+    yawDeg,
+    rollDeg: 0,
+    offsetX,
+    offsetY,
+    offsetZ,
+  };
+}
+
 function normalizeRoomPolygonCW(poly) {
   if (!Array.isArray(poly) || poly.length < 4) return poly;
   let signedArea2 = 0;

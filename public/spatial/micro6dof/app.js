@@ -7,12 +7,15 @@ import {
   SPATIAL_ENV_CATALOG,
   SPATIAL_ENV_IDS,
   clampHeadPosToRoomAirWall,
+  computeInFrontOfViewerPlacement,
   getRoomMetadata,
+  getRoomPlacementBounds,
   getRoomVantagePresets,
   getRoomWalkableBounds,
   getSpatialEnvCatalog,
   getSpatialEnvIds,
   normalizeSpatialEnvId,
+  projectViewerPlaceDeltaToWorld,
   refreshRoomsManifest,
 } from './visionSpatialEnv.js';
 import { SixDofPoseController, computeOpticalLensShiftLeft, quatToEulerDeg } from './sixDofPoseController.js';
@@ -567,6 +570,7 @@ const dragPlaceBannerEl = document.getElementById('drag-place-banner');
 const dragPlaceLabelEl = document.getElementById('drag-place-label');
 const btnDragPlaceNear = document.getElementById('btn-drag-place-near');
 const btnDragPlaceFar = document.getElementById('btn-drag-place-far');
+const btnDragPlaceHere = document.getElementById('btn-drag-place-here');
 const btnDragPlaceReset = document.getElementById('btn-drag-place-reset');
 const btnDragPlaceDone = document.getElementById('btn-drag-place-done');
 const btnBulletPlacement = document.getElementById('btn-bullet-placement');
@@ -3278,6 +3282,8 @@ function buildNativeV2ViewConfigPayload() {
       effWindowDistM = smartMatch.smartDistM;
     }
   }
+  state._lastNativeWindowDistM = effWindowDistM;
+  state._lastNativeBaseYOffsetM = Number.isFinite(smartMatch?.baseYOffsetM) ? smartMatch.baseYOffsetM : 0;
   const effWindowScale = userCustomScale
     ? calib.windowScale
     : (cooptOptics.recommendedWindowScale ?? calib.windowScale);
@@ -5059,6 +5065,7 @@ function setEnvironment(rawEnvId) {
   if (changed && state.clipId && !captureMode && !evalMode) {
     applyClipSceneTuningForPair(state.clipId, next, { preserveExplicitPose: false, resetToSmartOnMiss: true });
   }
+  syncPlacementUi();
   syncNativePlayerV2ViewConfig();
   if (envSelect) {
     if (!Array.from(envSelect.options).some((o) => o.value === next)) {
@@ -5142,6 +5149,72 @@ function isNonDefaultPlacement(pose) {
   );
 }
 
+function getActivePlacementBounds() {
+  let r = null;
+  let vb = null;
+  let st = null;
+  try { r = renderer; } catch (_) {}
+  try { vb = vrBoxUi; } catch (_) {}
+  try { st = state; } catch (_) {}
+  const nativeDist = (st?.nativePlayerV2Active && Number(st._lastNativeWindowDistM) > 0.2)
+    ? Number(st._lastNativeWindowDistM)
+    : 0;
+  const webDist = Number(r?.winMetrics?.winDistM) || 0;
+  const calibDist = Number(vb?.calib?.windowDistM) || DEFAULT_VR_CALIB.windowDistM;
+  const winDistM = nativeDist || (webDist >= 0.85 ? webDist : calibDist);
+  const baseYOffsetM = (st?.nativePlayerV2Active && Number.isFinite(Number(st._lastNativeBaseYOffsetM)))
+    ? Number(st._lastNativeBaseYOffsetM)
+    : (Number(r?.winMetrics?.baseYOffsetM) || 0);
+  return getRoomPlacementBounds(st?.envId || 'alpine_terrace', { winDistM, baseYOffsetM });
+}
+
+function getActiveViewerPoseForPlacement() {
+  const now = performance.now();
+  const sampled = poseController.sample(now);
+  return resolveActiveVrGazePose(sampled, now);
+}
+
+const _placeDeltaWorldScratch = new Float32Array(3);
+
+function applyViewerRelativePlacementDelta(dxRight, dyUp, dzNear, { persist = false, fromDrag = true } = {}) {
+  const bounds = getActivePlacementBounds();
+  const viewer = getActiveViewerPoseForPlacement();
+  projectViewerPlaceDeltaToWorld(dxRight, dyUp, dzNear, viewer.quat, _placeDeltaWorldScratch);
+  const base = (fromDrag && dragPlaceAccum) ? dragPlaceAccum : { ...state.placementPose };
+  const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const nextX = clampVal((Number(base.offsetX) || 0) + _placeDeltaWorldScratch[0], bounds.minX, bounds.maxX);
+  const nextY = clampVal((Number(base.offsetY) || 0) + _placeDeltaWorldScratch[1], bounds.minY, bounds.maxY);
+  const nextZ = clampVal((Number(base.offsetZ) || 0) + _placeDeltaWorldScratch[2], bounds.minZ, bounds.maxZ);
+  if (fromDrag) {
+    if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
+    dragPlaceAccum.offsetX = nextX;
+    dragPlaceAccum.offsetY = nextY;
+    dragPlaceAccum.offsetZ = nextZ;
+  }
+  return applyPlacementPose(
+    {
+      preset: 'custom',
+      offsetX: nextX,
+      offsetY: nextY,
+      offsetZ: nextZ,
+    },
+    { persist, alignManualView: false, toast: false, fromDrag }
+  );
+}
+
+function bringPlacementInFrontOfViewer({ persist = true } = {}) {
+  const bounds = getActivePlacementBounds();
+  const viewer = getActiveViewerPoseForPlacement();
+  const nextPose = computeInFrontOfViewerPlacement({
+    headPos: viewer.pos,
+    headQuat: viewer.quat,
+    envId: state?.envId || 'alpine_terrace',
+    winDistM: bounds.winDistM,
+    baseYOffsetM: bounds.baseYOffsetM,
+  });
+  return applyPlacementPose(nextPose, { persist, alignManualView: false, toast: false, fromDrag: false });
+}
+
 function alignManualCameraToPlacement() {
   if (poseController.source !== 'manual') return;
   const p = state.placementPose;
@@ -5172,9 +5245,10 @@ function alignManualCameraToPlacement() {
   const pullAmt = steepHoriz ? 0.24 : 0.0;
   const pullX = pullSign * ux * pullAmt;
   const pullZ = pullSign * uz * pullAmt;
-  const camX = Math.max(-2.4, Math.min(2.4, cx + nx * dist + pullX));
-  const camY = Math.max(-0.55, Math.min(1.65, cy + ny * dist));
-  const camZ = Math.max(-2.4, Math.min(2.4, cz + nz * dist + pullZ));
+  const aw = clampHeadPosToRoomAirWall([cx + nx * dist + pullX, cy + ny * dist, cz + nz * dist + pullZ], state.envId);
+  const camX = aw.pos[0];
+  const camY = aw.pos[1];
+  const camZ = aw.pos[2];
   const dx = cx - camX;
   const dy = cy - camY;
   const dz = cz - camZ;
@@ -5186,20 +5260,25 @@ function alignManualCameraToPlacement() {
 
 function syncPlacementUi() {
   const p = state.placementPose;
+  const bounds = getActivePlacementBounds();
   const curPosture = getActivePostureMode();
   const postureLabel = POSTURE_LABELS[curPosture] || '正坐';
-  const setSlider = (id, valId, val, text) => {
+  const setSlider = (id, valId, val, text, minV = null, maxV = null) => {
     const el = document.getElementById(id);
     const vEl = document.getElementById(valId);
-    if (el) el.value = String(val);
+    if (el) {
+      if (Number.isFinite(minV)) el.min = String(+minV.toFixed(2));
+      if (Number.isFinite(maxV)) el.max = String(+maxV.toFixed(2));
+      el.value = String(val);
+    }
     if (vEl) vEl.textContent = text;
   };
   setSlider('place-pitch', 'place-pitch-val', p.pitchDeg, `${p.pitchDeg}°`);
   setSlider('place-yaw', 'place-yaw-val', p.yawDeg, `${p.yawDeg}°`);
   setSlider('place-roll', 'place-roll-val', p.rollDeg, `${p.rollDeg}°`);
-  setSlider('place-y', 'place-y-val', p.offsetY, `${p.offsetY.toFixed(2)} m`);
-  setSlider('place-x', 'place-x-val', p.offsetX, `${p.offsetX.toFixed(2)} m`);
-  setSlider('place-z', 'place-z-val', p.offsetZ, `${p.offsetZ.toFixed(2)} m`);
+  setSlider('place-y', 'place-y-val', p.offsetY, `${p.offsetY.toFixed(2)} m`, bounds.minY, bounds.maxY);
+  setSlider('place-x', 'place-x-val', p.offsetX, `${p.offsetX.toFixed(2)} m`, bounds.minX, bounds.maxX);
+  setSlider('place-z', 'place-z-val', p.offsetZ, `${p.offsetZ.toFixed(2)} m`, bounds.minZ, bounds.maxZ);
 
   const nonDefault = isNonDefaultPlacement(p);
   if (btnPlacement) {
@@ -5360,7 +5439,11 @@ function togglePlacementModal(open) {
 }
 
 function applyPlacementPose(partial, { persist = true, alignManualView = false, toast = false, fromDrag = false } = {}) {
-  const clean = sanitizePlacementPose({ ...state.placementPose, ...(partial || {}) }, state.placementPose);
+  const clean = sanitizePlacementPose(
+    { ...state.placementPose, ...(partial || {}) },
+    state.placementPose,
+    getActivePlacementBounds()
+  );
   const curPosture = getActivePostureMode();
   state.placementPose = clean;
   if (!fromDrag) {
@@ -6066,10 +6149,19 @@ function handleVrAction(actionId, payload = null) {
     case 'placementDelta': {
       const { key, delta } = payload || {};
       if (key && Number.isFinite(delta) && key in state.placementPose) {
-        applyPlacementPose(
-          { preset: 'custom', [key]: (Number(state.placementPose[key]) || 0) + delta },
-          { persist: true, alignManualView: false, toast: false }
-        );
+        if (key === 'offsetX' || key === 'offsetY' || key === 'offsetZ') {
+          applyViewerRelativePlacementDelta(
+            key === 'offsetX' ? delta : 0,
+            key === 'offsetY' ? delta : 0,
+            key === 'offsetZ' ? delta : 0,
+            { persist: true, fromDrag: false }
+          );
+        } else {
+          applyPlacementPose(
+            { preset: 'custom', [key]: (Number(state.placementPose[key]) || 0) + delta },
+            { persist: true, alignManualView: false, toast: false }
+          );
+        }
       }
       break;
     }
@@ -7205,6 +7297,9 @@ window.__MICRO6DOF_TEST__ = {
   resetPlacementPose: (opts = {}) => resetPlacementPose({ persist: opts.persist !== false, alignManualView: opts.alignManualView !== false, toast: false }),
   setDragPlaceMode: (enabled) => setDragPlaceMode(enabled),
   getDragPlaceMode: () => Boolean(state.dragPlaceMode),
+  getPlacementBounds: () => getActivePlacementBounds(),
+  bringPlacementInFrontOfViewer: (opts = {}) => bringPlacementInFrontOfViewer({ persist: opts.persist !== false }),
+  dragPlacePan: (dx, dy, dz) => applyViewerRelativePlacementDelta(dx, dy, dz, { persist: false, fromDrag: true }),
   toggleMonoMoreMenu: (open) => toggleMonoMoreMenu(open),
   toggleBulletMoreMenu: (open) => toggleBulletMoreMenu(open),
   applyHdrSimpleMode: (mode, opts = {}) => applyHdrSimpleMode(mode, { persist: opts.persist !== false, toast: false }),
@@ -7594,19 +7689,7 @@ bindMicro6dofControls({
   },
   onDragPlacePan(dx, dy, dz) {
     if (!state.dragPlaceMode || state.viewMode === 'sbs') return;
-    if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
-    dragPlaceAccum.offsetX = Math.max(-1.5, Math.min(1.5, (Number(dragPlaceAccum.offsetX) || 0) + (Number(dx) || 0)));
-    dragPlaceAccum.offsetY = Math.max(-1.4, Math.min(1.4, (Number(dragPlaceAccum.offsetY) || 0) + (Number(dy) || 0)));
-    dragPlaceAccum.offsetZ = Math.max(-1.2, Math.min(1.2, (Number(dragPlaceAccum.offsetZ) || 0) + (Number(dz) || 0)));
-    applyPlacementPose(
-      {
-        preset: 'custom',
-        offsetX: dragPlaceAccum.offsetX,
-        offsetY: dragPlaceAccum.offsetY,
-        offsetZ: dragPlaceAccum.offsetZ,
-      },
-      { persist: false, alignManualView: false, toast: false, fromDrag: true }
-    );
+    applyViewerRelativePlacementDelta(dx, dy, dz, { persist: false, fromDrag: true });
     schedulePlacementPersist();
   },
   onDragPlaceEnd() {
@@ -7684,6 +7767,9 @@ if (btnBulletDragPlace) {
 if (btnDragPlaceDone) {
   btnDragPlaceDone.addEventListener('click', () => setDragPlaceMode(false));
 }
+if (btnDragPlaceHere) {
+  btnDragPlaceHere.addEventListener('click', () => bringPlacementInFrontOfViewer({ persist: true }));
+}
 if (btnDragPlaceReset) {
   btnDragPlaceReset.addEventListener('click', () => resetPlacementPose({ persist: true, alignManualView: false, toast: false }));
 }
@@ -7694,8 +7780,8 @@ if (btnDragPlaceReset) {
   if (!placeNudgeBtns.length) return;
   const HOLD_DELAY_MS = 110;
   const TAP_STEP_M = 0.08;
-  const BASE_SPEED_MPS = 0.42;
-  const MAX_SPEED_MPS = 0.92;
+  const BASE_SPEED_MPS = 0.55;
+  const MAX_SPEED_MPS = 1.65;
   const RAMP_MS = 520;
   let activeStop = null;
 
@@ -7714,13 +7800,7 @@ if (btnDragPlaceReset) {
 
     const applyZStep = (distM) => {
       if (!Number.isFinite(distM) || distM <= 0) return;
-      if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
-      const nextZ = Math.max(-1.2, Math.min(1.2, (Number(dragPlaceAccum.offsetZ) || 0) + zSign * distM));
-      dragPlaceAccum.offsetZ = nextZ;
-      applyPlacementPose(
-        { preset: 'custom', offsetZ: nextZ },
-        { persist: false, alignManualView: false, toast: false, fromDrag: true }
-      );
+      applyViewerRelativePlacementDelta(0, 0, zSign * distM, { persist: false, fromDrag: true });
       schedulePlacementPersist();
     };
 

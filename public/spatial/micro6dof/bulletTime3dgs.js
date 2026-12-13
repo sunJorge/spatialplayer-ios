@@ -729,9 +729,9 @@ export class BulletTime3dgsController {
       pitchDeg: clampVal(pose.pitchDeg, -95, 95, this.placementPose.pitchDeg),
       yawDeg: clampVal(pose.yawDeg, -180, 180, this.placementPose.yawDeg),
       rollDeg: clampVal(pose.rollDeg, -180, 180, this.placementPose.rollDeg),
-      offsetX: clampVal(pose.offsetX, -2.0, 2.0, this.placementPose.offsetX),
-      offsetY: clampVal(pose.offsetY, -1.6, 1.6, this.placementPose.offsetY),
-      offsetZ: clampVal(pose.offsetZ, -1.5, 1.5, this.placementPose.offsetZ),
+      offsetX: clampVal(pose.offsetX, -12.0, 12.0, this.placementPose.offsetX),
+      offsetY: clampVal(pose.offsetY, -4.0, 4.0, this.placementPose.offsetY),
+      offsetZ: clampVal(pose.offsetZ, -12.0, 12.0, this.placementPose.offsetZ),
     };
     this.placementPose = next;
     const deg2rad = Math.PI / 180.0;

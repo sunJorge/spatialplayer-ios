@@ -177,9 +177,9 @@ export function bindMicro6dofControls(ctx) {
         if (isPlaceModeActive()) {
           const rect = canvas.getBoundingClientRect();
           const minDim = Math.max(240, Math.min(rect.width, rect.height));
-          const dxM = ((midX - lastPinchMidX) / minDim) * 1.15;
-          const dyM = -((midY - lastPinchMidY) / minDim) * 1.15;
-          const dzM = (lastPinchDist > 12 && dist > 12) ? Math.log(dist / lastPinchDist) * 0.65 : 0;
+          const dxM = ((midX - lastPinchMidX) / minDim) * 1.60;
+          const dyM = -((midY - lastPinchMidY) / minDim) * 1.60;
+          const dzM = (lastPinchDist > 12 && dist > 12) ? Math.log(dist / lastPinchDist) * 1.00 : 0;
           if (typeof onDragPlacePan === 'function') {
             onDragPlacePan(dxM, dyM, dzM);
           }

@@ -135,18 +135,34 @@ export const PLACEMENT_PRESETS = Object.freeze([
   }),
 ]);
 
-export function sanitizePlacementPose(raw, base = DEFAULT_PLACEMENT_POSE) {
+export const PLACEMENT_OFFSET_LIMITS = Object.freeze({
+  minX: -12.0,
+  maxX: 12.0,
+  minY: -4.0,
+  maxY: 4.0,
+  minZ: -12.0,
+  maxZ: 12.0,
+});
+
+export function sanitizePlacementPose(raw, base = DEFAULT_PLACEMENT_POSE, bounds = null) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const b = base || DEFAULT_PLACEMENT_POSE;
+  const lim = bounds && typeof bounds === 'object' ? bounds : PLACEMENT_OFFSET_LIMITS;
+  const minX = Number.isFinite(Number(lim.minX)) ? Number(lim.minX) : PLACEMENT_OFFSET_LIMITS.minX;
+  const maxX = Number.isFinite(Number(lim.maxX)) ? Number(lim.maxX) : PLACEMENT_OFFSET_LIMITS.maxX;
+  const minY = Number.isFinite(Number(lim.minY)) ? Number(lim.minY) : PLACEMENT_OFFSET_LIMITS.minY;
+  const maxY = Number.isFinite(Number(lim.maxY)) ? Number(lim.maxY) : PLACEMENT_OFFSET_LIMITS.maxY;
+  const minZ = Number.isFinite(Number(lim.minZ)) ? Number(lim.minZ) : PLACEMENT_OFFSET_LIMITS.minZ;
+  const maxZ = Number.isFinite(Number(lim.maxZ)) ? Number(lim.maxZ) : PLACEMENT_OFFSET_LIMITS.maxZ;
   const preset = typeof src.preset === 'string' && src.preset.trim() ? src.preset.trim() : (b.preset || 'upright');
   return {
     preset,
     pitchDeg: Math.round(clampNum(src.pitchDeg, -95, 95, b.pitchDeg ?? 0)),
     yawDeg: Math.round(clampNum(src.yawDeg, -180, 180, b.yawDeg ?? 0)),
     rollDeg: Math.round(clampNum(src.rollDeg, -180, 180, b.rollDeg ?? 0)),
-    offsetX: +clampNum(src.offsetX, -2.0, 2.0, b.offsetX ?? 0).toFixed(2),
-    offsetY: +clampNum(src.offsetY, -1.6, 1.6, b.offsetY ?? 0).toFixed(2),
-    offsetZ: +clampNum(src.offsetZ, -1.5, 1.5, b.offsetZ ?? 0).toFixed(2),
+    offsetX: +clampNum(src.offsetX, minX, maxX, b.offsetX ?? 0).toFixed(2),
+    offsetY: +clampNum(src.offsetY, minY, maxY, b.offsetY ?? 0).toFixed(2),
+    offsetZ: +clampNum(src.offsetZ, minZ, maxZ, b.offsetZ ?? 0).toFixed(2),
   };
 }
 

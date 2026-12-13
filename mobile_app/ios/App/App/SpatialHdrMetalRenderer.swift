@@ -6654,9 +6654,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let pPitch = min(max(floatParam(pp, "pitchDeg", v2PlacementPitchDeg), -95.0), 95.0)
             let pYaw = min(max(floatParam(pp, "yawDeg", v2PlacementYawDeg), -180.0), 180.0)
             let pRoll = min(max(floatParam(pp, "rollDeg", v2PlacementRollDeg), -180.0), 180.0)
-            let pOx = min(max(floatParam(pp, "offsetX", v2PlacementOffset.x), -2.0), 2.0)
-            let pOy = min(max(floatParam(pp, "offsetY", v2PlacementOffset.y), -1.6), 1.6)
-            let pOz = min(max(floatParam(pp, "offsetZ", v2PlacementOffset.z), -1.5), 1.5)
+            let pOx = min(max(floatParam(pp, "offsetX", v2PlacementOffset.x), -12.0), 12.0)
+            let pOy = min(max(floatParam(pp, "offsetY", v2PlacementOffset.y), -4.0), 4.0)
+            let pOz = min(max(floatParam(pp, "offsetZ", v2PlacementOffset.z), -12.0), 12.0)
             v2PlacementPitchDeg = pPitch
             v2PlacementYawDeg = pYaw
             v2PlacementRollDeg = pRoll

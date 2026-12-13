@@ -126,8 +126,9 @@
   <!-- Active Mono Drag-Placement Pill Banner (only shown while dragging/placing) -->
   <div id="drag-place-banner" class="drag-place-banner frosted-pill hud-chrome mono-chrome" hidden>
     <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位缩放 · 自动记忆</span>
-    <button id="btn-drag-place-near" class="pill-btn nudge-btn" type="button" data-place-nudge="z+" title="短按微调拉近 / 长按无级连续拉近">拉近</button>
-    <button id="btn-drag-place-far" class="pill-btn nudge-btn" type="button" data-place-nudge="z-" title="短按微调推远 / 长按无级连续推远">推远</button>
+    <button id="btn-drag-place-near" class="pill-btn nudge-btn" type="button" data-place-nudge="z+" title="沿当前视线方向微调/长按无级拉近">拉近</button>
+    <button id="btn-drag-place-far" class="pill-btn nudge-btn" type="button" data-place-nudge="z-" title="沿当前视线方向微调/长按无级推远">推远</button>
+    <button id="btn-drag-place-here" class="pill-btn" type="button" title="一键把空间窗口移到当前 6DoF 视线正前方">◎ 移到眼前</button>
     <button id="btn-drag-place-reset" class="pill-btn" type="button">↺ 竖立</button>
     <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
   </div>
@@ -395,7 +396,7 @@
       </div>
       <label class="calib-row place-z-prominent">
         <span>前后远近 Z <em id="place-z-val">0.00 m</em></span>
-        <input id="place-z" type="range" min="-1.20" max="1.20" step="0.02" value="0" />
+        <input id="place-z" type="range" min="-6.00" max="6.00" step="0.02" value="0" />
       </label>
       <details class="exp-details">
         <summary class="exp-details-summary">精细角度与位置微调</summary>
@@ -414,11 +415,11 @@
           </label>
           <label class="calib-row">
             <span>上下高度 Y <em id="place-y-val">0.00 m</em></span>
-            <input id="place-y" type="range" min="-1.40" max="1.40" step="0.02" value="0" />
+            <input id="place-y" type="range" min="-2.00" max="2.50" step="0.02" value="0" />
           </label>
           <label class="calib-row">
             <span>左右位置 X <em id="place-x-val">0.00 m</em></span>
-            <input id="place-x" type="range" min="-1.50" max="1.50" step="0.02" value="0" />
+            <input id="place-x" type="range" min="-6.00" max="6.00" step="0.02" value="0" />
           </label>
         </div>
       </details>
