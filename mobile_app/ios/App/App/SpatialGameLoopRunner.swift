@@ -141,6 +141,7 @@ public final class SpatialGameLoopRunner {
                 "scenarioNumber": scenarioNumber,
                 "timestampIso": isoFmt.string(from: Date()),
                 "platform": "ios",
+                "nativePlayer": !disableNativePlayer,
                 "device": deviceMeta,
                 "peakPssMb": maxPss,
                 "finalPssMb": finalPss,
@@ -292,15 +293,29 @@ public final class SpatialGameLoopRunner {
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
                     var clipOk = (resObj["ok"] as? Bool) ?? false
                     var scDict = (resObj["scenarios"] as? [String: Any]) ?? [:]
-                    for requiredKey in [
+                    // Consumer UI + prewarm check runs in WKWebView regardless of nativePlayer toggle
+                    if let uiDict = scDict["ios_consumer_ui_and_prewarm_3dgs"] as? [String: Any] {
+                        if (uiDict["skipped"] as? Bool) == true || (uiDict["ok"] as? Bool) != true {
+                            clipOk = false
+                        }
+                    } else {
+                        clipOk = false
+                    }
+                    for nativeReqKey in [
                         "fullroom_custom_6dof_rooms",
                         "native_interactive_sanity",
-                        "ios_consumer_ui_and_prewarm_3dgs",
                         "ios_local_room_scan_sandbox"
                     ] {
-                        if let subDict = scDict[requiredKey] as? [String: Any],
-                           (subDict["skipped"] as? Bool) != true,
-                           (subDict["ok"] as? Bool) == false {
+                        if let subDict = scDict[nativeReqKey] as? [String: Any] {
+                            let isSkipped = (subDict["skipped"] as? Bool) == true
+                            if !disableNativePlayer {
+                                if isSkipped || (subDict["ok"] as? Bool) != true {
+                                    clipOk = false
+                                }
+                            } else if !isSkipped && (subDict["ok"] as? Bool) == false {
+                                clipOk = false
+                            }
+                        } else if !disableNativePlayer {
                             clipOk = false
                         }
                     }
@@ -314,8 +329,12 @@ public final class SpatialGameLoopRunner {
                         fSem.signal()
                     }
                     _ = fSem.wait(timeout: .now() + 3.0)
-                    if (fusionSnap["skipped"] as? Bool) != true,
-                       (fusionSnap["ok"] as? Bool) == false {
+                    let fusionSkipped = (fusionSnap["skipped"] as? Bool) == true
+                    if !disableNativePlayer {
+                        if fusionSkipped || (fusionSnap["ok"] as? Bool) != true {
+                            clipOk = false
+                        }
+                    } else if !fusionSkipped && (fusionSnap["ok"] as? Bool) == false {
                         clipOk = false
                     }
                     scDict["zero_headlock_pose_fusion"] = fusionSnap
@@ -337,7 +356,9 @@ public final class SpatialGameLoopRunner {
                     bLock.unlock()
                     var binauralCombined: [String: Any] = (scDict["ios_binaural_spatial_voice"] as? [String: Any]) ?? [:]
                     let jsBinauralSkipped = (binauralCombined["skipped"] as? Bool) == true
-                    let jsLiveOk = jsBinauralSkipped ? true : ((binauralCombined["liveRenderLoopOk"] as? Bool) ?? true)
+                    let jsLiveOk: Bool = jsBinauralSkipped
+                        ? disableNativePlayer
+                        : ((binauralCombined["liveRenderLoopOk"] as? Bool) == true)
                     let hwOk = (hwBinauralSnap["ok"] as? Bool) == true
                     for (bk, bv) in hwBinauralSnap {
                         binauralCombined[bk] = bv
@@ -1346,7 +1367,10 @@ public final class SpatialGameLoopRunner {
               rightAzOk,
               roomRt60LinkOk,
               liveIndoorRt60Sec: bvLeft ? Number(bvLeft.rt60Sec) : null,
-              liveOutdoorRt60Sec: bvRight ? Number(bvRight.rt60Sec) : null
+              liveOutdoorRt60Sec: bvRight ? Number(bvRight.rt60Sec) : null,
+              liveTapCreatedCount: bvRight ? Number(bvRight.tapCreatedCount || 0) : null,
+              liveTapPreparedCount: bvRight ? Number(bvRight.tapPreparedCount || 0) : null,
+              liveTapProcessedFrames: bvRight ? Number(bvRight.tapProcessedFrames || 0) : null
             };
           } catch (bvErr) {
             binauralLiveRes = { skipped: false, liveRenderLoopOk: false, error: String(bvErr && bvErr.message || bvErr) };

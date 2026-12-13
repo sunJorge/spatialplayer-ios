@@ -2469,6 +2469,22 @@ let _bulletDeferredPauseTimer = 0;
 let _bulletSlowLoadNoticeTimer = 0;
 let _bulletTransitionSeq = 0;
 const _nativePrewarmedSpzUrls = new Set();
+const _nativeInflightPrewarmUrls = new Set();
+const MAX_NATIVE_PREWARMED_SPZ_URLS = 16;
+
+function markNativeSpzUrlPrewarmed(rawUrl) {
+  const url = String(rawUrl || '').trim();
+  if (!url) return;
+  if (_nativePrewarmedSpzUrls.has(url)) {
+    _nativePrewarmedSpzUrls.delete(url);
+  }
+  _nativePrewarmedSpzUrls.add(url);
+  while (_nativePrewarmedSpzUrls.size > MAX_NATIVE_PREWARMED_SPZ_URLS) {
+    const oldest = _nativePrewarmedSpzUrls.values().next().value;
+    if (!oldest) break;
+    _nativePrewarmedSpzUrls.delete(oldest);
+  }
+}
 
 function resolveNativeBulletSpzUrl(moment, mode = 'full') {
   if (!moment || !renderer?.bulletTime?.pickMomentAsset) return '';
@@ -2496,15 +2512,35 @@ function clearBulletTransitionTimers() {
   }
 }
 
+async function drainPrewarmResponseStream(resp) {
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+    return;
+  }
+  await resp.arrayBuffer();
+}
+
 function prewarmNativeBulletMomentAsset(moment, mode) {
   const url = resolveNativeBulletSpzUrl(moment, mode);
-  if (url && !_nativePrewarmedSpzUrls.has(url)) {
-    if (state.usingNativeProxy || /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(url)) {
-      fetch(url, { method: 'GET', cache: 'no-store' })
-        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-        .then(() => { _nativePrewarmedSpzUrls.add(url); })
-        .catch(() => {});
-    }
+  if (!url || _nativePrewarmedSpzUrls.has(url) || _nativeInflightPrewarmUrls.has(url)) return;
+  if (state.usingNativeProxy || /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(url)) {
+    _nativeInflightPrewarmUrls.add(url);
+    fetch(url, { method: 'GET', cache: 'no-store' })
+      .then((r) => drainPrewarmResponseStream(r))
+      .then(() => { markNativeSpzUrlPrewarmed(url); })
+      .catch(() => {})
+      .finally(() => { _nativeInflightPrewarmUrls.delete(url); });
   }
 }
 
@@ -3335,6 +3371,7 @@ async function clearLocalCache(scope = 'all') {
     const result = await dispPlugin.clearCache({ scope: effScope });
     if (effScope === 'all' || effScope === 'spz' || effScope === 'media') {
       _nativePrewarmedSpzUrls.clear();
+      _nativeInflightPrewarmUrls.clear();
       _lastPrewarmedBulletKey = '';
     }
     const stats = await refreshLocalCacheStatus();
@@ -4269,7 +4306,7 @@ async function configureNativePlayerV2({
   state.nativeHdrMetalActive = true;
   state.nativeHdr3dgsActive = mode === 'splat3dgs';
   if (mode === 'splat3dgs' && pickedSpz?.resolvedUrl) {
-    _nativePrewarmedSpzUrls.add(String(pickedSpz.resolvedUrl));
+    markNativeSpzUrlPrewarmed(pickedSpz.resolvedUrl);
   }
   state.usingNativeHdSpz = mode === 'splat3dgs' ? Boolean(pickedSpz?.usingNativeHd) : false;
   state.nativeHdrPlaying = typeof res.playing === 'boolean' ? res.playing : wantPlaying;
@@ -4390,7 +4427,7 @@ async function activateNativeHdr3dgsForMoment(moment, targetMode = 'full') {
     state.nativeHdr3dgsActive = true;
     state.usingNativeHdSpz = Boolean(picked.usingNativeHd);
     if (picked.resolvedUrl) {
-      _nativePrewarmedSpzUrls.add(String(picked.resolvedUrl));
+      markNativeSpzUrlPrewarmed(picked.resolvedUrl);
     }
     state.hdrEngineKind = 'ios_metal_edr';
     if (renderer && typeof renderer.setNativeHdrMetalActive === 'function') {
