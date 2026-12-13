@@ -2468,6 +2468,22 @@ let _lastPrewarmAttemptMs = 0;
 let _bulletDeferredPauseTimer = 0;
 let _bulletSlowLoadNoticeTimer = 0;
 let _bulletTransitionSeq = 0;
+const _nativePrewarmedSpzUrls = new Set();
+
+function resolveNativeBulletSpzUrl(moment, mode = 'full') {
+  if (!moment || !renderer?.bulletTime?.pickMomentAsset) return '';
+  const picked = renderer.bulletTime.pickMomentAsset(moment, mode || state.bulletPlacementMode || 'full', {
+    urlResolver: apiUrl,
+    preferNativeHd: isNativeFlagship3dgsCapable(),
+    nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
+  });
+  return picked?.resolvedUrl ? String(picked.resolvedUrl) : '';
+}
+
+function isNativeBulletMomentPrewarmed(moment, mode = 'full') {
+  const url = resolveNativeBulletSpzUrl(moment, mode);
+  return Boolean(url && _nativePrewarmedSpzUrls.has(url));
+}
 
 function clearBulletTransitionTimers() {
   if (_bulletDeferredPauseTimer) {
@@ -2487,30 +2503,16 @@ function prewarmBulletMomentTarget(moment) {
   if (key === _lastPrewarmedBulletKey) return;
   _lastPrewarmedBulletKey = key;
 
-  if (canUseNativeMetal3dgs()) {
-    // Never load 250MB SparkJS WASM when Native Metal 3DGS EDR will handle Bullet Time!
-    // Instead silently warm iOS ProxyMediaRamCache over 127.0.0.1 if using the native loopback proxy.
-    if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
-      const picked = renderer.bulletTime.pickMomentAsset(moment, mode, {
-        urlResolver: apiUrl,
-        preferNativeHd: isNativeFlagship3dgsCapable(),
-        nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
-      });
-      if (picked?.resolvedUrl) {
-        fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
-      }
-    }
-    return;
-  }
-  if (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) {
-    if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
-      const picked = renderer.bulletTime.pickMomentAsset(moment, mode, {
-        urlResolver: apiUrl,
-        preferNativeHd: isNativeFlagship3dgsCapable(),
-        nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
-      });
-      if (picked?.resolvedUrl) {
-        fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
+  if (canUseNativeMetal3dgs() || (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false)) {
+    // Never load 250MB SparkJS WASM when Native Metal/GLES 3DGS will handle Bullet Time!
+    // Silently warm iOS/Android ProxyMediaRamCache (or local loopback) and mark SPZ warm for zero-popup entry.
+    const url = resolveNativeBulletSpzUrl(moment, mode);
+    if (url && !_nativePrewarmedSpzUrls.has(url)) {
+      if (state.usingNativeProxy || /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(url)) {
+        fetch(url, { method: 'GET', cache: 'no-store' })
+          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+          .then(() => { _nativePrewarmedSpzUrls.add(url); })
+          .catch(() => {});
       }
     }
     return;
@@ -2588,9 +2590,9 @@ async function enterBulletTime(opts = {}) {
   const useNativeV2 = canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false;
   const useNative3dgs = !useNativeV2 && canUseNativeMetal3dgs();
   const isImmediate = Boolean(opts.immediate);
-  const isPrewarmed = !useNativeV2 && !useNative3dgs && Boolean(
-    renderer.isBulletMomentPrewarmed?.(moment, { placementMode: targetMode, urlResolver: apiUrl })
-  );
+  const isPrewarmed = (useNativeV2 || useNative3dgs)
+    ? isNativeBulletMomentPrewarmed(moment, targetMode)
+    : Boolean(renderer.isBulletMomentPrewarmed?.(moment, { placementMode: targetMode, urlResolver: apiUrl }));
   clearBulletTransitionTimers();
   const transitionToken = ++_bulletTransitionSeq;
 
@@ -2631,7 +2633,10 @@ async function enterBulletTime(opts = {}) {
     bulletStatusEl.textContent = '';
   }
   if (!isPrewarmed && !isImmediate && !captureMode) {
-    // Suppress loading text/toast completely on prewarmed & fast (<340ms) transitions so entry feels effortless!
+    // Suppress loading text/toast completely on prewarmed & fast transitions so entry feels effortless!
+    // On Native Metal/GLES, live 60fps 6DoF video stays rendered in-place during ~1s local CPU unpack, so only
+    // show subtle slow-load notice if an un-prewarmed remote download takes > 1800ms (340ms on WebGL).
+    const slowLoadDelayMs = (useNativeV2 || useNative3dgs) ? 1800 : 340;
     _bulletSlowLoadNoticeTimer = setTimeout(() => {
       _bulletSlowLoadNoticeTimer = 0;
       if (transitionToken !== _bulletTransitionSeq || !state.bulletActive) return;
@@ -2642,7 +2647,7 @@ async function enterBulletTime(opts = {}) {
       if (state.viewMode === 'sbs') {
         vrBoxUi.showToast(`3DGS ${moment.label || moment.id}…`, 1800);
       }
-    }, 340);
+    }, slowLoadDelayMs);
   }
 
   try {
@@ -3318,7 +3323,12 @@ async function clearLocalCache(scope = 'all') {
     btnCacheClear.textContent = '清理中…';
   }
   try {
-    const result = await dispPlugin.clearCache({ scope: scope || 'all' });
+    const effScope = String(scope || 'all').toLowerCase();
+    const result = await dispPlugin.clearCache({ scope: effScope });
+    if (effScope === 'all' || effScope === 'spz' || effScope === 'media') {
+      _nativePrewarmedSpzUrls.clear();
+      _lastPrewarmedBulletKey = '';
+    }
     const stats = await refreshLocalCacheStatus();
     const msg = '已清理本地缓存';
     if (localCacheStatusEl && (!stats || stats.totalBytes <= 0)) {
@@ -4250,6 +4260,9 @@ async function configureNativePlayerV2({
   state.nativePlayerV2Mode = mode;
   state.nativeHdrMetalActive = true;
   state.nativeHdr3dgsActive = mode === 'splat3dgs';
+  if (mode === 'splat3dgs' && pickedSpz?.resolvedUrl) {
+    _nativePrewarmedSpzUrls.add(String(pickedSpz.resolvedUrl));
+  }
   state.usingNativeHdSpz = mode === 'splat3dgs' ? Boolean(pickedSpz?.usingNativeHd) : false;
   state.nativeHdrPlaying = typeof res.playing === 'boolean' ? res.playing : wantPlaying;
   if (Number.isFinite(res.currentTimeSec) && res.currentTimeSec >= 0) {
@@ -4368,6 +4381,9 @@ async function activateNativeHdr3dgsForMoment(moment, targetMode = 'full') {
     state.nativeHdrMetalActive = false;
     state.nativeHdr3dgsActive = true;
     state.usingNativeHdSpz = Boolean(picked.usingNativeHd);
+    if (picked.resolvedUrl) {
+      _nativePrewarmedSpzUrls.add(String(picked.resolvedUrl));
+    }
     state.hdrEngineKind = 'ios_metal_edr';
     if (renderer && typeof renderer.setNativeHdrMetalActive === 'function') {
       renderer.setNativeHdrMetalActive(false);
@@ -7812,7 +7828,11 @@ window.__MICRO6DOF_TEST__ = {
   loadClip,
   enterBulletTime,
   exitBulletTime,
-  isBulletMomentPrewarmed: (moment, opts = {}) => Boolean(renderer?.isBulletMomentPrewarmed?.(moment, { urlResolver: apiUrl, ...opts })),
+  isBulletMomentPrewarmed: (moment, opts = {}) => (
+    ((canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) || canUseNativeMetal3dgs())
+      ? isNativeBulletMomentPrewarmed(moment, opts.placementMode || state.bulletPlacementMode || 'full')
+      : Boolean(renderer?.isBulletMomentPrewarmed?.(moment, { urlResolver: apiUrl, ...opts }))
+  ),
   maybePrewarmNearestBulletMoment: (force = true) => maybePrewarmNearestBulletMoment(force),
   setDevTelemetryVisible: (visible, opts = {}) => setDevTelemetryVisible(visible, opts),
   getDevTelemetryVisible: () => Boolean(devTelemetryVisible),
