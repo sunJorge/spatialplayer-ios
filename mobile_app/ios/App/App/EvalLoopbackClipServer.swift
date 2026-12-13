@@ -461,6 +461,38 @@ private final class EvalConnectionHandler: @unchecked Sendable {
             return
         }
 
+        if (method == "GET" || method == "HEAD") && pathOnly.hasPrefix("/spatial/micro6dof/assets/") {
+            let rawRel = String(pathOnly.dropFirst("/spatial/micro6dof/assets/".count))
+            let parts = rawRel.split(separator: "/").map { $0.removingPercentEncoding ?? String($0) }.filter { !$0.isEmpty }
+            guard !parts.isEmpty,
+                  !parts.contains(".."),
+                  !parts.contains(".") else {
+                sendSimpleResponse(status: 403, reason: "Forbidden", contentType: "text/plain", body: Data("Forbidden".utf8))
+                return
+            }
+            let cleanRel = parts.joined(separator: "/")
+            var candidateRoots: [URL] = [
+                clipsRoot.appendingPathComponent("_eval_room_assets", isDirectory: true)
+            ]
+            if let bundleRes = Bundle.main.resourceURL {
+                candidateRoots.append(bundleRes.appendingPathComponent("public/spatial/micro6dof/assets", isDirectory: true))
+            }
+            for baseRoot in candidateRoots {
+                let rootStd = baseRoot.standardizedFileURL.path
+                let rootPrefix = rootStd.hasSuffix("/") ? rootStd : (rootStd + "/")
+                let fileUrl = baseRoot.appendingPathComponent(cleanRel).standardizedFileURL
+                var isDir: ObjCBool = false
+                if fileUrl.path.hasPrefix(rootPrefix),
+                   FileManager.default.fileExists(atPath: fileUrl.path, isDirectory: &isDir),
+                   !isDir.boolValue {
+                    serveRangeFile(url: fileUrl, rangeHeader: headers["range"], headOnly: headOnly)
+                    return
+                }
+            }
+            sendSimpleResponse(status: 404, reason: "Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
+            return
+        }
+
         var mediaRel: String? = nil
         if pathOnly.hasPrefix("/spatial_library/") {
             mediaRel = String(pathOnly.dropFirst("/spatial_library/".count))
@@ -701,9 +733,13 @@ private final class EvalConnectionHandler: @unchecked Sendable {
     private func guessMime(_ name: String) -> String {
         let low = name.lowercased()
         if low.hasSuffix(".mp4") || low.hasSuffix(".m4v") { return "video/mp4" }
+        if low.hasSuffix(".m4a") { return "audio/mp4" }
+        if low.hasSuffix(".wav") { return "audio/wav" }
         if low.hasSuffix(".json") { return "application/json; charset=utf-8" }
         if low.hasSuffix(".png") { return "image/png" }
         if low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") { return "image/jpeg" }
+        if low.hasSuffix(".webp") { return "image/webp" }
+        if low.hasSuffix(".sm3d") || low.hasSuffix(".spz") { return "application/octet-stream" }
         return "application/octet-stream"
     }
 }

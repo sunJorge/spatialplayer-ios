@@ -292,15 +292,17 @@ public final class SpatialGameLoopRunner {
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
                     var clipOk = (resObj["ok"] as? Bool) ?? false
                     var scDict = (resObj["scenarios"] as? [String: Any]) ?? [:]
-                    if let roomDict = scDict["fullroom_custom_6dof_rooms"] as? [String: Any],
-                       (roomDict["skipped"] as? Bool) != true,
-                       (roomDict["ok"] as? Bool) == false {
-                        clipOk = false
-                    }
-                    if let sanityDict = scDict["native_interactive_sanity"] as? [String: Any],
-                       (sanityDict["skipped"] as? Bool) != true,
-                       (sanityDict["ok"] as? Bool) == false {
-                        clipOk = false
+                    for requiredKey in [
+                        "fullroom_custom_6dof_rooms",
+                        "native_interactive_sanity",
+                        "ios_consumer_ui_and_prewarm_3dgs",
+                        "ios_local_room_scan_sandbox"
+                    ] {
+                        if let subDict = scDict[requiredKey] as? [String: Any],
+                           (subDict["skipped"] as? Bool) != true,
+                           (subDict["ok"] as? Bool) == false {
+                            clipOk = false
+                        }
                     }
                     // 10. Direct Swift NativePoseFusionEngine zero-head-lock hardware self-test (no WKWebView bridge overhead)
                     var fusionSnap: [String: Any] = ["skipped": true]
@@ -317,9 +319,28 @@ public final class SpatialGameLoopRunner {
                         clipOk = false
                     }
                     scDict["zero_headlock_pose_fusion"] = fusionSnap
+
+                    // 11. Merge live render-loop binaural voice linkage with Swift MTAudioProcessingTap CoreAudio PCM self-test
+                    let hwBinaural = SpatialHdrMetalView.runNativeBinauralVoiceSelfTest()
+                    var binauralCombined: [String: Any] = (scDict["ios_binaural_spatial_voice"] as? [String: Any]) ?? [:]
+                    let jsBinauralSkipped = (binauralCombined["skipped"] as? Bool) == true
+                    let jsLiveOk = jsBinauralSkipped ? true : ((binauralCombined["liveRenderLoopOk"] as? Bool) ?? true)
+                    let hwOk = (hwBinaural["ok"] as? Bool) == true
+                    for (bk, bv) in hwBinaural {
+                        binauralCombined[bk] = bv
+                    }
+                    binauralCombined["skipped"] = false
+                    binauralCombined["hwTapDspOk"] = hwOk
+                    binauralCombined["liveRenderLoopOk"] = jsLiveOk
+                    binauralCombined["ok"] = (hwOk && jsLiveOk)
+                    if (binauralCombined["ok"] as? Bool) == false {
+                        clipOk = false
+                    }
+                    scDict["ios_binaural_spatial_voice"] = binauralCombined
+
                     clipRec["ok"] = clipOk
                     clipRec["scenarios"] = scDict
-                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipOk) fusionOk=\(fusionSnap["ok"] ?? false)")
+                    NSLog("[SpatialGameLoop] Finished clip \(cid) ok=\(clipOk) fusionOk=\(fusionSnap["ok"] ?? false) binauralOk=\(binauralCombined["ok"] ?? false)")
                 } else {
                     clipRec["ok"] = false
                     clipRec["error"] = "Unparseable JS scenario result"
@@ -542,6 +563,7 @@ public final class SpatialGameLoopRunner {
           const root = document.documentElement;
           return Boolean(root && (root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active')));
         }
+        const isMinimalVmStub = typeof document.getElementById !== 'function';
 
         async function captureEvalPngDataUrl() {
           assertEvalActive();
@@ -602,6 +624,15 @@ public final class SpatialGameLoopRunner {
         await settleFrames(8);
 
         const scenarios = {};
+
+        // Hold neutral envDim=1.0 across SDR/HDR baseline captures (1-4) so auto theater-dim decay during FPS bench
+        // does not dim the room backdrop between Scenario 1 and Scenario 2; theater auto-dim (0.70) is tested in 9d.
+        if (typeof api.setTheaterDimLevel === 'function') {
+          api.setTheaterDimLevel('off');
+        }
+        if (!isMinimalVmStub && isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function') {
+          try { await sd.setViewConfig({ envDim: 1.0 }); } catch (_e) {}
+        }
 
         // 1. Mono Neutral SDR baseline + real GPU FPS bench
         window.__EVAL_STAGE__ = targetClip + ':1_mono_sdr';
@@ -676,6 +707,9 @@ public final class SpatialGameLoopRunner {
           renderDiag: lowStats.renderDiag,
           nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
+        if (typeof api.setTheaterDimLevel === 'function') {
+          api.setTheaterDimLevel('light');
+        }
 
         // 5. Dynamic 60Hz 6DoF walk-in + 6-frame fixed-occluder reverse-drift injection
         window.__EVAL_STAGE__ = targetClip + ':5_occluder_replay';
@@ -939,6 +973,25 @@ public final class SpatialGameLoopRunner {
             const bedMonoPng = await captureEvalPngDataUrl();
             const bedMonoFile = targetClip + '__bedroom_custom_mono.png';
             const bedMonoUp = await uploadPng(bedMonoFile, bedMonoPng);
+            const rBedCheck = await sd.setViewConfig({ environmentId: 'cozy_pink_bedroom', viewMode: 'mono' });
+            const bedPs = (rBedCheck && rBedCheck.poseState) ? rBedCheck.poseState : ((rBedMono && rBedMono.poseState) ? rBedMono.poseState : null);
+            const bedLoadedMeshes = (bedPs && Array.isArray(bedPs.loadedMeshes)) ? bedPs.loadedMeshes : [];
+            const daybedMesh = bedLoadedMeshes.find((m) => m && m.id === 'pink_single_daybed') || null;
+            const daybedDims = (daybedMesh && Array.isArray(daybedMesh.dimsM) && daybedMesh.dimsM.length >= 3) ? daybedMesh.dimsM.map(Number) : [0, 0, 0];
+            const daybedHorizMax = Math.max(daybedDims[0] || 0, daybedDims[2] || 0);
+            const daybedHorizMin = Math.min(daybedDims[0] || 0, daybedDims[2] || 0);
+            const daybedHeight = daybedDims[1] || 0;
+            const pinkDaybedTrueScaleOk = Boolean(
+              daybedMesh &&
+              Math.abs(Number(daybedMesh.scale) - 1.0) < 0.02 &&
+              daybedHorizMax >= 1.85 &&
+              daybedHorizMin >= 0.90 &&
+              daybedHeight >= 0.78 &&
+              daybedMesh.hasAlbedo === true &&
+              daybedMesh.hasNormal === true &&
+              daybedMesh.hasOrm === true
+            );
+            const bedHasSh9 = Boolean(bedPs && bedPs.hasSh9 === true);
 
             // Real Mono -> VR SBS handoff via manualOffset + live VR yaw (+45 deg) replay (verifies 0 Dutch-roll!)
             await api.setViewMode('sbs');
@@ -982,7 +1035,7 @@ public final class SpatialGameLoopRunner {
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(true); }
             const bedCutoutPose = { x: -0.38, y: 0.0, z: 0.12, yawDeg: 14, pitchDeg: -4, rollDeg: 0 };
             api.setHeadPose(bedCutoutPose);
-            await sd.setViewConfig({
+            const rBedCutout = await sd.setViewConfig({
               environmentId: 'cozy_pink_bedroom',
               viewMode: 'mono',
               videoBgRemoved: true,
@@ -995,6 +1048,15 @@ public final class SpatialGameLoopRunner {
             const bedCutoutUp = await uploadPng(bedCutoutFile, bedCutoutPng);
             const pssAfterBedroomCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
             const memAfterBedroomCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const cutPs = (rBedCutout && rBedCutout.poseState) ? rBedCutout.poseState : null;
+            const cutSubjLight = (cutPs && cutPs.subjectLighting) ? cutPs.subjectLighting : null;
+            const rimVec = (cutSubjLight && Array.isArray(cutSubjLight.rimVec2D)) ? cutSubjLight.rimVec2D.map(Number) : [0, 0];
+            const castVec = (cutSubjLight && Array.isArray(cutSubjLight.castVecXZ)) ? cutSubjLight.castVecXZ.map(Number) : [0, 0];
+            const sh9AndSubjectLightOk = Boolean(
+              bedHasSh9 &&
+              Math.hypot(rimVec[0] || 0, rimVec[1] || 0) >= 0.08 &&
+              Math.hypot(castVec[0] || 0, castVec[1] || 0) >= 0.05
+            );
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({ videoBgRemoved: false });
 
@@ -1095,6 +1157,43 @@ public final class SpatialGameLoopRunner {
             const deckSkyLoaded = Boolean(deckPs && deckPs.skyLoaded === true);
             const deckEnvDimApplied = Boolean(deckPs && Number.isFinite(Number(deckPs.envDim)) && Math.abs(Number(deckPs.envDim) - 0.70) < 0.02);
 
+            // 9e. cl_snow_cabin online dynamic room + Metal aliveSnowMixMtl + outsideInf + 3 PBR cabin meshes (v2.3.42)
+            if (typeof api.refreshRoomsManifest === 'function') {
+              try { await api.refreshRoomsManifest({ force: true }); } catch (_e) {}
+            }
+            await api.setViewMode('mono');
+            await waitRoomReady('cl_snow_cabin');
+            const cabinPose = { x: -0.35, y: 0.0, z: 0.20, yawDeg: -18, pitchDeg: -4, rollDeg: 0 };
+            api.setHeadPose(cabinPose);
+            const rCabinMono = await sd.setViewConfig({
+              environmentId: 'cl_snow_cabin',
+              viewMode: 'mono',
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...cabinPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const cabinMonoPng = await captureEvalPngDataUrl();
+            const cabinMonoFile = targetClip + '__snow_cabin_mono.png';
+            const cabinMonoUp = await uploadPng(cabinMonoFile, cabinMonoPng);
+            const pssAfterSnowCabin = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterSnowCabin = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const rCabinSnap = await sd.setViewConfig({ environmentId: 'cl_snow_cabin', viewMode: 'mono' });
+            const cabinPs = (rCabinSnap && rCabinSnap.poseState) ? rCabinSnap.poseState : ((rCabinMono && rCabinMono.poseState) ? rCabinMono.poseState : null);
+            const snowCabinOk = Boolean(
+              cabinMonoUp.saved &&
+              cabinPs &&
+              cabinPs.activePanoKey === 'cl_snow_cabin' &&
+              cabinPs.panoLoaded === true &&
+              cabinPs.aliveLoaded === true &&
+              Number(cabinPs.snowAmt) >= 0.95 &&
+              cabinPs.outsideInf === true &&
+              cabinPs.hasSh9 === true &&
+              cabinPs.meshesLoaded === true &&
+              Number(cabinPs.activeMeshesCount) === 3
+            );
+
             // Restore clean neutral state
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({
@@ -1112,19 +1211,28 @@ public final class SpatialGameLoopRunner {
 
             fullRoomRes.skipped = false;
             fullRoomRes.ok = Boolean(
-              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved && deckMonoUp.saved &&
-              (rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox === true) &&
+              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved && deckMonoUp.saved && cabinMonoUp.saved &&
+              (bedPs && bedPs.exactRoomBox === true) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
-              (rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false) &&
+              (bedPs && bedPs.meshesLoaded !== false) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false) &&
+              pinkDaybedTrueScaleOk && sh9AndSubjectLightOk && snowCabinOk &&
               deckPanoLoaded && deckAliveLoaded && deckSkyLoaded && deckEnvDimApplied &&
               vrHandoffPosRetained && vrHandoffRollDeg < 0.5 &&
               (awState && awState.clamped === true && awState.wall === 'left' && Array.isArray(awState.pos) && awState.pos[0] > -3.90)
             );
-            fullRoomRes.bedroomExactRoomBox = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox);
+            fullRoomRes.bedroomExactRoomBox = Boolean(bedPs && bedPs.exactRoomBox);
             fullRoomRes.villaExactRoomBox = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox);
-            fullRoomRes.bedroomMeshesLoaded = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false);
+            fullRoomRes.bedroomMeshesLoaded = Boolean(bedPs && bedPs.meshesLoaded !== false);
             fullRoomRes.villaMeshesLoaded = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false);
+            fullRoomRes.pinkDaybedTrueScaleOk = pinkDaybedTrueScaleOk;
+            fullRoomRes.pinkDaybedDimsM = daybedDims;
+            fullRoomRes.sh9AndSubjectLightOk = sh9AndSubjectLightOk;
+            fullRoomRes.subjectLighting = cutSubjLight;
+            fullRoomRes.snowCabinOk = snowCabinOk;
+            fullRoomRes.snowCabinSnowAmt = cabinPs ? Number(cabinPs.snowAmt) : null;
+            fullRoomRes.snowCabinOutsideInf = Boolean(cabinPs && cabinPs.outsideInf === true);
+            fullRoomRes.snowCabinMeshesCount = cabinPs ? Number(cabinPs.activeMeshesCount) : 0;
             fullRoomRes.alpineDeckPanoLoaded = deckPanoLoaded;
             fullRoomRes.alpineDeckAliveLoaded = deckAliveLoaded;
             fullRoomRes.alpineDeckSkyLoaded = deckSkyLoaded;
@@ -1139,7 +1247,8 @@ public final class SpatialGameLoopRunner {
               afterBedroom3dgs: pssAfterBedroom3dgs,
               afterVillaMono: pssAfterVillaMono,
               afterAirWall: pssAfterAirWall,
-              afterAlpineDeck: pssAfterAlpineDeck
+              afterAlpineDeck: pssAfterAlpineDeck,
+              afterSnowCabin: pssAfterSnowCabin
             };
             fullRoomRes.memoryBreakdownByStage = {
               afterBedroomSbs: memAfterBedroomSbs,
@@ -1147,7 +1256,8 @@ public final class SpatialGameLoopRunner {
               afterBedroom3dgs: memAfterBedroom3dgs,
               afterVillaMono: memAfterVillaMono,
               afterAirWall: memAfterAirWall,
-              afterAlpineDeck: memAfterAlpineDeck
+              afterAlpineDeck: memAfterAlpineDeck,
+              afterSnowCabin: memAfterSnowCabin
             };
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
@@ -1157,7 +1267,8 @@ public final class SpatialGameLoopRunner {
               villaCustomMono: villaMonoUp.saved ? villaMonoFile : null,
               villaCustomSbs: villaSbsUp.saved ? villaSbsFile : null,
               villaAirWall: airWallUp.saved ? airWallFile : null,
-              alpineDeckMono: deckMonoUp.saved ? deckMonoFile : null
+              alpineDeckMono: deckMonoUp.saved ? deckMonoFile : null,
+              snowCabinMono: cabinMonoUp.saved ? cabinMonoFile : null
             };
           } catch (frErr) {
             fullRoomRes.skipped = false;
@@ -1166,6 +1277,307 @@ public final class SpatialGameLoopRunner {
           }
         }
         scenarios.fullroom_custom_6dof_rooms = fullRoomRes;
+
+        // 11. Live 60Hz render-loop 3D spatial voice azimuth + room RT60 linkage (merged with Swift MTAudioProcessingTap self-test)
+        let binauralLiveRes = { skipped: true };
+        if (!isMinimalVmStub && isNativeActiveNow() && sd && typeof sd.setViewConfig === 'function') {
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':11_binaural_spatial_voice';
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'mono',
+              manualHeadPose: { x: 0, y: 0, z: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+              manualOffset: { clear: true },
+              placementPose: { pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: -0.80, offsetY: 0.0, offsetZ: 0.0 }
+            });
+            await settleFrames(6);
+            const rBvLeft = await sd.setViewConfig({ environmentId: 'cozy_pink_bedroom' });
+            const bvLeft = (rBvLeft && rBvLeft.poseState && rBvLeft.poseState.binauralVoice) ? rBvLeft.poseState.binauralVoice : null;
+
+            await sd.setViewConfig({
+              environmentId: 'cl_alpine_deck',
+              viewMode: 'mono',
+              manualHeadPose: { x: 0, y: 0, z: 0, yawDeg: 0, pitchDeg: 0, rollDeg: 0 },
+              manualOffset: { clear: true },
+              placementPose: { pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0.80, offsetY: 0.0, offsetZ: 0.0 }
+            });
+            await settleFrames(6);
+            const rBvRight = await sd.setViewConfig({ environmentId: 'cl_alpine_deck' });
+            const bvRight = (rBvRight && rBvRight.poseState && rBvRight.poseState.binauralVoice) ? rBvRight.poseState.binauralVoice : null;
+
+            await sd.setViewConfig({
+              environmentId: 'alpine_terrace',
+              placementPose: { pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
+              manualHeadPose: { clear: true }
+            });
+
+            const leftAzOk = Boolean(
+              bvLeft &&
+              Number(bvLeft.highGainL) > Number(bvLeft.highGainR) + 0.18 &&
+              Number(bvLeft.itdSecR) > Number(bvLeft.itdSecL) + 0.00008
+            );
+            const rightAzOk = Boolean(
+              bvRight &&
+              Number(bvRight.highGainR) > Number(bvRight.highGainL) + 0.18 &&
+              Number(bvRight.itdSecL) > Number(bvRight.itdSecR) + 0.00008
+            );
+            const roomRt60LinkOk = Boolean(
+              bvLeft && bvRight &&
+              Number(bvLeft.rt60Sec) > Number(bvRight.rt60Sec) + 0.12 &&
+              Number(bvLeft.wetSend) > Number(bvRight.wetSend) + 0.03
+            );
+            binauralLiveRes = {
+              skipped: false,
+              liveRenderLoopOk: Boolean(leftAzOk && rightAzOk && roomRt60LinkOk),
+              leftAzOk,
+              rightAzOk,
+              roomRt60LinkOk,
+              liveIndoorRt60Sec: bvLeft ? Number(bvLeft.rt60Sec) : null,
+              liveOutdoorRt60Sec: bvRight ? Number(bvRight.rt60Sec) : null
+            };
+          } catch (bvErr) {
+            binauralLiveRes = { skipped: false, liveRenderLoopOk: false, error: String(bvErr && bvErr.message || bvErr) };
+          }
+        }
+        scenarios.ios_binaural_spatial_voice = binauralLiveRes;
+
+        // 12. Consumer Stratified UI + VR Glasses Quick Presets + 3DGS Silent Zero-Popup Warm Entry (v2.3.42)
+        let uiPrewarmRes = { skipped: true };
+        if (!isMinimalVmStub) {
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':12_consumer_ui_prewarm_3dgs';
+            const topBar = document.querySelector('header.top-bar');
+            const topBarHasRawTelemetry = Boolean(topBar && topBar.querySelector('#pose-readout, #pose-source-badge, #fps-readout'));
+            const devStrip = document.getElementById('dev-telemetry-strip');
+            const devTelemetryHiddenByDefault = Boolean(
+              devStrip &&
+              devStrip.hidden === true &&
+              (typeof api.getDevTelemetryVisible !== 'function' || api.getDevTelemetryVisible() === false)
+            );
+            const advDetails = document.getElementById('calib-advanced-details');
+            const advancedDrawerCollapsedByDefault = Boolean(advDetails && advDetails.open === false);
+            const advancedSlidersCount = advDetails ? advDetails.querySelectorAll('input[type="range"]').length : 0;
+            const vrPresetCount = document.querySelectorAll('.vr-preset-btn[data-vr-preset]').length;
+            const quickIpdCount = document.querySelectorAll('.ipd-quick-btn[data-ipd-quick]').length;
+            const envOptionValues = Array.from(document.querySelectorAll('#env-select option')).map((o) => o.value);
+            const retiredExcludedFromSelector = !envOptionValues.includes('alpine_terrace') &&
+              !envOptionValues.includes('sky_lounge') &&
+              !envOptionValues.includes('vision_mountain') &&
+              !envOptionValues.includes('calib_room');
+
+            // Real DOM click verification on VR glasses preset, quick IPD, and reset button
+            const qiyuBtn = document.querySelector('.vr-preset-btn[data-vr-preset="qiyu_4k_110"]');
+            const ipd67Btn = document.querySelector('.ipd-quick-btn[data-ipd-quick="67"]');
+            const resetCalibBtn = document.getElementById('btn-calib-reset');
+            let vrPresetsClickOk = false;
+            if (qiyuBtn && ipd67Btn && resetCalibBtn && typeof api.getVrCalib === 'function') {
+              qiyuBtn.click();
+              const afterQiyu = api.getVrCalib();
+              ipd67Btn.click();
+              const afterIpd67 = api.getVrCalib();
+              resetCalibBtn.click();
+              const afterReset = api.getVrCalib();
+              vrPresetsClickOk = Boolean(
+                afterQiyu && Number(afterQiyu.fovDeg) === 110 &&
+                afterIpd67 && Number(afterIpd67.ipdMm) === 67 &&
+                afterReset && Number(afterReset.ipdMm) === 63 && Number(afterReset.fovDeg) === 92
+              );
+            }
+
+            // Warm 3DGS entry: verify zero loading popup (#bullet-status stays hidden throughout transition)
+            if (typeof api.maybePrewarmNearestBulletMoment === 'function') {
+              api.maybePrewarmNearestBulletMoment(true);
+            }
+            const bulletStatusEl = document.getElementById('bullet-status');
+            let sawLoadingPopup = false;
+            let obs = null;
+            if (bulletStatusEl && typeof MutationObserver === 'function') {
+              obs = new MutationObserver(() => {
+                if (!bulletStatusEl.hidden && String(bulletStatusEl.textContent || '').trim().length > 0) {
+                  sawLoadingPopup = true;
+                }
+              });
+              obs.observe(bulletStatusEl, { attributes: true, childList: true, characterData: true });
+            }
+            const tWarm0 = performance.now();
+            await api.enterBulletTime({ placementMode: 'full', immediate: false });
+            const warmEnterMs = +(performance.now() - tWarm0).toFixed(1);
+            if (bulletStatusEl && !bulletStatusEl.hidden && String(bulletStatusEl.textContent || '').trim().length > 0) {
+              sawLoadingPopup = true;
+            }
+            if (obs) obs.disconnect();
+            const btWarmState = typeof api.getBulletTimeState === 'function' ? api.getBulletTimeState() : null;
+            const btWarmReady = Boolean(btWarmState && (btWarmState.ready || btWarmState.active));
+            await api.exitBulletTime();
+            api.setHudHidden(true);
+            await settleFrames(4);
+
+            uiPrewarmRes = {
+              skipped: false,
+              ok: Boolean(
+                !topBarHasRawTelemetry &&
+                devTelemetryHiddenByDefault &&
+                advancedDrawerCollapsedByDefault &&
+                advancedSlidersCount === 11 &&
+                vrPresetCount === 4 &&
+                quickIpdCount === 3 &&
+                retiredExcludedFromSelector &&
+                vrPresetsClickOk &&
+                btWarmReady &&
+                !sawLoadingPopup
+              ),
+              topBarHasRawTelemetry,
+              devTelemetryHiddenByDefault,
+              advancedDrawerCollapsedByDefault,
+              advancedSlidersCount,
+              vrPresetCount,
+              quickIpdCount,
+              retiredExcludedFromSelector,
+              vrPresetsClickOk,
+              btWarmReady,
+              sawLoadingPopup,
+              warmEnterMs
+            };
+          } catch (uiErr) {
+            try { await api.exitBulletTime(); } catch (_e2) {}
+            api.setHudHidden(true);
+            uiPrewarmRes = { skipped: false, ok: false, error: String(uiErr && uiErr.message || uiErr) };
+          }
+        }
+        scenarios.ios_consumer_ui_and_prewarm_3dgs = uiPrewarmRes;
+
+        // 13. Local Private Sandbox Real-Room Scan Lifecycle & clearCache("all") Isolation on Physical iPhone (v2.3.42)
+        let roomScanRes = { skipped: true };
+        if (!isMinimalVmStub && isNativeActiveNow() && sd && typeof sd.roomScanSaveLocal === 'function') {
+          let createdScanId = '';
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':13_local_room_scan_sandbox';
+            const scanner = typeof api.getRoomScanner === 'function' ? api.getRoomScanner() : null;
+            if (!scanner || typeof api.synthesizeTestRoomSweepFrames !== 'function') {
+              throw new Error('RoomScanner hooks unavailable');
+            }
+            const preList = await sd.roomScanListLocal();
+            if (preList && Array.isArray(preList.rooms)) {
+              for (const oldItem of preList.rooms) {
+                if (oldItem && /^local_scan_/.test(String(oldItem.id || ''))) {
+                  try { await scanner.deleteRoom(oldItem.id); } catch (_e0) {}
+                }
+              }
+            }
+
+            const synthFrames = api.synthesizeTestRoomSweepFrames({ sectorCount: 12, frameWidth: 96, frameHeight: 72 });
+            const saved = await scanner.buildAndSaveRoomFromFrames(synthFrames, {
+              label: '真机环扫沙盒房',
+              eyeHeightM: 1.55,
+              activate: true
+            });
+            createdScanId = (saved && saved.id) ? String(saved.id) : '';
+            const saveOk = Boolean(
+              saved &&
+              saved.ok === true &&
+              /^local_scan_[a-z0-9_]+$/.test(createdScanId) &&
+              saved.coveredSectors === 12 &&
+              Array.isArray(saved.sh9) &&
+              saved.sh9.length === 9 &&
+              saved.localSandboxOnly === true
+            );
+
+            const listAfterSave = await sd.roomScanListLocal();
+            const listedInNativeSandbox = Boolean(
+              listAfterSave &&
+              Array.isArray(listAfterSave.rooms) &&
+              listAfterSave.rooms.some((r) => r && r.id === createdScanId)
+            );
+
+            // Render local_scan_* 6DoF displaced depth shell on Native Metal & capture real frame
+            api.setEnvironment(createdScanId);
+            const scanDeadline = Date.now() + 6000;
+            let scanPs = null;
+            while (Date.now() < scanDeadline) {
+              const st = await sd.setViewConfig({
+                environmentId: createdScanId,
+                viewMode: 'mono',
+                manualHeadPose: { x: 0.16, y: 0.0, z: 0.12, yawDeg: 15, pitchDeg: -4, rollDeg: 0 },
+                manualOffset: { clear: true }
+              });
+              scanPs = st && st.poseState ? st.poseState : null;
+              if (scanPs && scanPs.panoLoaded === true && scanPs.activePanoKey === createdScanId && Number(scanPs.roomShellIdxCount) > 0) {
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 120));
+            }
+            await settleFrames(8);
+            const scanPng = await captureEvalPngDataUrl();
+            const scanFile = targetClip + '__local_scan_room.png';
+            const scanUp = await uploadPng(scanFile, scanPng);
+            const metalRenderedOk = Boolean(
+              scanUp.saved &&
+              scanPs &&
+              scanPs.panoLoaded === true &&
+              scanPs.activePanoKey === createdScanId &&
+              scanPs.activeRoomHasDepthMesh === true &&
+              Number(scanPs.roomShellIdxCount) > 0
+            );
+
+            // Rename in sandbox
+            const renRes = await scanner.renameRoom(createdScanId, '真机改名沙盒房');
+            const listAfterRename = await sd.roomScanListLocal();
+            const renameOk = Boolean(
+              renRes && renRes.ok === true &&
+              listAfterRename && Array.isArray(listAfterRename.rooms) &&
+              listAfterRename.rooms.some((r) => r && r.id === createdScanId && r.label === '真机改名沙盒房')
+            );
+
+            // Execute clearCache(scope: "all") -> verify Application Support user_scans survives while Library/Caches clears!
+            const clearRes = await sd.clearCache({ scope: 'all' });
+            const listAfterClear = await sd.roomScanListLocal();
+            const survivedClearCache = Boolean(
+              clearRes && clearRes.ok === true &&
+              listAfterClear && Array.isArray(listAfterClear.rooms) &&
+              listAfterClear.rooms.some((r) => r && r.id === createdScanId && r.label === '真机改名沙盒房')
+            );
+
+            // Switch away & delete cleanly from sandbox
+            api.setEnvironment('alpine_terrace');
+            await sd.setViewConfig({
+              environmentId: 'alpine_terrace',
+              viewMode: 'mono',
+              manualHeadPose: { clear: true },
+              manualOffset: { clear: true }
+            });
+            const delRes = await scanner.deleteRoom(createdScanId);
+            const listAfterDelete = await sd.roomScanListLocal();
+            const deletedCleanly = Boolean(
+              delRes && delRes.ok === true &&
+              listAfterDelete && Array.isArray(listAfterDelete.rooms) &&
+              !listAfterDelete.rooms.some((r) => r && r.id === createdScanId)
+            );
+            createdScanId = '';
+
+            roomScanRes = {
+              skipped: false,
+              ok: Boolean(saveOk && listedInNativeSandbox && metalRenderedOk && renameOk && survivedClearCache && deletedCleanly),
+              saveOk,
+              listedInNativeSandbox,
+              metalRenderedOk,
+              roomShellIdxCount: scanPs ? Number(scanPs.roomShellIdxCount) : 0,
+              renameOk,
+              survivedClearCache,
+              deletedCleanly,
+              frameFile: scanUp.saved ? scanFile : null
+            };
+          } catch (rsErr) {
+            if (createdScanId) {
+              try { await sd.roomScanDeleteLocal({ id: createdScanId }); } catch (_eDel) {}
+            }
+            try {
+              api.setEnvironment('alpine_terrace');
+              await sd.setViewConfig({ environmentId: 'alpine_terrace', viewMode: 'mono', manualHeadPose: { clear: true } });
+            } catch (_eRestore) {}
+            roomScanRes = { skipped: false, ok: false, error: String(rsErr && rsErr.message || rsErr) };
+          }
+        }
+        scenarios.ios_local_room_scan_sandbox = roomScanRes;
 
         return JSON.stringify({ ok: true, scenarios });
         """

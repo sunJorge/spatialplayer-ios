@@ -1634,12 +1634,14 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
-    private func notifyMetalViewLocalScansChanged() {
+    private func notifyMetalViewLocalScansChanged(completion: (() -> Void)? = nil) {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            let vc = self.bridge?.viewController as? SpatialBridgeViewController
-            let metalView = vc?.hdrMetalView ?? self.boundMetalView
-            metalView?.invalidateLocalUserScansManifest()
+            if let self = self {
+                let vc = self.bridge?.viewController as? SpatialBridgeViewController
+                let metalView = vc?.hdrMetalView ?? self.boundMetalView
+                metalView?.invalidateLocalUserScansManifest()
+            }
+            completion?()
         }
     }
 
@@ -1805,8 +1807,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             root["rooms"] = rooms
             root["rev"] = "local_\(nowMs)"
             SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
-            self?.notifyMetalViewLocalScansChanged()
-            call.resolve(["ok": true, "id": rawId, "localSandboxOnly": true])
+            if let self = self {
+                self.notifyMetalViewLocalScansChanged {
+                    call.resolve(["ok": true, "id": rawId, "localSandboxOnly": true])
+                }
+            } else {
+                call.resolve(["ok": true, "id": rawId, "localSandboxOnly": true])
+            }
         }
     }
 
@@ -1864,8 +1871,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             root["rooms"] = rooms
             root["rev"] = "local_\(nowMs)"
             SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
-            self?.notifyMetalViewLocalScansChanged()
-            call.resolve(["ok": true, "id": rawId, "label": label])
+            if let self = self {
+                self.notifyMetalViewLocalScansChanged {
+                    call.resolve(["ok": true, "id": rawId, "label": label])
+                }
+            } else {
+                call.resolve(["ok": true, "id": rawId, "label": label])
+            }
         }
     }
 
@@ -1887,8 +1899,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             root["rooms"] = rooms
             root["rev"] = "local_\(Int64(Date().timeIntervalSince1970 * 1000.0))"
             SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
-            self?.notifyMetalViewLocalScansChanged()
-            call.resolve(["ok": true, "id": rawId])
+            if let self = self {
+                self.notifyMetalViewLocalScansChanged {
+                    call.resolve(["ok": true, "id": rawId])
+                }
+            } else {
+                call.resolve(["ok": true, "id": rawId])
+            }
         }
     }
 }

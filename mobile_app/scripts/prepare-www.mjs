@@ -89,7 +89,7 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-const DEFAULT_BUNDLE_VERSION = '2.3.41';
+const DEFAULT_BUNDLE_VERSION = '2.3.42';
 const OFFLINE_BUNDLED_ROOM_IDS = new Set([
   'cozy_pink_bedroom',
   'seaside_villa_suite',
@@ -97,8 +97,25 @@ const OFFLINE_BUNDLED_ROOM_IDS = new Set([
   'alpine_terrace',
   'sky_lounge',
 ]);
+const ONLINE_DYNAMIC_ROOM_IDS = new Set([
+  'cl_home_cinema',
+  'cl_lake_lounge',
+  'cl_rain_reading_room',
+  'cl_night_lake_deck',
+  'cl_cloud_summit',
+  'cl_snow_cabin',
+]);
 const ALIVE_RAW_DEBUG_RE = /_alive_raw\.png$/i;
-const FALLBACK_EXCLUDED_ONLINE_ASSET_RE = /^(?:(?:cl_home_cinema|cl_lake_lounge|cl_rain_reading_room|cl_night_lake_deck)_|meshes\/(?:cinema_recliner|lounge_|pink_king_bed|boucle_bed_bench))/i;
+const INFLIGHT_TEMP_NAME_RE = /(?:\.tmp(?:[._-][a-zA-Z0-9_-]+)?|\.upload_[a-zA-Z0-9_.-]*)$/i;
+const FALLBACK_EXCLUDED_ONLINE_ASSET_RE = /^(?:(?:cl_home_cinema|cl_lake_lounge|cl_rain_reading_room|cl_night_lake_deck|cl_cloud_summit|cl_snow_cabin)_|meshes\/(?:cinema_recliner|lounge_|cabin_|pink_king_bed|boucle_bed_bench))/i;
+
+function firstNonEmptyField(obj, keys) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const k of keys) {
+    if (typeof obj[k] === 'string' && obj[k].trim()) return obj[k];
+  }
+  return '';
+}
 
 function buildOfflineRoomAssetFilter(assetsDir) {
   let bundledRefs = null;
@@ -106,27 +123,31 @@ function buildOfflineRoomAssetFilter(assetsDir) {
   if (fs.existsSync(manifestPath)) {
     try {
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-      const rooms = Array.isArray(manifest?.rooms)
-        ? manifest.rooms
-        : (manifest?.rooms && typeof manifest.rooms === 'object' ? Object.values(manifest.rooms) : []);
+      const roomEntries = Array.isArray(manifest?.rooms)
+        ? manifest.rooms.map((r) => ['', r])
+        : (manifest?.rooms && typeof manifest.rooms === 'object' ? Object.entries(manifest.rooms) : []);
       const refs = new Set();
       const addRef = (v) => {
         if (typeof v !== 'string') return;
         const clean = v.trim().replace(/\\/g, '/').replace(/^\/+/, '');
         if (clean) refs.add(clean);
       };
-      for (const room of rooms) {
-        if (!room || !OFFLINE_BUNDLED_ROOM_IDS.has(String(room.id || '').trim())) continue;
-        addRef(room.erp);
-        addRef(room.depth);
-        addRef(room.alive);
-        addRef(room.sky);
-        for (const p of room.props || []) addRef(p?.image);
-        for (const m of room.meshes || []) {
-          addRef(m?.mesh);
-          addRef(m?.texture);
-          addRef(m?.normal);
-          addRef(m?.orm);
+      for (const [roomKey, room] of roomEntries) {
+        if (!room || typeof room !== 'object') continue;
+        const rawId = String(room.id || roomKey || '').trim().toLowerCase();
+        if (!rawId || !OFFLINE_BUNDLED_ROOM_IDS.has(rawId)) continue;
+        addRef(firstNonEmptyField(room, ['erp', 'erpFile', 'erpUrl', 'pano', 'panoUrl', 'pano_url', 'image']));
+        addRef(firstNonEmptyField(room, ['depth', 'depthFile', 'depthUrl', 'depth_url', 'depthMap']));
+        addRef(firstNonEmptyField(room, ['alive', 'aliveMask', 'aliveFile', 'aliveUrl']));
+        addRef(firstNonEmptyField(room, ['sky', 'skyPlate', 'skyFile', 'skyUrl']));
+        for (const p of Array.isArray(room.props) ? room.props : []) {
+          addRef(firstNonEmptyField(p, ['file', 'image', 'url', 'texture', 'src']));
+        }
+        for (const m of Array.isArray(room.meshes) ? room.meshes : []) {
+          addRef(firstNonEmptyField(m, ['mesh', 'meshFile', 'meshUrl', 'mesh_url', 'file', 'url', 'src']));
+          addRef(firstNonEmptyField(m, ['texture', 'albedo', 'textureFile', 'textureUrl', 'texture_url', 'albedoFile', 'albedoUrl']));
+          addRef(firstNonEmptyField(m, ['normal', 'normalFile', 'normalUrl', 'normal_url', 'normalMap']));
+          addRef(firstNonEmptyField(m, ['orm', 'ormFile', 'ormUrl', 'orm_url', 'ormMap']));
         }
       }
       if (refs.size > 0) bundledRefs = refs;
@@ -136,6 +157,8 @@ function buildOfflineRoomAssetFilter(assetsDir) {
   return (relFromAssets) => {
     const rel = String(relFromAssets || '').replace(/\\/g, '/').replace(/^\/+/, '');
     if (!rel) return false;
+    const base = path.posix.basename(rel);
+    if (!base || base.startsWith('.') || INFLIGHT_TEMP_NAME_RE.test(base)) return false;
     if (ALIVE_RAW_DEBUG_RE.test(rel)) return false;
     if (rel === 'rooms_manifest.json') return true;
     if (rel.startsWith('audio/')) return true;
@@ -151,6 +174,7 @@ function copyDirRecursive(
 ) {
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name.startsWith('.') || INFLIGHT_TEMP_NAME_RE.test(entry.name)) continue;
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
     const relPath = _relPrefix ? `${_relPrefix}/${entry.name}` : entry.name;
@@ -199,7 +223,7 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.41'
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.42'
 ).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'

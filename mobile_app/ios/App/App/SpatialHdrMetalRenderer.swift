@@ -4841,6 +4841,47 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         snap["meshesLoaded"] = (expectedMeshCount == 0) || (activeRoomMeshesEnvId == curEnvSpec.canonicalId && activeRoomMeshesAllLoaded)
         snap["activeMeshesCount"] = activeRoomMeshes.count
         snap["expectedMeshesCount"] = expectedMeshCount
+        snap["snowAmt"] = Double(activeSnowAmt)
+        snap["rainAmt"] = Double(activeRainAmt)
+        snap["outsideInf"] = activeOutsideInf
+        snap["hasSh9"] = ((curManifestEntry?.sh9?.count ?? 0) >= 9)
+        snap["activeRoomHasDepthMesh"] = activeRoomHasDepthMesh
+        snap["roomShellIdxCount"] = roomShellIdxCount
+        snap["loadedMeshes"] = activeRoomMeshes.map { m -> [String: Any] in
+            let sc = max(0.001, m.spec.scale)
+            let dx = Double(max(0.0, m.bboxMax.x - m.bboxMin.x) * sc)
+            let dy = Double(max(0.0, m.bboxMax.y - m.bboxMin.y) * sc)
+            let dz = Double(max(0.0, m.bboxMax.z - m.bboxMin.z) * sc)
+            return [
+                "id": m.spec.id,
+                "scale": Double(m.spec.scale),
+                "indexCount": m.indexCount,
+                "hasAlbedo": m.hasAlbedo,
+                "hasNormal": m.normalTexture != nil,
+                "hasOrm": m.ormTexture != nil,
+                "dimsM": [
+                    (dx * 1000.0).rounded() / 1000.0,
+                    (dy * 1000.0).rounded() / 1000.0,
+                    (dz * 1000.0).rounded() / 1000.0
+                ]
+            ]
+        }
+        let subjSnap = SpatialHdrMetalView.resolveSubjectHarmonizedLight(
+            manifestEntry: curManifestEntry,
+            daylightMode: curEnvSpec.defaultDaylight,
+            spatialMeta: v2SpatialMeta,
+            winRightW: SIMD3<Float>(1.0, 0.0, 0.0),
+            winUpW: SIMD3<Float>(0.0, 1.0, 0.0),
+            isCutoutInRoom: v2VideoBgRemoved || (activeRenderMode == .splat3dgs && v2BulletMode == "scene"),
+            isRealRoom: curEnvSpec.isRoomShellEnv
+        )
+        snap["subjectLighting"] = [
+            "castVecXZ": [Double(subjSnap.castVecXZ.x), Double(subjSnap.castVecXZ.y)],
+            "rimVec2D": [Double(subjSnap.rimVec2D.x), Double(subjSnap.rimVec2D.y)],
+            "shadowScale": Double(subjSnap.shadowScale),
+            "bustBottomFade": subjSnap.bustBottomFade
+        ]
+        snap["binauralVoice"] = binauralVoiceProcessor.telemetrySnapshot()
         var awDict: [String: Any] = [
             "clamped": lastAirWallClamped,
             "intensity": Double(lastAirWallPos.w),
@@ -5128,6 +5169,242 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "reflexMaxJumpMm": reflexMaxJumpMm,
             "reflexMinWallDistM": reflexMinWallDistM
         ]
+    }
+
+    /// Hardware-true self-test for `NativeBinauralVoiceTapProcessor` (`MTAudioProcessingTap` + CoreAudio PCM DSP):
+    /// Synthesizes a temporary 48 kHz 16-bit stereo voice-band harmonic WAV in `temporaryDirectory`, attaches
+    /// `buildAudioMix(for:)` to both `AVPlayerItem` and `AVAssetReaderAudioMixOutput`, decodes two spatial passes
+    /// (Window Left in indoor `cozy_pink_bedroom` vs Window Right in outdoor `cl_alpine_deck`), and verifies real
+    /// MediaToolbox tap attachment, processed frame counts, post-tap stereo ILD/ITD RMS asymmetry, and RT60 linkage.
+    public static func runNativeBinauralVoiceSelfTest() -> [String: Any] {
+        let sampleRate: Int = 48000
+        let totalFrames: Int = 14400 // 0.30s @ 48 kHz
+        let channels: Int = 2
+        let bytesPerSample: Int = 2
+        let dataBytes: Int = totalFrames * channels * bytesPerSample
+        let riffChunkSize: UInt32 = UInt32(36 + dataBytes)
+        var wav = Data(capacity: 44 + dataBytes)
+
+        func appendAscii(_ s: String) {
+            wav.append(contentsOf: s.utf8)
+        }
+        func appendU16LE(_ v: UInt16) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+        func appendU32LE(_ v: UInt32) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { wav.append(contentsOf: $0) }
+        }
+
+        appendAscii("RIFF")
+        appendU32LE(riffChunkSize)
+        appendAscii("WAVE")
+        appendAscii("fmt ")
+        appendU32LE(16)
+        appendU16LE(1)
+        appendU16LE(UInt16(channels))
+        appendU32LE(UInt32(sampleRate))
+        appendU32LE(UInt32(sampleRate * channels * bytesPerSample))
+        appendU16LE(UInt16(channels * bytesPerSample))
+        appendU16LE(16)
+        appendAscii("data")
+        appendU32LE(UInt32(dataBytes))
+
+        var pcmBytes = [UInt8](repeating: 0, count: dataBytes)
+        let srD = Double(sampleRate)
+        for f in 0..<totalFrames {
+            let t = Double(f) / srD
+            let sig = 0.22 * sin(2.0 * Double.pi * 240.0 * t)
+                + 0.28 * sin(2.0 * Double.pi * 920.0 * t)
+                + 0.32 * sin(2.0 * Double.pi * 1850.0 * t)
+                + 0.22 * sin(2.0 * Double.pi * 2780.0 * t)
+            let s16 = Int16(min(max((sig * 15000.0).rounded(), -32000.0), 32000.0))
+            let u16 = UInt16(bitPattern: s16)
+            let lo = UInt8(u16 & 0xFF)
+            let hi = UInt8((u16 >> 8) & 0xFF)
+            let base = f * 4
+            pcmBytes[base] = lo
+            pcmBytes[base + 1] = hi
+            pcmBytes[base + 2] = lo
+            pcmBytes[base + 3] = hi
+        }
+        wav.append(contentsOf: pcmBytes)
+
+        let tmpUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("spatial_binaural_selftest_\(UUID().uuidString).wav")
+        defer {
+            try? FileManager.default.removeItem(at: tmpUrl)
+        }
+        do {
+            try wav.write(to: tmpUrl, options: .atomic)
+        } catch {
+            return ["skipped": false, "ok": false, "error": "wav_write_failed: \(error.localizedDescription)"]
+        }
+
+        let asset = AVURLAsset(url: tmpUrl)
+        guard let track = asset.tracks(withMediaType: .audio).first else {
+            return ["skipped": false, "ok": false, "error": "audio_track_missing"]
+        }
+
+        let proc = NativeBinauralVoiceTapProcessor()
+
+        func runDecodePass(
+            windowPos: SIMD3<Float>,
+            envId: String,
+            isOutdoor: Bool,
+            roomW: Float?,
+            roomD: Float?,
+            roomH: Float?
+        ) -> (ok: Bool, frames: Int, rmsL: Double, rmsR: Double, rt60: Double, wet: Double, playerItemAttached: Bool, err: String?) {
+            proc.reset()
+            proc.updateSpatialState(
+                headPos: SIMD3<Float>(0, 0, 0),
+                headQuat: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1),
+                windowPos: windowPos,
+                envId: envId,
+                isOutdoor: isOutdoor,
+                roomWidthM: roomW,
+                roomDepthM: roomD,
+                roomHeightM: roomH
+            )
+            let snapPre = proc.telemetrySnapshot()
+            let rt60 = (snapPre["rt60Sec"] as? Double) ?? 0.0
+            let wet = (snapPre["wetSend"] as? Double) ?? 0.0
+
+            guard let mix = proc.buildAudioMix(for: track) else {
+                return (false, 0, 0, 0, rt60, wet, false, "buildAudioMix_returned_nil")
+            }
+            let item = AVPlayerItem(asset: asset)
+            item.audioMix = mix
+            let attached = (item.audioMix != nil)
+
+            let outSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+            let reader: AVAssetReader
+            do {
+                reader = try AVAssetReader(asset: asset)
+            } catch {
+                return (false, 0, 0, 0, rt60, wet, attached, "reader_init: \(error.localizedDescription)")
+            }
+            let mixOut = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: outSettings)
+            mixOut.audioMix = mix
+            guard reader.canAdd(mixOut) else {
+                return (false, 0, 0, 0, rt60, wet, attached, "cannot_add_mix_output")
+            }
+            reader.add(mixOut)
+            guard reader.startReading() else {
+                return (false, 0, 0, 0, rt60, wet, attached, "startReading_failed: \(reader.error?.localizedDescription ?? "unknown")")
+            }
+
+            var decodedFrames = 0
+            var measuredFrames = 0
+            var sumSqL: Double = 0.0
+            var sumSqR: Double = 0.0
+            let warmupFrames = 3600
+
+            while let sbuf = mixOut.copyNextSampleBuffer() {
+                let nSamp = CMSampleBufferGetNumSamples(sbuf)
+                if nSamp > 0, let block = CMSampleBufferGetDataBuffer(sbuf) {
+                    let byteLen = CMBlockBufferGetDataLength(block)
+                    let floatCount = byteLen / MemoryLayout<Float>.size
+                    let pairCount = min(nSamp, floatCount / 2)
+                    if pairCount > 0 {
+                        var floats = [Float](repeating: 0.0, count: pairCount * 2)
+                        let copyStatus = floats.withUnsafeMutableBytes { rawBuf -> OSStatus in
+                            guard let basePtr = rawBuf.baseAddress else { return -1 }
+                            return CMBlockBufferCopyDataBytes(
+                                block,
+                                atOffset: 0,
+                                dataLength: pairCount * 2 * MemoryLayout<Float>.size,
+                                destination: basePtr
+                            )
+                        }
+                        if copyStatus == kCMBlockBufferNoErr {
+                            for i in 0..<pairCount {
+                                let idx = decodedFrames + i
+                                if idx >= warmupFrames {
+                                    let l = Double(floats[i * 2])
+                                    let r = Double(floats[i * 2 + 1])
+                                    sumSqL += l * l
+                                    sumSqR += r * r
+                                    measuredFrames += 1
+                                }
+                            }
+                            decodedFrames += pairCount
+                        }
+                    }
+                }
+            }
+            let rmsL = measuredFrames > 0 ? sqrt(sumSqL / Double(measuredFrames)) : 0.0
+            let rmsR = measuredFrames > 0 ? sqrt(sumSqR / Double(measuredFrames)) : 0.0
+            return (decodedFrames >= 8000 && measuredFrames >= 4000, decodedFrames, rmsL, rmsR, rt60, wet, attached, nil)
+        }
+
+        let leftIndoor = runDecodePass(
+            windowPos: SIMD3<Float>(-1.10, 0.0, -1.10),
+            envId: "cozy_pink_bedroom",
+            isOutdoor: false,
+            roomW: 4.2,
+            roomD: 4.6,
+            roomH: 2.7
+        )
+        let rightOutdoor = runDecodePass(
+            windowPos: SIMD3<Float>(1.10, 0.0, -1.10),
+            envId: "cl_alpine_deck",
+            isOutdoor: true,
+            roomW: nil,
+            roomD: nil,
+            roomH: nil
+        )
+        let finalTelem = proc.telemetrySnapshot()
+        let tapCreated = (finalTelem["tapCreatedCount"] as? Int) ?? 0
+        let tapPrepared = (finalTelem["tapPreparedCount"] as? Int) ?? 0
+        let tapFrames = (finalTelem["tapProcessedFrames"] as? Int) ?? 0
+        let panLeftRatio = (leftIndoor.rmsL / max(1e-6, leftIndoor.rmsR) * 1000.0).rounded() / 1000.0
+        let panRightRatio = (rightOutdoor.rmsR / max(1e-6, rightOutdoor.rmsL) * 1000.0).rounded() / 1000.0
+        let indoorRt60 = (leftIndoor.rt60 * 1000.0).rounded() / 1000.0
+        let outdoorRt60 = (rightOutdoor.rt60 * 1000.0).rounded() / 1000.0
+        let indoorWet = (leftIndoor.wet * 1000.0).rounded() / 1000.0
+        let outdoorWet = (rightOutdoor.wet * 1000.0).rounded() / 1000.0
+
+        let ok = leftIndoor.ok && rightOutdoor.ok
+            && leftIndoor.playerItemAttached && rightOutdoor.playerItemAttached
+            && (tapCreated >= 2) && (tapPrepared >= 2) && (tapFrames >= 16000)
+            && (panLeftRatio > 1.20) && (panRightRatio > 1.20)
+            && (indoorRt60 > outdoorRt60 + 0.15)
+            && (indoorWet > outdoorWet + 0.04)
+
+        var out: [String: Any] = [
+            "skipped": false,
+            "ok": ok,
+            "tapCreatedCount": tapCreated,
+            "tapPreparedCount": tapPrepared,
+            "tapProcessedFrames": tapFrames,
+            "playerItemAudioMixAttached": leftIndoor.playerItemAttached && rightOutdoor.playerItemAttached,
+            "panLeftLrRatio": panLeftRatio,
+            "panRightRlRatio": panRightRatio,
+            "panLeftRatio": panLeftRatio,
+            "panRightRatio": panRightRatio,
+            "leftRmsL": (leftIndoor.rmsL * 10000.0).rounded() / 10000.0,
+            "leftRmsR": (leftIndoor.rmsR * 10000.0).rounded() / 10000.0,
+            "rightRmsL": (rightOutdoor.rmsL * 10000.0).rounded() / 10000.0,
+            "rightRmsR": (rightOutdoor.rmsR * 10000.0).rounded() / 10000.0,
+            "indoorRt60Sec": indoorRt60,
+            "outdoorRt60Sec": outdoorRt60,
+            "indoorWetSend": indoorWet,
+            "outdoorWetSend": outdoorWet
+        ]
+        if let errL = leftIndoor.err { out["leftError"] = errL }
+        if let errR = rightOutdoor.err { out["rightError"] = errR }
+        return out
     }
 
     public func currentPlaybackRate() -> Float {
@@ -5893,33 +6170,34 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     public func invalidateLocalUserScansManifest() {
+        let localLoaded = SpzCodec.loadRoomManifestLocalOnly()
         roomAssetLock.lock()
-        parsedRoomManifest.removeAll()
-        activeRoomManifestRev = ""
-        activeRoomManifestHash = ""
+        parsedRoomManifest = localLoaded.rooms
+        activeRoomManifestRev = localLoaded.rev
+        activeRoomManifestHash = localLoaded.contentHash
         attemptedUnknownCustomRoomIds.removeAll()
         loadedManifestBaseSig = ""
         roomAssetLock.unlock()
     }
 
     public func clearRoomCaches() {
+        if let dir = SpzCodec.spatialRoomsCacheDir() {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let localLoaded = SpzCodec.loadRoomManifestLocalOnly()
         roomAssetLock.lock()
         roomMeshCache.removeAll()
         roomMeshCacheRoomOrder.removeAll()
         roomPanoCache.removeAll()
         roomPanoCacheOrder.removeAll()
-        parsedRoomManifest.removeAll()
-        activeRoomManifestRev = ""
-        activeRoomManifestHash = ""
+        parsedRoomManifest = localLoaded.rooms
+        activeRoomManifestRev = localLoaded.rev
+        activeRoomManifestHash = localLoaded.contentHash
         loadedManifestBaseSig = ""
         lastBgManifestRefreshSec = 0.0
         lastBgManifestRefreshBaseSig = ""
         attemptedUnknownCustomRoomIds.removeAll()
         roomAssetLock.unlock()
-
-        if let dir = SpzCodec.spatialRoomsCacheDir() {
-            try? FileManager.default.removeItem(at: dir)
-        }
 
         let clearMainState = { [weak self] in
             guard let self = self else { return }
@@ -15818,6 +16096,13 @@ final class NativeBinauralVoiceTapProcessor {
 
     private var stateLock = os_unfair_lock_s()
     private var targets = SpatialTargetsSnapshot()
+    private var lastEnvId: String = ""
+    private var tapCreatedCount: Int = 0
+    private var tapPreparedCount: Int = 0
+    private var tapProcessCallCount: Int = 0
+    private var tapProcessedFrames: Int = 0
+    private var lastSampleRateHz: Float = 0.0
+    private var lastChannels: Int = 0
 
     init() {}
 
@@ -15825,6 +16110,58 @@ final class NativeBinauralVoiceTapProcessor {
         os_unfair_lock_lock(&stateLock)
         targets.resetGeneration &+= 1
         os_unfair_lock_unlock(&stateLock)
+    }
+
+    fileprivate func recordTapCreated() {
+        os_unfair_lock_lock(&stateLock)
+        tapCreatedCount &+= 1
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    fileprivate func recordTapPrepared(sampleRate: Float, channels: Int) {
+        os_unfair_lock_lock(&stateLock)
+        tapPreparedCount &+= 1
+        lastSampleRateHz = sampleRate
+        lastChannels = channels
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    fileprivate func recordTapProcessed(frames: Int) {
+        guard frames > 0 else { return }
+        os_unfair_lock_lock(&stateLock)
+        tapProcessCallCount &+= 1
+        tapProcessedFrames &+= frames
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    func telemetrySnapshot() -> [String: Any] {
+        os_unfair_lock_lock(&stateLock)
+        let snap = targets
+        let env = lastEnvId
+        let created = tapCreatedCount
+        let prepared = tapPreparedCount
+        let calls = tapProcessCallCount
+        let frames = tapProcessedFrames
+        let sr = lastSampleRateHz
+        let ch = lastChannels
+        os_unfair_lock_unlock(&stateLock)
+        return [
+            "envId": env,
+            "itdSecL": Double(snap.itdSecL),
+            "itdSecR": Double(snap.itdSecR),
+            "lowGainL": Double(snap.lowGainL),
+            "lowGainR": Double(snap.lowGainR),
+            "highGainL": Double(snap.highGainL),
+            "highGainR": Double(snap.highGainR),
+            "wetSend": Double(snap.wetSend),
+            "rt60Sec": Double(snap.rt60Sec),
+            "tapCreatedCount": created,
+            "tapPreparedCount": prepared,
+            "tapProcessCallCount": calls,
+            "tapProcessedFrames": frames,
+            "lastSampleRateHz": Double(sr),
+            "lastChannels": ch
+        ]
     }
 
     fileprivate func snapshotTargets() -> SpatialTargetsSnapshot {
@@ -15935,6 +16272,7 @@ final class NativeBinauralVoiceTapProcessor {
         let reverbDistFactor = min(max(sqrt(1.6 / max(0.8, dist)), 0.55), 1.25)
 
         os_unfair_lock_lock(&stateLock)
+        lastEnvId = envId
         targets.itdSecL = dSecL
         targets.itdSecR = dSecR
         targets.lowGainL = lowL
@@ -16043,6 +16381,7 @@ final class NativeBinauralVoiceTapProcessor {
             asbdIsNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
             asbdChannels = max(1, Int(asbd.mChannelsPerFrame))
             clearDspBuffersOnAudioThread()
+            shared.recordTapPrepared(sampleRate: sampleRate, channels: asbdChannels)
         }
 
         @inline(__always)
@@ -16162,6 +16501,7 @@ final class NativeBinauralVoiceTapProcessor {
 
             let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
             guard abl.count >= 1, (asbdIsFloat || asbdIsSignedInt16) else { return }
+            shared.recordTapProcessed(frames: frameCount)
 
             if asbdIsFloat {
                 if asbdIsNonInterleaved {
@@ -16366,6 +16706,7 @@ final class NativeBinauralVoiceTapProcessor {
         params.audioTapProcessor = tap
         let mix = AVMutableAudioMix()
         mix.inputParameters = [params]
+        recordTapCreated()
         return mix
     }
 }
