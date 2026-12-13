@@ -58,19 +58,24 @@
     <select id="env-select" aria-label="Select 6DoF spatial environment">
       <option value="cozy_pink_bedroom">温馨粉调卧室 (6DoF实景)</option>
       <option value="seaside_villa_suite">海景别墅套房 (6DoF实景)</option>
-      <option value="alpine_terrace" selected>雪山露台 (6DoF实景)</option>
-      <option value="sky_lounge">湖景客厅 (6DoF实景)</option>
+      <option value="cl_alpine_deck" selected>雪山木屋露台 (6DoF实景)</option>
+      <option value="cl_lake_lounge">湖景高挑客厅 (6DoF实景)</option>
+      <option value="cl_rain_reading_room">夜雨书房 (6DoF实景)</option>
+      <option value="cl_night_lake_deck">星夜湖畔露台 (6DoF实景)</option>
+      <option value="cl_home_cinema">私人家庭影院 (6DoF实景)</option>
       <option value="vision_cinema">Vision 影院</option>
-      <option value="vision_mountain">暮光雪山</option>
-      <option value="calib_room">6DoF 校准室</option>
       <option value="vision_void">纯暗沉浸</option>
     </select>
+    <button id="btn-vr-calib-top" class="pill-btn" type="button" title="VR 眼镜预设与光学参数">⚙ 眼镜</button>
+    <button id="btn-vr-sbs" class="pill-btn cta-vr-btn" type="button" aria-pressed="false">VR 盒子 SBS</button>
+  </header>
+
+  <!-- Optional Developer Telemetry Strip (hidden by default for clean consumer view; toggle in ⚙ 眼镜 -> 高级光学微调 / 开发者) -->
+  <div id="dev-telemetry-strip" class="dev-telemetry-strip frosted-pill hud-chrome mono-chrome" hidden aria-label="开发者监控指标">
     <span id="pose-readout" class="readout-chip">X +0.00  Y +0.00  Z +0.00 m</span>
     <span id="pose-source-badge" class="source-chip">6DoF: MANUAL</span>
     <span id="fps-readout" class="readout-chip">-- fps</span>
-    <button id="btn-vr-calib-top" class="pill-btn" type="button" title="光学与窗口参数校准">⚙ 校准</button>
-    <button id="btn-vr-sbs" class="pill-btn cta-vr-btn" type="button" aria-pressed="false">VR 盒子 SBS</button>
-  </header>
+  </div>
 
   <!-- Mono Mode Compact Bottom Controls (secondary tools collapsed into submenu) -->
   <nav class="bottom-hud frosted-pill hud-chrome mono-chrome" aria-label="Micro-6DoF Controls">
@@ -85,6 +90,7 @@
         <button id="btn-placement" class="pill-btn" type="button" hidden data-redundant-in-more="1" title="空间摆放角度与体位设置">📐 摆角</button>
         <button id="btn-posture" class="pill-btn" type="button" hidden data-redundant-in-more="1" title="切换体位视角：正坐 / 躺平 / 左侧卧 / 右侧卧 / 贴合当前">体位: 正坐</button>
         <button id="btn-immersive" class="pill-btn cta-immersive-btn" type="button" aria-pressed="false" title="切换 Apple Vision 无框空间 / 悬浮窗 (F)">无框空间</button>
+        <button id="btn-room-scan" class="pill-btn cta-immersive-btn" type="button" title="5–10秒环扫真实房间，生成仅存本机沙盒的专属静态 6DoF 空间场景">📷 扫描房间</button>
         <button id="btn-box-frame" class="pill-btn" type="button" aria-pressed="false" title="开关 Apple Vision 悬浮玻璃边框 (B)">玻璃框</button>
         <button id="btn-replay" class="pill-btn" type="button" aria-pressed="false" title="6DoF 轨迹演示回放">6DoF演示</button>
         <button id="btn-orientation-mode" class="pill-btn" type="button" title="锁定横屏方向：默认手机顶部在左、尾部在右；特殊情况可反转">横屏: 顶左(锁定)</button>
@@ -181,56 +187,29 @@
 
   <div id="vr-rotate-hint" class="vr-rotate-hint frosted-pill hud-chrome" hidden aria-hidden="true"></div>
 
-  <!-- VR Box Optical & Spatial Window Calibration Modal -->
-  <section id="calib-modal" class="modal-panel frosted-pill hud-chrome" hidden aria-label="VR 光学与空间窗口参数">
+  <!-- VR Box Optical & Spatial Window Calibration Modal (Consumer Stratified View + Advanced Drawer) -->
+  <section id="calib-modal" class="modal-panel frosted-pill hud-chrome" hidden aria-label="VR 眼镜预设与光学参数">
     <div class="modal-header">
-      <h3>VR 盒子光学与空间视窗校准</h3>
+      <h3>VR 眼镜预设与舒适调节</h3>
       <button id="btn-calib-close" class="pill-btn" type="button">完成</button>
     </div>
-    <label class="calib-row">
-      <span>瞳距 IPD <em id="calib-ipd-val">63 mm</em></span>
-      <input id="calib-ipd" type="range" min="55" max="72" step="1" value="63" />
-    </label>
-    <label class="calib-row">
-      <span>镜片中心距 <em id="calib-lens-val">自动半屏</em></span>
-      <input id="calib-lens" type="range" min="0" max="700" step="2" value="0" />
-    </label>
-    <label class="calib-row">
-      <span>每眼垂直 FOV <em id="calib-fov-val">92°</em></span>
-      <input id="calib-fov" type="range" min="74" max="110" step="1" value="92" />
-    </label>
-    <label class="calib-row">
-      <span>桶形畸变 k1 <em id="calib-k1-val">0.00</em></span>
-      <input id="calib-k1" type="range" min="-0.10" max="0.40" step="0.01" value="0" />
-    </label>
-    <label class="calib-row">
-      <span>桶形畸变 k2 <em id="calib-k2-val">0.00</em></span>
-      <input id="calib-k2" type="range" min="-0.10" max="0.25" step="0.01" value="0" />
-    </label>
-    <label class="calib-row">
-      <span>浮窗距离 (近距最佳) <em id="calib-win-dist-val">1.40 m</em></span>
-      <input id="calib-win-dist" type="range" min="0.65" max="2.50" step="0.02" value="1.40" />
-    </label>
-    <label class="calib-row">
-      <span>浮窗尺寸 (近距沉浸比例) <em id="calib-win-scale-val">1.00×</em></span>
-      <input id="calib-win-scale" type="range" min="0.60" max="2.00" step="0.02" value="1.00" />
-    </label>
-    <label class="calib-row">
-      <span>窗内立体纵深 <em id="calib-depth-relief-val">1.00×</em></span>
-      <input id="calib-depth-relief" type="range" min="1.00" max="2.60" step="0.05" value="1.00" />
-    </label>
-    <label class="calib-row">
-      <span>窗内微6DoF视差 <em id="calib-parallax-gain-val">1.00×</em></span>
-      <input id="calib-parallax-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
-    </label>
-    <label class="calib-row">
-      <span>空间 Z 深度灵敏度 <em id="calib-depth-gain-val">1.00×</em></span>
-      <input id="calib-depth-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
-    </label>
-    <label class="calib-row">
-      <span>双眼基线倍率 <em id="calib-stereo-val">1.00×</em></span>
-      <input id="calib-stereo" type="range" min="0.50" max="2.00" step="0.05" value="1.00" />
-    </label>
+    <div class="calib-row">
+      <span>VR 眼镜类型 <em id="calib-vr-preset-val">VR近距最佳</em></span>
+      <div class="preset-chip-row">
+        <button class="pill-btn vr-preset-btn is-active" type="button" data-vr-preset="vrbox_92" aria-pressed="true">标准手机盒子</button>
+        <button class="pill-btn vr-preset-btn" type="button" data-vr-preset="large_phone_box" aria-pressed="false">大屏巨幕盒</button>
+        <button class="pill-btn vr-preset-btn" type="button" data-vr-preset="pancake_clear" aria-pressed="false">超薄 Pancake</button>
+        <button class="pill-btn vr-preset-btn" type="button" data-vr-preset="qiyu_4k_110" aria-pressed="false">奇遇 4K 110°</button>
+      </div>
+    </div>
+    <div class="calib-row">
+      <span>舒适瞳距选择 <em id="calib-ipd-quick-val">63 mm</em></span>
+      <div class="preset-chip-row">
+        <button class="pill-btn ipd-quick-btn" type="button" data-ipd-quick="59" aria-pressed="false">窄瞳距 59mm</button>
+        <button class="pill-btn ipd-quick-btn is-active" type="button" data-ipd-quick="63" aria-pressed="true">标准 63mm</button>
+        <button class="pill-btn ipd-quick-btn" type="button" data-ipd-quick="67" aria-pressed="false">宽瞳距 67mm</button>
+      </div>
+    </div>
     <div class="calib-row">
       <span>体位视角 <em id="calib-posture-val">正坐</em></span>
       <div class="preset-chip-row">
@@ -242,13 +221,6 @@
       </div>
     </div>
     <div class="calib-row">
-      <span>大角度视角 <em id="calib-wide-val">窗口立体</em></span>
-      <div class="preset-chip-row">
-        <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="window" aria-pressed="true">窗口立体（新）</button>
-        <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="flatten" aria-pressed="false">压平（旧）</button>
-      </div>
-    </div>
-    <div class="calib-row">
       <span>横屏方向锁定 <em id="calib-orient-val">顶左尾右(默认)</em></span>
       <div class="preset-chip-row">
         <button class="pill-btn orient-mode-btn is-active" type="button" data-orientation-mode="landscape_right" aria-pressed="true">顶左尾右(锁定)</button>
@@ -256,6 +228,68 @@
         <button class="pill-btn orient-mode-btn" type="button" data-orientation-mode="auto" aria-pressed="false">自动旋转</button>
       </div>
     </div>
+    <details id="calib-advanced-details" class="exp-details">
+      <summary class="exp-details-summary">高级光学微调 / 开发者参数</summary>
+      <div class="exp-details-body">
+        <label class="calib-row">
+          <span>瞳距精细 IPD <em id="calib-ipd-val">63 mm</em></span>
+          <input id="calib-ipd" type="range" min="55" max="72" step="1" value="63" />
+        </label>
+        <label class="calib-row">
+          <span>镜片中心距 <em id="calib-lens-val">自动半屏</em></span>
+          <input id="calib-lens" type="range" min="0" max="700" step="2" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>每眼垂直 FOV <em id="calib-fov-val">92°</em></span>
+          <input id="calib-fov" type="range" min="74" max="110" step="1" value="92" />
+        </label>
+        <label class="calib-row">
+          <span>桶形畸变 k1 <em id="calib-k1-val">0.00</em></span>
+          <input id="calib-k1" type="range" min="-0.10" max="0.40" step="0.01" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>桶形畸变 k2 <em id="calib-k2-val">0.00</em></span>
+          <input id="calib-k2" type="range" min="-0.10" max="0.25" step="0.01" value="0" />
+        </label>
+        <label class="calib-row">
+          <span>浮窗距离 (近距最佳) <em id="calib-win-dist-val">1.40 m</em></span>
+          <input id="calib-win-dist" type="range" min="0.65" max="2.50" step="0.02" value="1.40" />
+        </label>
+        <label class="calib-row">
+          <span>浮窗尺寸 (近距沉浸比例) <em id="calib-win-scale-val">1.00×</em></span>
+          <input id="calib-win-scale" type="range" min="0.60" max="2.00" step="0.02" value="1.00" />
+        </label>
+        <label class="calib-row">
+          <span>窗内立体纵深 <em id="calib-depth-relief-val">1.00×</em></span>
+          <input id="calib-depth-relief" type="range" min="1.00" max="2.60" step="0.05" value="1.00" />
+        </label>
+        <label class="calib-row">
+          <span>窗内微6DoF视差 <em id="calib-parallax-gain-val">1.00×</em></span>
+          <input id="calib-parallax-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
+        </label>
+        <label class="calib-row">
+          <span>空间 Z 深度灵敏度 <em id="calib-depth-gain-val">1.00×</em></span>
+          <input id="calib-depth-gain" type="range" min="0.60" max="2.50" step="0.05" value="1.00" />
+        </label>
+        <label class="calib-row">
+          <span>双眼基线倍率 <em id="calib-stereo-val">1.00×</em></span>
+          <input id="calib-stereo" type="range" min="0.50" max="2.00" step="0.05" value="1.00" />
+        </label>
+        <div class="calib-row">
+          <span>大角度视角 <em id="calib-wide-val">窗口立体</em></span>
+          <div class="preset-chip-row">
+            <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="window" aria-pressed="true">窗口立体（新）</button>
+            <button class="pill-btn wide-mode-btn" type="button" data-wide-mode="flatten" aria-pressed="false">压平（旧）</button>
+          </div>
+        </div>
+        <div class="calib-row">
+          <span>开发者监控浮条</span>
+          <div class="preset-chip-row">
+            <button id="btn-dev-telemetry" class="pill-btn" type="button" aria-pressed="false">📊 显示坐标/帧率调试芯片</button>
+          </div>
+        </div>
+      </div>
+    </details>
     <div class="modal-footer">
       <button id="btn-calib-reset" class="pill-btn" type="button">恢复默认</button>
     </div>
@@ -485,8 +519,44 @@
         <button class="pill-btn vts-track-btn" type="button" data-vts-track="imu_3dof">稳定 3DoF</button>
         <button id="btn-vts-replay" class="pill-btn" type="button">6DoF 演示</button>
         <button id="btn-vts-open-calib" class="pill-btn" type="button">⚙ 光学校准</button>
+        <button id="btn-vts-room-scan" class="pill-btn" type="button">📷 扫描房间</button>
         <button id="btn-vts-open-server" class="pill-btn" type="button">🌐 服务器</button>
       </div>
+    </div>
+  </section>
+
+  <!-- Fast Real-Environment Scan -> Local Static 6DoF Spatial Scene Modal (P1: Local Device Sandbox Only) -->
+  <section id="room-scan-modal" class="modal-panel room-scan-modal frosted-pill hud-chrome" hidden aria-label="真实环境快速扫描 6DoF 房间">
+    <div class="modal-header">
+      <h3>真实房间快速环扫 · 专属 6DoF 空间</h3>
+      <button id="btn-room-scan-close" class="pill-btn" type="button">关闭</button>
+    </div>
+    <p class="modal-hint">原地水平环扫一圈（约 5–10 秒），自动锁定曝光与白平衡、位姿球面拼接、标定真实地面高度并生成轻量 6DoF 房间模型。<strong>🔒 100% 仅保存在本机设备沙盒，绝不上传服务器。</strong></p>
+    <div class="room-scan-stage">
+      <canvas id="room-scan-preview" width="512" height="256" aria-label="球面全景拼接实时预览"></canvas>
+      <div class="room-scan-meta-bar">
+        <span id="room-scan-lock-badge" class="source-chip">AE/AWB: 待机</span>
+        <span id="room-scan-progress-text" class="readout-chip">已覆盖 0 / 12 扇区</span>
+      </div>
+      <div id="room-scan-sectors" class="room-scan-sectors" aria-label="360° 水平环扫 12 扇区进度"></div>
+    </div>
+    <div class="calib-row">
+      <span>房间名称</span>
+      <input id="room-scan-name-input" class="text-input" type="text" maxlength="32" placeholder="我的真实房间" value="我的真实房间" />
+    </div>
+    <label class="calib-row">
+      <span>手持镜头离地高度（标定真实地面 floorY） <em id="room-scan-eye-height-val">1.35 m</em></span>
+      <input id="room-scan-eye-height" type="range" min="0.85" max="1.90" step="0.02" value="1.35" />
+    </label>
+    <div id="room-scan-status" class="modal-status">点击「开始 5–10 秒环扫」并缓慢转身一圈；采集满 6 个以上方向即可一键生成。</div>
+    <div class="modal-footer">
+      <button id="btn-room-scan-start" class="pill-btn cta-vr-btn" type="button">📷 开始环扫</button>
+      <button id="btn-room-scan-finish" class="pill-btn cta-immersive-btn" type="button" disabled>✨ 生成并进入房间</button>
+      <button id="btn-room-scan-cancel" class="pill-btn" type="button" hidden>取消扫描</button>
+    </div>
+    <div class="vts-section">
+      <div class="vts-title">本机已保存的真实房间（🔒 仅存本机沙盒）</div>
+      <div id="room-scan-list" class="room-scan-list"></div>
     </div>
   </section>
 

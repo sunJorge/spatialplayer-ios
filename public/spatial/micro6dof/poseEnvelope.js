@@ -54,6 +54,20 @@ function sanitizeHdrStats(raw) {
   };
 }
 
+function normalizeCanonicalShotType(rawShotType, rawFramingKind = null) {
+  const st = typeof rawShotType === 'string' ? rawShotType.trim().toLowerCase() : '';
+  if (st === 'full_body' || st === 'fullbody' || st === 'full') return 'full_body';
+  if (st === 'half_body' || st === 'halfbody' || st === 'medium_body' || st === 'medium' || st === 'waist_up') return 'half_body';
+  if (st === 'closeup' || st === 'close_up' || st === 'portrait_closeup' || st === 'headshot' || st === 'bust') return 'closeup';
+  if (st === 'wide_scene' || st === 'wide' || st === 'scenery') return 'wide_scene';
+  const fk = typeof rawFramingKind === 'string' ? rawFramingKind.trim().toLowerCase() : '';
+  if (fk === 'full_body') return 'full_body';
+  if (fk === 'medium_body' || fk === 'half_body') return 'half_body';
+  if (fk === 'portrait_closeup' || fk === 'closeup') return 'closeup';
+  if (fk === 'wide_scene') return 'wide_scene';
+  return null;
+}
+
 function sanitizeRealScaleOptics(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   let subject_bbox_norm = null;
@@ -66,6 +80,9 @@ function sanitizeRealScaleOptics(raw) {
   const framing_kind = typeof raw.framing_kind === 'string' && raw.framing_kind.trim()
     ? raw.framing_kind.trim()
     : null;
+  const shot_type = normalizeCanonicalShotType(raw.shot_type, framing_kind);
+  const camera_pitch_deg = optionalClampedNum(raw.camera_pitch_deg, -45.0, 45.0);
+  const ankle_taper_ratio = optionalClampedNum(raw.ankle_taper_ratio, 0.02, 2.0);
   const subject_height_fraction = optionalClampedNum(raw.subject_height_fraction, 0.0, 1.0);
   const subject_front_offset_m = optionalClampedNum(raw.subject_front_offset_m, 0.04, 0.55);
   const subject_close_up_limit_m = optionalClampedNum(raw.subject_close_up_limit_m, 0.24, 0.95);
@@ -78,6 +95,8 @@ function sanitizeRealScaleOptics(raw) {
   const schemaStr = typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : null;
   const hasAny = Boolean(
     framing_kind
+    || shot_type
+    || camera_pitch_deg !== null
     || subject_bbox_norm
     || subject_height_fraction !== null
     || subject_front_offset_m !== null
@@ -92,6 +111,9 @@ function sanitizeRealScaleOptics(raw) {
   return {
     schema: schemaStr || 'real_scale_optics/1',
     framing_kind,
+    shot_type,
+    camera_pitch_deg,
+    ankle_taper_ratio,
     subject_bbox_norm,
     subject_height_fraction,
     subject_front_offset_m,
@@ -116,13 +138,20 @@ function sanitizeSceneLighting(raw) {
   const fg_mean_rgb_lin = parseVec3(raw.fg_mean_rgb_lin, 0.0, 2.0);
   const tint_rgb = parseVec3(raw.tint_rgb, 0.5, 1.8);
   const key_light_dir = parseVec3(raw.key_light_dir, -1.0, 1.0);
+  const subject_key_light_dir = parseVec3(raw.subject_key_light_dir, -1.0, 1.0) || key_light_dir;
   const mean_luma_lin = optionalClampedNum(raw.mean_luma_lin, 0.005, 2.0);
   const fg_mean_luma_lin = optionalClampedNum(raw.fg_mean_luma_lin, 0.005, 2.0);
   const color_temp_k = optionalClampedNum(raw.color_temp_k, 2200.0, 12000.0);
   const saturation = optionalClampedNum(raw.saturation, 0.0, 1.0);
   const contrast_ratio = optionalClampedNum(raw.contrast_ratio, 1.0, 20.0);
   const hasAny = Boolean(
-    mean_rgb_lin || fg_mean_rgb_lin || tint_rgb || mean_luma_lin !== null || color_temp_k !== null
+    mean_rgb_lin
+    || fg_mean_rgb_lin
+    || tint_rgb
+    || key_light_dir
+    || subject_key_light_dir
+    || mean_luma_lin !== null
+    || color_temp_k !== null
   );
   if (!hasAny) return null;
   return {
@@ -131,12 +160,57 @@ function sanitizeSceneLighting(raw) {
     fg_mean_rgb_lin,
     tint_rgb,
     key_light_dir,
+    subject_key_light_dir,
     mean_luma_lin,
     fg_mean_luma_lin,
     color_temp_k,
     saturation,
     contrast_ratio,
     daylight: typeof raw.daylight === 'boolean' ? raw.daylight : (mean_luma_lin === null ? true : mean_luma_lin >= 0.14),
+  };
+}
+
+function sanitizeAudioLoudness(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const target_i_lufs = optionalClampedNum(raw.target_i_lufs, -36.0, -5.0);
+  const input_i_lufs = optionalClampedNum(raw.input_i_lufs, -70.0, 6.0);
+  const output_i_lufs = optionalClampedNum(raw.output_i_lufs, -70.0, 6.0);
+  const output_tp_dbtp = optionalClampedNum(raw.output_tp_dbtp, -70.0, 6.0);
+  const bitrate_kbps = optionalClampedNum(raw.bitrate_kbps, 64, 512);
+  if (target_i_lufs === null && output_i_lufs === null) return null;
+  return {
+    schema: typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : 'audio_loudness/1',
+    target_i_lufs,
+    input_i_lufs,
+    output_i_lufs,
+    output_tp_dbtp,
+    bitrate_kbps,
+    sample_rate_hz: optionalClampedNum(raw.sample_rate_hz, 8000, 96000) || 48000,
+    denoise_applied: Boolean(raw.denoise_applied),
+  };
+}
+
+function sanitizeDialogueDucking(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const step_sec = optionalClampedNum(raw.step_sec, 0.05, 5.0);
+  const env = Array.isArray(raw.envelope)
+    ? raw.envelope.slice(0, 8192).map((v) => clampNum(Number(v) || 0, 0.0, 1.0))
+    : null;
+  const segs = Array.isArray(raw.segments)
+    ? raw.segments
+        .slice(0, 1024)
+        .filter((s) => Array.isArray(s) && s.length >= 2 && Number.isFinite(Number(s[0])) && Number.isFinite(Number(s[1])))
+        .map((s) => [Math.max(0, Number(s[0])), Math.max(0, Number(s[1])), clampNum(Number(s[2] ?? 1.0), 0.0, 1.0)])
+    : null;
+  if ((!env || env.length === 0) && (!segs || segs.length === 0)) return null;
+  return {
+    schema: typeof raw.schema === 'string' && raw.schema.trim() ? raw.schema.trim() : 'dialogue_ducking/1',
+    step_sec: step_sec || 0.25,
+    speech_ratio: optionalClampedNum(raw.speech_ratio, 0.0, 1.0) ?? 0.0,
+    duck_gain_speech: optionalClampedNum(raw.duck_gain_speech, 0.05, 0.85) ?? 0.26,
+    duck_gain_idle: optionalClampedNum(raw.duck_gain_idle, 0.20, 1.0) ?? 0.68,
+    envelope: env || [],
+    segments: segs || [],
   };
 }
 
@@ -359,8 +433,28 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
     shots: Array.isArray(rawMeta.shots) ? rawMeta.shots : null,
     renditions: Array.isArray(rawMeta.renditions) ? rawMeta.renditions : null,
     hdr_stats: sanitizeHdrStats(rawMeta.hdr_stats),
-    scene_lighting: sanitizeSceneLighting(rawMeta.scene_lighting),
-    real_scale_optics: sanitizeRealScaleOptics(rawMeta.real_scale_optics),
+    scene_lighting: sanitizeSceneLighting(
+      rawMeta.scene_lighting || (Array.isArray(rawMeta.subject_key_light_dir) ? { subject_key_light_dir: rawMeta.subject_key_light_dir } : null)
+    ),
+    real_scale_optics: sanitizeRealScaleOptics(
+      rawMeta.real_scale_optics || (rawMeta.shot_type || rawMeta.camera_pitch_deg !== undefined
+        ? { shot_type: rawMeta.shot_type, camera_pitch_deg: rawMeta.camera_pitch_deg }
+        : null)
+    ),
+    shot_type: normalizeCanonicalShotType(
+      rawMeta.shot_type ?? rawMeta.real_scale_optics?.shot_type,
+      rawMeta.real_scale_optics?.framing_kind
+    ),
+    camera_pitch_deg: optionalClampedNum(
+      rawMeta.camera_pitch_deg ?? rawMeta.real_scale_optics?.camera_pitch_deg,
+      -45.0,
+      45.0
+    ),
+    subject_key_light_dir: sanitizeSceneLighting(
+      rawMeta.scene_lighting || (Array.isArray(rawMeta.subject_key_light_dir) ? { subject_key_light_dir: rawMeta.subject_key_light_dir } : null)
+    )?.subject_key_light_dir || null,
+    audio_loudness: sanitizeAudioLoudness(rawMeta.audio_loudness),
+    dialogue_ducking: sanitizeDialogueDucking(rawMeta.dialogue_ducking),
   };
 }
 
@@ -838,10 +932,28 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
   const safeStageDistM = positiveFiniteOr(rm.safeStageDistM, isRealRoom ? 1.56 : 1.48);
 
   const rso = sanitizeRealScaleOptics(clipMeta?.real_scale_optics);
-  const framingKind = rso?.framing_kind || (aspect < 0.85 ? 'medium_body' : 'wide_scene');
+  const explicitShotType = normalizeCanonicalShotType(
+    rso?.shot_type ?? clipMeta?.shot_type,
+    rso?.framing_kind
+  );
+  const framingKind = rso?.framing_kind
+    || (explicitShotType === 'full_body'
+      ? 'full_body'
+      : (explicitShotType === 'closeup'
+          ? 'portrait_closeup'
+          : (explicitShotType === 'half_body'
+              ? 'medium_body'
+              : (explicitShotType === 'wide_scene' ? 'wide_scene' : (aspect < 0.85 ? 'full_body' : 'wide_scene')))));
+  const shotType = explicitShotType || normalizeCanonicalShotType(null, framingKind) || (aspect < 0.85 ? 'full_body' : 'wide_scene');
+  const cameraPitchDeg = clampNum(
+    finiteOr(rso?.camera_pitch_deg ?? clipMeta?.camera_pitch_deg, 0.0),
+    -35.0,
+    35.0
+  );
+  const pitchYComp = clampNum(-Math.tan((cameraPitchDeg * Math.PI) / 180.0) * 0.22, -0.10, 0.10);
   const subHFrac = Number.isFinite(rso?.subject_height_fraction) && rso.subject_height_fraction > 0.05
     ? rso.subject_height_fraction
-    : (framingKind === 'portrait_closeup' ? 0.72 : (framingKind === 'full_body' ? 0.82 : 0.68));
+    : (shotType === 'closeup' ? 0.72 : (shotType === 'full_body' ? 0.82 : 0.68));
 
   // 1. Real-world physical frame height (meters) — CONSTANT regardless of user depth/distance slider!
   let baseFrameH;
@@ -892,30 +1004,98 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     2.25
   );
 
-  // 3. Natural vertical grounding inside the room
+  // 3. Natural shot-type & camera-pitch adaptive vertical placement inside the room (Item 14):
+  //    - `full_body`: feet stand firmly on `floorY` (+0.04m cushion), full floor cast shadow (`shadowScale = 1.0`).
+  //    - `half_body` / `closeup`: comfortable seated/standing eye-level height with camera-pitch alignment,
+  //      soft bottom fade (`bustBottomFade = true`) so cropped waists/shoulders never show a sharp cut,
+  //      and attenuated ambient floor presence (`shadowScale = 0.36 / 0.16`).
   let baseYOffsetM = 0.0;
+  const bustBottomFade = Boolean(
+    videoBgRemoved && (shotType === 'closeup' || shotType === 'half_body' || (shotType !== 'full_body' && aspect >= 1.15))
+  );
+  const shadowScale = shotType === 'full_body'
+    ? 1.0
+    : (shotType === 'half_body' ? 0.36 : (shotType === 'closeup' ? 0.16 : 0.45));
   if (isRealRoom && videoBgRemoved) {
-    if (framingKind === 'portrait_closeup') {
-      // Head/shoulders bust sits naturally at seated/standing eye level instead of sinking into floor
-      baseYOffsetM = -0.06;
-    } else {
-      // Ground feet/bottom of bbox near floorY (+0.04m cushion), matching computeRealRoomScaleAdjust [-0.52, -0.05]
+    if (shotType === 'closeup') {
+      baseYOffsetM = clampNum(-0.06 + pitchYComp, -0.18, 0.08);
+    } else if (shotType === 'half_body') {
+      baseYOffsetM = clampNum(-0.10 + pitchYComp, -0.24, 0.06);
+    } else if (shotType === 'full_body') {
       const bottomNorm = Array.isArray(rso?.subject_bbox_norm) ? rso.subject_bbox_norm[3] : 0.98;
       const footLocalY = (0.5 - clampNum(bottomNorm, 0.65, 1.0)) * physicalHeightM;
-      baseYOffsetM = clampNum(floorY - footLocalY + 0.04, -0.52, -0.05);
+      baseYOffsetM = clampNum(floorY - footLocalY + 0.04 + pitchYComp * 0.45, -0.52, -0.05);
+    } else {
+      baseYOffsetM = aspect >= 1.15
+        ? clampNum(-0.06 + pitchYComp, -0.18, 0.08)
+        : clampNum(floorY + physicalHeightM * 0.5 + 0.04, -0.52, -0.05);
     }
   } else if (isRealRoom) {
-    baseYOffsetM = aspect < 0.85 ? -0.08 : 0.0;
+    baseYOffsetM = clampNum((aspect < 0.85 ? -0.08 : 0.0) + pitchYComp * 0.5, -0.22, 0.12);
   }
 
-  // 4. Smart clip-to-scene lighting, white-balance & color harmony
+  // 4. Smart clip-to-scene lighting, white-balance, directional rim & cast shadow harmony (Items 2 & 14)
   const roomLight = roomMeta?.lighting || {};
-  const clipLight = sanitizeSceneLighting(clipMeta?.scene_lighting);
+  const clipLight = sanitizeSceneLighting(
+    clipMeta?.scene_lighting || (Array.isArray(clipMeta?.subject_key_light_dir) ? { subject_key_light_dir: clipMeta.subject_key_light_dir } : null)
+  );
   const clipHdrP50 = optionalClampedNum(clipMeta?.hdr_stats?.p50_lin, 0.03, 0.65);
+
+  const normVec3 = (arr, fb) => {
+    const x = Number.isFinite(Number(arr?.[0])) ? Number(arr[0]) : fb[0];
+    const y = Number.isFinite(Number(arr?.[1])) ? Number(arr[1]) : fb[1];
+    const z = Number.isFinite(Number(arr?.[2])) ? Number(arr[2]) : fb[2];
+    const len = Math.hypot(x, y, z);
+    return len > 1e-5 ? [x / len, y / len, z / len] : [...fb];
+  };
+  const roomKeyDir = normVec3(roomLight.keyDir, [0.15, 0.62, -0.77]);
+  const rawSubKey = clipLight?.subject_key_light_dir || clipMeta?.subject_key_light_dir || clipLight?.key_light_dir || null;
+  const subKeyDir = Array.isArray(rawSubKey) && rawSubKey.length >= 3 ? normVec3(rawSubKey, roomKeyDir) : null;
+  // Blend room primary light source (62%) with subject's lit-face normal (38%) so rim light & cast shadow
+  // naturally respond to BOTH the room's window/sunlight direction AND the person's lit cheek/shoulder!
+  const effectiveKeyDir = subKeyDir
+    ? normVec3(
+        [
+          0.62 * roomKeyDir[0] + 0.38 * subKeyDir[0],
+          Math.max(0.22, 0.62 * Math.abs(roomKeyDir[1]) + 0.38 * Math.max(0.15, subKeyDir[1])),
+          0.62 * roomKeyDir[2] + 0.38 * subKeyDir[2],
+        ],
+        roomKeyDir
+      )
+    : normVec3([roomKeyDir[0], Math.max(0.22, Math.abs(roomKeyDir[1])), roomKeyDir[2]], [0.15, 0.62, -0.77]);
+
+  // World-space XZ floor shadow cast vector pointing AWAY from effectiveKeyDir
+  const horizKeyLen = Math.hypot(effectiveKeyDir[0], effectiveKeyDir[2]);
+  const elevKeyY = Math.max(0.42, Math.abs(effectiveKeyDir[1]) || 0.58);
+  const castMag = clampNum((horizKeyLen / elevKeyY) * 0.52, 0.0, 0.62);
+  const shadowCastVec = horizKeyLen > 1e-4
+    ? [
+        Number(((-effectiveKeyDir[0] / horizKeyLen) * castMag).toFixed(4)),
+        Number(((-effectiveKeyDir[2] / horizKeyLen) * castMag).toFixed(4)),
+      ]
+    : [0.0, 0.18];
+
+  // 2D subject silhouette rim light direction (in +X right, +Y up subject space) & room key tint
+  const rim2DLen = Math.hypot(effectiveKeyDir[0], Math.max(0.18, effectiveKeyDir[1]));
+  const rimLightDir2D = rim2DLen > 1e-4
+    ? [
+        Number((effectiveKeyDir[0] / rim2DLen).toFixed(4)),
+        Number((Math.max(0.18, effectiveKeyDir[1]) / rim2DLen).toFixed(4)),
+      ]
+    : [0.0, 1.0];
 
   const roomAmb = Array.isArray(roomLight.ambientRgb) && roomLight.ambientRgb.length >= 3
     ? roomLight.ambientRgb.map((v) => clampNum(Number(v) || 1.0, 0.72, 1.32))
     : [1.0, 1.0, 1.0];
+  const rawRoomKeyRgb = Array.isArray(roomLight.keyRgb) && roomLight.keyRgb.length >= 3
+    ? roomLight.keyRgb.map((v) => clampNum(Number(v) || 1.0, 0.68, 1.42))
+    : roomAmb;
+  const keyRgbMax = Math.max(0.5, rawRoomKeyRgb[0], rawRoomKeyRgb[1], rawRoomKeyRgb[2]);
+  const rimLightColor = rawRoomKeyRgb.map((v) => Number(clampNum(v / keyRgbMax, 0.55, 1.05).toFixed(4)));
+  const rimStrength = videoBgRemoved
+    ? Number((isRealRoom ? (roomLight.daylight === false ? 0.24 : 0.34) : 0.16).toFixed(3))
+    : 0.0;
+
   const clipTint = Array.isArray(clipLight?.tint_rgb) && clipLight.tint_rgb.length >= 3
     ? clipLight.tint_rgb.map((v) => clampNum(Number(v) || 1.0, 0.72, 1.32))
     : [1.0, 1.0, 1.0];
@@ -960,6 +1140,10 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
 
   return {
     framingKind,
+    shotType,
+    cameraPitchDeg: Number(cameraPitchDeg.toFixed(2)),
+    bustBottomFade,
+    shadowScale: Number(shadowScale.toFixed(3)),
     subHFrac,
     aspect,
     physicalWidthM: Number(physicalWidthM.toFixed(4)),
@@ -967,6 +1151,11 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     smartDistM: Number(smartDistM.toFixed(4)),
     baseYOffsetM: Number(baseYOffsetM.toFixed(4)),
     defaultScale: 1.0,
+    effectiveKeyDir: effectiveKeyDir.map((v) => Number(v.toFixed(4))),
+    shadowCastVec,
+    rimLightDir2D,
+    rimLightColor,
+    rimStrength,
     lightingHarmony: {
       tintRgb,
       exposureGain: Number(exposureGain.toFixed(4)),

@@ -252,6 +252,8 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       uClipHarmonyParams: { value: new THREE.Vector4(1.0, 0.0, 1.0, 0.0) },
       uVideoBgRemoved: { value: 0 },
       uBustBottomFade: { value: 0.0 },
+      uSubjectRimDir: { value: new THREE.Vector3(0.0, 1.0, 0.0) },
+      uSubjectRimColor: { value: new THREE.Vector3(1.0, 0.98, 0.94) },
     });
 
     for (let li = 0; li < NUM_LAYERS; li++) {
@@ -621,6 +623,26 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       }
     }
     return next;
+  }
+
+  setSubjectRimLight(dirX = 0.0, dirY = 1.0, strength = 0.0, colorRgb = null) {
+    const dx = Number.isFinite(Number(dirX)) ? Number(dirX) : 0.0;
+    const dy = Number.isFinite(Number(dirY)) ? Number(dirY) : 1.0;
+    const len = Math.hypot(dx, dy);
+    const nx = len > 1e-4 ? dx / len : 0.0;
+    const ny = len > 1e-4 ? dy / len : 1.0;
+    const st = Number.isFinite(Number(strength)) ? Math.max(0.0, Math.min(1.0, Number(strength))) : 0.0;
+    const cr = Array.isArray(colorRgb) && colorRgb.length >= 3
+      ? [Number(colorRgb[0]) || 1.0, Number(colorRgb[1]) || 0.98, Number(colorRgb[2]) || 0.94]
+      : [1.0, 0.98, 0.94];
+    for (const mat of this._allMaterials()) {
+      if (mat.uniforms?.uSubjectRimDir?.value) {
+        mat.uniforms.uSubjectRimDir.value.set(nx, ny, st);
+      }
+      if (mat.uniforms?.uSubjectRimColor?.value) {
+        mat.uniforms.uSubjectRimColor.value.set(cr[0], cr[1], cr[2]);
+      }
+    }
   }
 
   setLayerVisible(idx, visible) {

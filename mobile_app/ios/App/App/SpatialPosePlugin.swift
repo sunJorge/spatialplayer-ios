@@ -1,6 +1,8 @@
 import Foundation
 import Darwin
 import UIKit
+import CoreImage
+import ImageIO
 import WebKit
 import AVFoundation
 import ARKit
@@ -2012,6 +2014,108 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         stopImuStream()
         stopDeviceMotion3DofTracking()
         pauseArSession()
+    }
+
+    private let arScanCiContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    /// Captures a lightweight pose-tagged camera frame + ARPlaneAnchor floorY from the live ARSession
+    /// for 5-10s real-environment spherical room stitching (100% local device sandbox only).
+    public func captureCurrentArScanFrame() -> [String: Any]? {
+        stateLock.lock()
+        let active = running && arSessionActive
+        let uiOrientation = cachedInterfaceOrientation
+        stateLock.unlock()
+        guard active, let session = arSession, let frame = session.currentFrame else {
+            return nil
+        }
+        let cam = frame.camera
+        // Post-rotate ARKit's landscapeRight sensor camera transform by active UIInterfaceOrientation
+        // so scan pose & image orientation match `landscape_rh_yup` (`buildCameraBasisFromEulerDeg` YXZ) 1:1.
+        var rotQuat = simd_quatf(cam.transform)
+        switch uiOrientation {
+        case .portrait:
+            rotQuat = rotQuat * simd_quatf(angle: Float.pi * 0.5, axis: SIMD3<Float>(0, 0, 1))
+        case .portraitUpsideDown:
+            rotQuat = rotQuat * simd_quatf(angle: -Float.pi * 0.5, axis: SIMD3<Float>(0, 0, 1))
+        case .landscapeLeft:
+            rotQuat = rotQuat * simd_quatf(ix: 0, iy: 0, iz: 1, r: 0)
+        default:
+            break
+        }
+        rotQuat = simd_normalize(rotQuat)
+        let fwd = rotQuat.act(SIMD3<Float>(0, 0, -1))
+        let rightV = rotQuat.act(SIMD3<Float>(1, 0, 0))
+        let upV = rotQuat.act(SIMD3<Float>(0, 1, 0))
+        let sinPitch = min(max(Double(fwd.y), -1.0), 1.0)
+        let pitchDeg = asin(sinPitch) * 180.0 / Double.pi
+        let yawDeg = atan2(Double(-fwd.x), Double(-fwd.z)) * 180.0 / Double.pi
+        let rollDeg = atan2(Double(rightV.y), Double(upV.y)) * 180.0 / Double.pi
+
+        let isPortrait = (uiOrientation == .portrait || uiOrientation == .portraitUpsideDown)
+        let intr = cam.intrinsics
+        let imgRes = cam.imageResolution
+        var hfovDeg = isPortrait ? 52.0 : 66.0
+        if isPortrait {
+            if intr.columns.1.y > 10.0 && imgRes.height > 10.0 {
+                hfovDeg = 2.0 * atan(Double(imgRes.height) / (2.0 * Double(intr.columns.1.y))) * 180.0 / Double.pi
+            }
+        } else {
+            if intr.columns.0.x > 10.0 && imgRes.width > 10.0 {
+                hfovDeg = 2.0 * atan(Double(imgRes.width) / (2.0 * Double(intr.columns.0.x))) * 180.0 / Double.pi
+            }
+        }
+
+        let camY = cam.transform.columns.3.y
+        var lowestFloorDeltaY: Float? = nil
+        for anchor in frame.anchors {
+            if let plane = anchor as? ARPlaneAnchor, plane.alignment == .horizontal {
+                let dy = plane.transform.columns.3.y - camY
+                if dy < -0.45 && dy > -2.30 {
+                    if lowestFloorDeltaY == nil || dy < lowestFloorDeltaY! {
+                        lowestFloorDeltaY = dy
+                    }
+                }
+            }
+        }
+
+        let rawCi = CIImage(cvPixelBuffer: frame.capturedImage)
+        let orientedCi: CIImage
+        switch uiOrientation {
+        case .portrait:
+            orientedCi = rawCi.oriented(.right)
+        case .portraitUpsideDown:
+            orientedCi = rawCi.oriented(.left)
+        case .landscapeLeft:
+            orientedCi = rawCi.oriented(.down)
+        default:
+            orientedCi = rawCi
+        }
+        let srcExtent = orientedCi.extent
+        guard srcExtent.width >= 16 && srcExtent.height >= 16 else { return nil }
+        let targetW: CGFloat = isPortrait ? 192.0 : 256.0
+        let targetH: CGFloat = isPortrait ? 256.0 : 192.0
+        let zeroed = orientedCi.transformed(by: CGAffineTransform(translationX: -srcExtent.origin.x, y: -srcExtent.origin.y))
+        let scaled = zeroed.transformed(by: CGAffineTransform(
+            scaleX: targetW / srcExtent.width,
+            y: targetH / srcExtent.height
+        ))
+        guard let cgImg = arScanCiContext.createCGImage(scaled, from: CGRect(x: 0, y: 0, width: targetW, height: targetH)),
+              let jpegData = UIImage(cgImage: cgImg).jpegData(compressionQuality: 0.78) else {
+            return nil
+        }
+
+        var out: [String: Any] = [
+            "ok": true,
+            "jpegBase64": jpegData.base64EncodedString(),
+            "yawDeg": yawDeg,
+            "pitchDeg": pitchDeg,
+            "rollDeg": rollDeg,
+            "hfovDeg": min(max(hfovDeg, 38.0), 110.0)
+        ]
+        if let floorY = lowestFloorDeltaY {
+            out["floorY"] = Double(floorY)
+        }
+        return out
     }
 }
 

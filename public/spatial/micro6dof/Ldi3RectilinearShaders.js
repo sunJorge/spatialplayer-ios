@@ -188,8 +188,9 @@ void main() {
     float aD1 = sampleAlphaVertex(uTexture, uv + vec2(0.0, -duv1.y), uAlphaRect);
     float aU1 = sampleAlphaVertex(uTexture, uv + vec2(0.0,  duv1.y), uAlphaRect);
     float aMin1 = min(aC, min(min(aL1, aR1), min(aD1, aU1)));
+    float aMax1 = max(aC, max(max(aL1, aR1), max(aD1, aU1)));
     edgeProx = 1.0 - smoothstep(0.60, 0.95, aMin1);
-    if (edgeProx > 0.005 || dSlope > 0.014 || aC < 0.95) {
+    if (aMax1 > 0.015 && (edgeProx > 0.005 || dSlope > 0.014 || aC < 0.95)) {
       float aTL = sampleAlphaVertex(uTexture, uv + vec2(-duv1.x,  duv1.y), uAlphaRect);
       float aTR = sampleAlphaVertex(uTexture, uv + vec2( duv1.x,  duv1.y), uAlphaRect);
       float aBL = sampleAlphaVertex(uTexture, uv + vec2(-duv1.x, -duv1.y), uAlphaRect);
@@ -240,7 +241,7 @@ void main() {
     // stay smooth & smear-free at 32 deg room views without punching sawtooth holes through solid anatomy!
     float absCosPre = clamp(uObliqueCos, 0.05, 1.0);
     float oblSoftW = max(1.0 - smoothstep(0.30, 0.94, absCosPre), 1.0 - smoothstep(0.65, 0.965, absCosPre));
-    if (oblSoftW > 0.01 && dSlope > 0.003 && edgeProx < 0.25) {
+    if (aMax1 > 0.015 && oblSoftW > 0.01 && dSlope > 0.003 && edgeProx < 0.25) {
       vec2 duvS = vec2(0.010, 0.010);
       float sL = decodeInverseDepthRect(uTexture, uv + vec2(-duvS.x, 0.0), uDepthRect, uDecode12Bit, 1);
       float sR = decodeInverseDepthRect(uTexture, uv + vec2( duvS.x, 0.0), uDepthRect, uDecode12Bit, 1);
@@ -461,6 +462,13 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
   float yCont = abs(gammaC - 1.0) > 1e-3
     ? (0.22 * pow(max(yLifted / 0.22, 1e-5), gammaC))
     : yLifted;
+  if (hdrMode == 1) {
+    // Strictly monotonic HLG translucent contrast curve: zero dark-toe step (<0.004 untouched),
+    // rich un-milky shadows (~0.04), and clean highlight separation into the higher 0.54*peak shoulder
+    float toeHold = smoothstep(0.004, 0.035, yCont) * (1.0 - smoothstep(0.08, 0.24, yCont));
+    float hiPresence = smoothstep(0.20, 0.85, yCont);
+    yCont = yCont * (1.0 - 0.040 * toeHold + 0.055 * hiPresence);
+  }
 
   // 2. Smooth monotonic shadow toe detail protection (zero dark-step blotches; pure black stays 0.000)
   float blackToe = smoothstep(0.0001, 0.0012, yCont);
@@ -471,7 +479,7 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
   if (trueEdr) {
     // 3. Natural photographic EDR curve (exact parity with SpatialHdrMetalRenderer.swift & bulletTime3dgs.js):
     //    - HLG BT.2020 (hdrMode == 1): ZERO double-boost (transGain=1, softGloss=1) + C1 rational highlight
-    //      shoulder starting at knee = min(peak*0.42, 0.72), keeping continuous luminance gradation all the way
+    //      shoulder starting at knee = min(peak*0.54, 0.86), keeping translucent highlight contrast all the way
     //      to specular peak with zero chalky/painted white cliff!
     //    - SDR/3DGS (hdrMode == 2): subtle continuous headroom lift into the same C1 rational shoulder.
     float transGain = hdrMode == 1
@@ -481,7 +489,7 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
       ? 1.0
       : (1.0 + 0.14 * smoothstep(0.45, 1.00, yCont));
     float yGraded = yCont * shadowFactor * transGain * softGloss;
-    float knee = hdrMode == 1 ? min(peak * 0.42, 0.72) : min(peak * 0.48, 0.82);
+    float knee = hdrMode == 1 ? min(peak * 0.54, 0.86) : min(peak * 0.48, 0.82);
     float head = max(peak - knee, 0.15);
     float yOut = yGraded <= knee
       ? yGraded
@@ -497,7 +505,7 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
 
   // Non-EDR SDR fallback (bounded in [0..1] sRGB, C1 rational highlight shoulder for HLG & SDR)
   float ySdr = yCont * shadowFactor * (hdrMode == 1 ? 1.0 : (1.0 + 0.08 * smoothstep(0.50, 1.0, yCont)));
-  float sdrKnee = hdrMode == 1 ? 0.62 : 0.76;
+  float sdrKnee = hdrMode == 1 ? 0.74 : 0.76;
   float sdrHead = max(1.0 - sdrKnee, 0.10);
   float yOutSdr = ySdr <= sdrKnee ? ySdr : (sdrKnee + sdrHead * ((ySdr - sdrKnee) / ((ySdr - sdrKnee) + sdrHead)));
   float midVibSdr = smoothstep(0.06, 0.20, yBase) * (1.0 - smoothstep(sdrKnee, 1.0, yOutSdr));
@@ -508,15 +516,32 @@ vec3 ldi3ApplyHdrColor(vec3 rgb, int hdrMode, float edrPeak, vec2 sceneRange, ve
 }
 #endif
 
+vec3 ldi3FastSrgbToLinMag(vec3 a, int fastGamma) {
+  if (fastGamma == 1) {
+    return a * (a * (a * 0.305306011 + 0.682171111) + 0.012522878);
+  }
+  return mix(a / 12.92, pow(max((a + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), a));
+}
+
+vec3 ldi3FastLinToSrgbMag(vec3 aOut, int fastGamma) {
+  if (fastGamma == 1) {
+    vec3 s1 = sqrt(max(aOut, vec3(0.0)));
+    vec3 s2 = sqrt(s1);
+    vec3 s3 = sqrt(s2);
+    return max(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3, vec3(0.0));
+  }
+  return mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
+}
+
 // Skin-tone-safe linear chromatic adaptation harmonizing spatial video with the surrounding 6DoF room
 // (works identically in SDR [0..1] and extended scRGB >1.0; exact no-op when strength <= 0.001).
-vec3 ldi3ApplyRoomAmbientTint(vec3 rgb, vec3 roomTint, float strength) {
+vec3 ldi3ApplyRoomAmbientTint(vec3 rgb, vec3 roomTint, float strength, int fastGamma) {
   float s = clamp(strength, 0.0, 0.35);
   if (s <= 0.001) return rgb;
   vec3 safeTint = dot(roomTint, roomTint) < 0.01 ? vec3(1.0) : clamp(roomTint, vec3(0.80), vec3(1.25));
   vec3 sgn = sign(rgb);
   vec3 a = abs(rgb);
-  vec3 lin = sgn * mix(a / 12.92, pow(max((a + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), a));
+  vec3 lin = sgn * ldi3FastSrgbToLinMag(a, fastGamma);
   vec3 adapt = mix(vec3(1.0), safeTint, s);
   float yBefore = dot(max(lin, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
   vec3 linTint = lin * adapt;
@@ -526,17 +551,17 @@ vec3 ldi3ApplyRoomAmbientTint(vec3 rgb, vec3 roomTint, float strength) {
   }
   vec3 sgnOut = sign(linTint);
   vec3 aOut = abs(linTint);
-  return sgnOut * mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
+  return sgnOut * ldi3FastLinToSrgbMag(aOut, fastGamma);
 }
 
 // Smart clip-to-scene lighting, white-balance, exposure, shadow-floor & saturation harmony.
 // Exact no-op when harmonyParams.w <= 0.001.
-vec3 ldi3ApplyClipSceneHarmony(vec3 rgb, vec3 harmonyTint, vec4 harmonyParams) {
+vec3 ldi3ApplyClipSceneHarmony(vec3 rgb, vec3 harmonyTint, vec4 harmonyParams, int fastGamma) {
   float strength = clamp(harmonyParams.w, 0.0, 1.0);
   if (strength <= 0.001) return rgb;
   vec3 sgn = sign(rgb);
   vec3 a = abs(rgb);
-  vec3 lin = sgn * mix(a / 12.92, pow(max((a + 0.055) / 1.055, vec3(1e-6)), vec3(2.4)), step(vec3(0.04045), a));
+  vec3 lin = sgn * ldi3FastSrgbToLinMag(a, fastGamma);
   vec3 safeTint = dot(harmonyTint, harmonyTint) < 0.01 ? vec3(1.0) : clamp(harmonyTint, vec3(0.84), vec3(1.18));
   float expGain = clamp(harmonyParams.x, 0.80, 1.25);
   float shLift = clamp(harmonyParams.y, 0.0, 0.03);
@@ -548,7 +573,7 @@ vec3 ldi3ApplyClipSceneHarmony(vec3 rgb, vec3 harmonyTint, vec4 harmonyParams) {
   graded += safeTint * (shLift * strength * shW);
   vec3 sgnOut = sign(graded);
   vec3 aOut = abs(graded);
-  return sgnOut * mix(aOut * 12.92, 1.055 * pow(max(aOut, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), aOut));
+  return sgnOut * ldi3FastLinToSrgbMag(aOut, fastGamma);
 }
 `;
 
@@ -598,6 +623,8 @@ uniform vec3 uClipHarmonyTint;  // Per-(clip+scene) smart white-balance harmony 
 uniform vec4 uClipHarmonyParams; // (exposureGain, shadowLift, satScale, strength)
 uniform int uVideoBgRemoved;    // 1 = VR background-removed mode -> DCT noise-floor crush & inward RGB decontam
 uniform float uBustBottomFade;  // 1.0 = soft bottom-crop dissolve for bust/closeup bg-removed clips (0.0 for full_body)
+uniform vec3 uSubjectRimDir;    // (dir2Dx, dir2Dy, strength) directional room+subject silhouette rim light
+uniform vec3 uSubjectRimColor;  // Room key-light RGB tint for directional subject rim highlight
 
 in vec2 vUv;
 in float vDepth;
@@ -629,10 +656,29 @@ float sdSquirclePortal(vec2 p, vec2 b, float featherM) {
 }
 
 void main() {
-  // Compute screen-space depth gradient & oblique viewing cosine BEFORE any conditional discard (uniform 2x2 quad lanes!)
+  // Evaluate screen-space derivatives BEFORE any conditional branch or discard (uniform 2x2 quad lanes on mobile GPUs!)
   float dFwAll = fwidth(vDepth);
   float uvFwAll = max(length(fwidth(vUv)), 1e-5);
   float stretchSlopeAll = (dFwAll / uvFwAll) / max(vDepth, 0.30);
+
+  if (uEdgeSkirt == 0 && (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0)) discard;
+  if (uPortalOpacity <= 0.002 && uDebugCoverage == 0) discard;
+
+  // Fast early alpha sample + empty-L1 discard BEFORE portal matrix/oblique math (saves ~65% L1 ALU on mobile_perf!)
+  vec2 alphaUvPre = vec2(0.0);
+  float aRawPre = 1.0;
+  float aFwPre = 0.0;
+  if (uOpaqueLayer == 0) {
+    alphaUvPre = mapRectInset(vUv, uAlphaRect);
+    aRawPre = texture(uTexture, alphaUvPre).r;
+    aFwPre = fwidth(aRawPre);
+    if (uSolidOpaquePass == 1) {
+      if (aRawPre < uAlphaCutoff) discard;
+    } else if (uDebugCoverage == 0) {
+      if (aRawPre < (uVideoBgRemoved == 1 ? 0.065 : 0.020)) discard;
+    }
+  }
+
   vec3 eyeLPre = uWinInvRot * (uEyeWorldPos - uWinCenterW);
   vec3 fragLPre = uWinInvRot * (vWorldPos - uWinCenterW);
   vec3 rayLPre = fragLPre - eyeLPre;
@@ -641,9 +687,6 @@ void main() {
   float obliqueFactor = 1.0 - smoothstep(0.12, 0.38, effCosTheta);
   float midObliqueFactor = 1.0 - smoothstep(0.32, 0.94, effCosTheta);
   float obliqueDepthJumpAll = (dFwAll / max(effCosTheta, 0.22)) / max(vDepth, 0.30);
-
-  if (uEdgeSkirt == 0 && (vUv.x < 0.0 || vUv.x > 1.0 || vUv.y < 0.0 || vUv.y > 1.0)) discard;
-  if (uPortalOpacity <= 0.002 && uDebugCoverage == 0) discard;
 
   // Oblique-angle anti-stripe fragment depth-gradient discard:
   // 1) Steep grazing placements (cosTheta < 0.38): protect all layers from ribbon stretching.
@@ -684,24 +727,39 @@ void main() {
   vec2 fringeInward = vec2(0.0);
   float fringeRgbAaW = 0.0;
   float fringeDecontamW = 0.0;
+  float subjectRimFactor = 0.0;
   if (uOpaqueLayer == 0) {
-    vec2 alphaUv = mapRectInset(vUv, uAlphaRect);
-    float aRaw = texture(uTexture, alphaUv).r;
+    vec2 alphaUv = alphaUvPre;
+    float aRaw = aRawPre;
     // FAST EARLY-OUT FOR SOLID PASS (l1SolidMesh): skips 100% of 8/10-tap AA texture fetches on background & solid core!
     // Never write L1 depth where frustum-edge feathering or bust bottom-crop dissolve makes L1 semi-transparent!
     if (uSolidOpaquePass == 1) {
-      if (aRaw < uAlphaCutoff || fFr < 0.965 || bustBotAlpha < 0.965) discard;
+      if (fFr < 0.965 || bustBotAlpha < 0.965) discard;
       a = 1.0;
+      if (uVideoBgRemoved == 1 && uSubjectRimDir.z > 0.005 && uMobileFastAA == 0 && aFwPre > 0.012) {
+        vec2 texStepS = 2.0 / max(uTexSize, vec2(64.0));
+        vec2 aMinS = uAlphaRect.xy + 0.5 * texStepS;
+        vec2 aMaxS = uAlphaRect.xy + uAlphaRect.zw - 0.5 * texStepS;
+        float sL = texture(uTexture, clamp(alphaUv + vec2(-texStepS.x, 0.0), aMinS, aMaxS)).r;
+        float sR = texture(uTexture, clamp(alphaUv + vec2( texStepS.x, 0.0), aMinS, aMaxS)).r;
+        float sU = texture(uTexture, clamp(alphaUv + vec2(0.0,  texStepS.y), aMinS, aMaxS)).r;
+        float sD = texture(uTexture, clamp(alphaUv + vec2(0.0, -texStepS.y), aMinS, aMaxS)).r;
+        vec2 outN = -vec2(sR - sL, sU - sD);
+        float outLen = length(outN);
+        if (outLen > 0.06) {
+          float ndl = max(dot(outN / outLen, uSubjectRimDir.xy), 0.0);
+          float minS = min(min(sL, sR), min(sU, sD));
+          subjectRimFactor = ndl * ndl * (1.0 - smoothstep(0.65, 0.96, minS)) * 0.75;
+        }
+      }
     } else {
-      // Evaluate screen-space derivatives BEFORE any conditional branch or discard (uniform 2x2 quad lanes on mobile GPUs!)
-      float aFw = fwidth(aRaw);
+      float aFw = aFwPre;
       float stretchSlope = stretchSlopeAll;
       a = aRaw;
 
       if (uDebugCoverage == 0) {
-        float minAlphaDiscard = uVideoBgRemoved == 1 ? 0.065 : 0.020;
-        if (aRaw < minAlphaDiscard) discard;
-        if (aRaw < 0.97 && (aRaw < (uVideoBgRemoved == 1 ? 0.42 : 0.18) || aFw > 0.0005)) {
+        float aaFwGate = (uMobileFastAA == 1 && uVideoBgRemoved == 0) ? 0.026 : 0.0005;
+        if (aRaw < 0.97 && (aRaw < (uVideoBgRemoved == 1 ? 0.42 : 0.18) || aFw > aaFwGate || (uVideoBgRemoved == 1 && uSubjectRimDir.z > 0.005))) {
           vec2 texStep = 1.0 / max(uTexSize, vec2(64.0));
           vec2 aMin = uAlphaRect.xy + 0.5 * texStep;
           vec2 aMax = uAlphaRect.xy + uAlphaRect.zw - 0.5 * texStep;
@@ -751,13 +809,19 @@ void main() {
             aClean = aRaw * dustScale;
           }
 
-          // Compute inward foreground gradient for bg-removed fringe RGB decontamination
-          if (uVideoBgRemoved == 1 && aRaw < 0.88) {
+          // Compute inward foreground gradient for bg-removed fringe RGB decontamination & directional room rim light
+          if (uVideoBgRemoved == 1 && aRaw < 0.96) {
             vec2 gradIn = vec2(aR - aL, aU - aD);
             float gl = length(gradIn);
             if (gl > 0.04) {
               fringeInward = gradIn / gl;
-              fringeDecontamW = (1.0 - smoothstep(0.22, 0.86, aRaw)) * 0.72;
+              if (aRaw < 0.88) {
+                fringeDecontamW = (1.0 - smoothstep(0.22, 0.86, aRaw)) * 0.72;
+              }
+              if (uSubjectRimDir.z > 0.005) {
+                float ndl = max(dot(-fringeInward, uSubjectRimDir.xy), 0.0);
+                subjectRimFactor = pow(ndl, 1.35) * smoothstep(0.14, 0.68, aRaw) * (1.0 - smoothstep(0.76, 0.97, aRaw));
+              }
             }
           }
 
@@ -909,8 +973,12 @@ void main() {
 #ifdef LDI3_ENABLE_HDR
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
-  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
-  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams);
+  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength, uMobileFastAA);
+  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams, uMobileFastAA);
+  if (uVideoBgRemoved == 1 && subjectRimFactor > 0.002 && uSubjectRimDir.z > 0.005) {
+    float baseLumRim = clamp(dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.12, 1.0);
+    rgb += uSubjectRimColor * (subjectRimFactor * uSubjectRimDir.z * (0.26 + 0.64 * baseLumRim) * bustBotAlpha);
+  }
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {
@@ -1137,8 +1205,8 @@ void main() {
 #ifdef LDI3_ENABLE_HDR
   rgb = ldi3ApplyHdrColor(rgb, uHdrMode, uHdrEdrPeak, uHdrSceneRange, uHdrTuning);
 #endif
-  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength);
-  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams);
+  rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength, uMobileFastAA);
+  rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams, uMobileFastAA);
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {

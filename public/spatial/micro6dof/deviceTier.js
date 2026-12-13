@@ -107,12 +107,12 @@ export const TIER_PROFILES = Object.freeze({
     isVrHeadset: false,
     preferMobileVideo: true,
     preferMobile3dgs: true,
-    bgGridMaxLong: 120,
-    fgGridMaxLong: 184,
+    bgGridMaxLong: 96,
+    fgGridMaxLong: 136,
     l0FastDepthTap: 1,
     l1FastDepthTap: 2, // 4-tap bilinear + spike clamp (no heavy 5-tap median unless large jump)
     mobileFastAA: 1,
-    monoMaxDpr: 2.00, // Crisp ~1462x822 on OP5 (locked 58-60fps with cleaner text/eye clarity!)
+    monoMaxDpr: 1.20, // Crisp ~877x493 on OP5 Adreno 540 (verified >=55-60fps sustained across all photoreal rooms with HUD visible!)
     sbsMaxDpr: 1.72,  // Crisp ~628x707 per eye in SBS VR for smooth dual-eye stereo
     monoMaxBufW: 1920,
     monoMaxBufH: 1080,

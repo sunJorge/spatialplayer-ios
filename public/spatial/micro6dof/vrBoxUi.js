@@ -561,6 +561,21 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       windowScale: 1.00,
     }),
   }),
+  Object.freeze({
+    id: 'pancake_clear',
+    label: '超薄 Pancake 眼镜 88°',
+    shortLabel: 'Pancake 88°',
+    calib: Object.freeze({
+      ipdMm: 63,
+      lensDistancePx: 0,
+      lockHalfScreen: false,
+      fovDeg: 88,
+      k1: 0.0,
+      k2: 0.0,
+      windowDistM: 1.45,
+      windowScale: 1.00,
+    }),
+  }),
 ]);
 
 export const DEFAULT_VR_CALIB = Object.freeze({
@@ -1218,6 +1233,37 @@ export class Micro6dofVrBoxUi {
       if (e.depthRelief) { e.depthRelief.value = String(c.depthRelief); e.depthReliefVal.textContent = `${c.depthRelief.toFixed(2)}×`; }
       if (e.parallaxGain) { e.parallaxGain.value = String(c.parallaxGain); e.parallaxGainVal.textContent = `${c.parallaxGain.toFixed(2)}×`; }
       if (e.depthGain) { e.depthGain.value = String(c.depthGain); e.depthGainVal.textContent = `${c.depthGain.toFixed(2)}×`; }
+      const ipdQuickVal = byId('calib-ipd-quick-val');
+      if (ipdQuickVal) ipdQuickVal.textContent = `${c.ipdMm} mm`;
+      for (const ipdBtn of Array.from(document.querySelectorAll('.ipd-quick-btn'))) {
+        const targetIpd = Number(ipdBtn.dataset.ipdQuick);
+        const active = Number.isFinite(targetIpd) && Math.abs(c.ipdMm - targetIpd) <= 1;
+        ipdBtn.classList.toggle('is-active', active);
+        ipdBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      let matchedPresetId = '';
+      for (const pr of VR_OPTICAL_PRESETS) {
+        const pc = pr.calib;
+        if (
+          Math.abs(c.fovDeg - pc.fovDeg) <= 1 &&
+          Math.abs(c.k1 - pc.k1) <= 0.015 &&
+          Math.abs(c.k2 - pc.k2) <= 0.015 &&
+          Boolean(c.lockHalfScreen) === Boolean(pc.lockHalfScreen)
+        ) {
+          matchedPresetId = pr.id;
+          break;
+        }
+      }
+      for (const prBtn of Array.from(document.querySelectorAll('.vr-preset-btn'))) {
+        const active = prBtn.dataset.vrPreset === matchedPresetId;
+        prBtn.classList.toggle('is-active', active);
+        prBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      }
+      const vrPresetVal = byId('calib-vr-preset-val');
+      if (vrPresetVal) {
+        const matched = VR_OPTICAL_PRESETS.find((p) => p.id === matchedPresetId);
+        vrPresetVal.textContent = matched ? matched.shortLabel : '自定义微调';
+      }
     };
     this._syncInputs = syncInputs;
 
@@ -1289,6 +1335,18 @@ export class Micro6dofVrBoxUi {
         if (this._els.serverStatus) {
           this._els.serverStatus.textContent = `已填入 ${val}，点击「测试连接」或「保存并重连」生效`;
         }
+      });
+    }
+    for (const vrPresetBtn of Array.from(document.querySelectorAll('.vr-preset-btn'))) {
+      vrPresetBtn.addEventListener('click', () => {
+        const presetId = vrPresetBtn.dataset.vrPreset || '';
+        if (presetId) this.applyOpticalPreset(presetId, true);
+      });
+    }
+    for (const ipdBtn of Array.from(document.querySelectorAll('.ipd-quick-btn'))) {
+      ipdBtn.addEventListener('click', () => {
+        const ipdMm = Number(ipdBtn.dataset.ipdQuick);
+        if (Number.isFinite(ipdMm)) this.updateCalib({ ipdMm }, true);
       });
     }
 

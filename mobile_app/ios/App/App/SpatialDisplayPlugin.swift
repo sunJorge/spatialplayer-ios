@@ -42,7 +42,12 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "resetTracking", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "captureEvalFrame", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getCacheStats", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "clearCache", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "clearCache", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "roomScanControl", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "roomScanSaveLocal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "roomScanListLocal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "roomScanRenameLocal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "roomScanDeleteLocal", returnType: CAPPluginReturnPromise)
     ]
 
     private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
@@ -1590,6 +1595,258 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             } else {
                 performDiskClear()
             }
+        }
+    }
+
+    // MARK: - Local Device Sandbox Real-Room Scan (P1: Zero Cloud Upload)
+
+    private static func isValidLocalScanId(_ rawId: String) -> Bool {
+        return rawId.range(of: "^local_scan_[a-z0-9_]{3,48}$", options: .regularExpression) != nil
+    }
+
+    private static func decodeDataUrlPayload(_ raw: String) -> Data? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let commaIdx = trimmed.firstIndex(of: ",") {
+            let b64 = String(trimmed[trimmed.index(after: commaIdx)...])
+            return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+        }
+        return Data(base64Encoded: trimmed, options: .ignoreUnknownCharacters)
+    }
+
+    private static func readLocalUserScansManifestDict() -> [String: Any] {
+        guard let dir = SpatialHdrMetalView.spatialUserScansDir() else {
+            return ["schema": "spatial_rooms_manifest/2", "rev": "local_scans", "rooms": [:]]
+        }
+        let url = dir.appendingPathComponent("user_scans_manifest.json", isDirectory: false)
+        if let data = try? Data(contentsOf: url),
+           let obj = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] {
+            return obj
+        }
+        return ["schema": "spatial_rooms_manifest/2", "rev": "local_scans", "rooms": [:]]
+    }
+
+    private static func writeLocalUserScansManifestDict(_ dict: [String: Any]) {
+        guard let dir = SpatialHdrMetalView.spatialUserScansDir() else { return }
+        let url = dir.appendingPathComponent("user_scans_manifest.json", isDirectory: false)
+        if let bytes = try? JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted]) {
+            try? bytes.write(to: url, options: .atomic)
+        }
+    }
+
+    private func notifyMetalViewLocalScansChanged() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let vc = self.bridge?.viewController as? SpatialBridgeViewController
+            let metalView = vc?.hdrMetalView ?? self.boundMetalView
+            metalView?.invalidateLocalUserScansManifest()
+        }
+    }
+
+    @objc func roomScanControl(_ call: CAPPluginCall) {
+        let action = (call.getString("action") ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lockAeAwb = call.getBool("lockAeAwb") ?? true
+
+        if action == "start" {
+            var locked = false
+            if lockAeAwb, let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+                do {
+                    try dev.lockForConfiguration()
+                    if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                    if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
+                    dev.unlockForConfiguration()
+                    locked = true
+                } catch {}
+            }
+            let snap = self.boundPosePlugin?.captureCurrentArScanFrame()
+            if snap != nil {
+                var res: [String: Any] = ["ok": true, "aeAwbLocked": locked, "source": "arkit"]
+                if let fy = snap?["floorY"] as? Double { res["floorY"] = fy }
+                call.resolve(res)
+            } else {
+                call.resolve(["ok": false, "reason": "arkit_not_active", "aeAwbLocked": locked])
+            }
+            return
+        }
+
+        if action == "captureframe" {
+            if let snap = self.boundPosePlugin?.captureCurrentArScanFrame() {
+                call.resolve(snap)
+            } else {
+                call.resolve(["ok": false, "reason": "no_ar_frame"])
+            }
+            return
+        }
+
+        if action == "stop" {
+            if let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+                do {
+                    try dev.lockForConfiguration()
+                    if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                    if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { dev.whiteBalanceMode = .continuousAutoWhiteBalance }
+                    dev.unlockForConfiguration()
+                } catch {}
+            }
+            call.resolve(["ok": true])
+            return
+        }
+
+        call.resolve(["ok": true, "action": action])
+    }
+
+    @objc func roomScanSaveLocal(_ call: CAPPluginCall) {
+        let rawId = (call.getString("id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard SpatialDisplayPlugin.isValidLocalScanId(rawId),
+              let erpStr = call.getString("erpDataUrl"),
+              let depthStr = call.getString("depthDataUrl") else {
+            call.reject("Invalid local room scan payload")
+            return
+        }
+        let label = (call.getString("label") ?? "我的真实房间").trimmingCharacters(in: .whitespacesAndNewlines)
+        let floorY = call.getDouble("floorY") ?? -1.35
+        let ceilY = call.getDouble("ceilY") ?? 1.40
+        let dMinM = call.getDouble("dMinM") ?? 0.95
+        let dMaxM = call.getDouble("dMaxM") ?? 8.50
+        let rx = call.getDouble("rx") ?? 2.35
+        let rz = call.getDouble("rz") ?? 2.55
+        let thumbStr = call.getString("thumbDataUrl") ?? ""
+        let swatches = (call.getArray("swatches") as? [String]) ?? ["#64748b", "#cbd5e1", "#1e293b"]
+        let lighting = call.getObject("lighting") ?? [:]
+        let sh9 = call.getArray("sh9") ?? []
+
+        cacheControlQueue.async { [weak self] in
+            guard let dir = SpatialHdrMetalView.spatialUserScansDir(),
+                  let erpBytes = SpatialDisplayPlugin.decodeDataUrlPayload(erpStr),
+                  let depthBytes = SpatialDisplayPlugin.decodeDataUrlPayload(depthStr) else {
+                call.reject("Failed to decode or access local user_scans sandbox")
+                return
+            }
+            let erpFile = "\(rawId)_erp.jpg"
+            let depthFile = "\(rawId)_depth.png"
+            let thumbFile = "\(rawId)_thumb.jpg"
+            try? erpBytes.write(to: dir.appendingPathComponent(erpFile), options: .atomic)
+            try? depthBytes.write(to: dir.appendingPathComponent(depthFile), options: .atomic)
+            if !thumbStr.isEmpty, let thumbBytes = SpatialDisplayPlugin.decodeDataUrlPayload(thumbStr) {
+                try? thumbBytes.write(to: dir.appendingPathComponent(thumbFile), options: .atomic)
+            }
+
+            var root = SpatialDisplayPlugin.readLocalUserScansManifestDict()
+            var rooms = (root["rooms"] as? [String: Any]) ?? [:]
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            var lightingWithSh = lighting
+            if !sh9.isEmpty {
+                lightingWithSh["sh9"] = sh9
+            }
+            var entry: [String: Any] = [
+                "id": rawId,
+                "version": "\(nowMs)",
+                "label": label.isEmpty ? "我的真实房间" : label,
+                "erp": erpFile,
+                "depth": depthFile,
+                "thumb": thumbFile,
+                "dMinM": dMinM,
+                "dMaxM": dMaxM,
+                "floorY": floorY,
+                "ceilY": ceilY,
+                "rx": rx,
+                "rz": rz,
+                "swatches": swatches,
+                "lighting": lightingWithSh,
+                "createdAtMs": nowMs,
+                "updatedAtMs": nowMs,
+                "localSandboxOnly": true
+            ]
+            if !sh9.isEmpty {
+                entry["sh9"] = sh9
+            }
+            rooms[rawId] = entry
+            root["rooms"] = rooms
+            root["rev"] = "local_\(nowMs)"
+            SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
+            self?.notifyMetalViewLocalScansChanged()
+            call.resolve(["ok": true, "id": rawId, "localSandboxOnly": true])
+        }
+    }
+
+    @objc func roomScanListLocal(_ call: CAPPluginCall) {
+        cacheControlQueue.async {
+            guard let dir = SpatialHdrMetalView.spatialUserScansDir() else {
+                call.resolve(["ok": true, "rooms": []])
+                return
+            }
+            let root = SpatialDisplayPlugin.readLocalUserScansManifestDict()
+            let rooms = (root["rooms"] as? [String: Any]) ?? [:]
+            var outList: [[String: Any]] = []
+            for (rid, rawVal) in rooms {
+                guard SpatialDisplayPlugin.isValidLocalScanId(rid), let rd = rawVal as? [String: Any] else { continue }
+                let erpFile = "\(rid)_erp.jpg"
+                let depthFile = "\(rid)_depth.png"
+                let thumbFile = "\(rid)_thumb.jpg"
+                guard let erpData = try? Data(contentsOf: dir.appendingPathComponent(erpFile)),
+                      let depthData = try? Data(contentsOf: dir.appendingPathComponent(depthFile)) else {
+                    continue
+                }
+                let thumbData = try? Data(contentsOf: dir.appendingPathComponent(thumbFile))
+                var item = rd
+                item["id"] = rid
+                item["erpDataUrl"] = "data:image/jpeg;base64,\(erpData.base64EncodedString())"
+                item["depthDataUrl"] = "data:image/png;base64,\(depthData.base64EncodedString())"
+                if let td = thumbData {
+                    item["thumbDataUrl"] = "data:image/jpeg;base64,\(td.base64EncodedString())"
+                }
+                outList.append(item)
+            }
+            call.resolve(["ok": true, "rooms": outList])
+        }
+    }
+
+    @objc func roomScanRenameLocal(_ call: CAPPluginCall) {
+        let rawId = (call.getString("id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let label = (call.getString("label") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard SpatialDisplayPlugin.isValidLocalScanId(rawId), !label.isEmpty else {
+            call.resolve(["ok": false])
+            return
+        }
+        cacheControlQueue.async { [weak self] in
+            var root = SpatialDisplayPlugin.readLocalUserScansManifestDict()
+            var rooms = (root["rooms"] as? [String: Any]) ?? [:]
+            guard var entry = rooms[rawId] as? [String: Any] else {
+                call.resolve(["ok": false, "reason": "not_found"])
+                return
+            }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+            entry["label"] = label
+            entry["updatedAtMs"] = nowMs
+            entry["version"] = "\(nowMs)"
+            rooms[rawId] = entry
+            root["rooms"] = rooms
+            root["rev"] = "local_\(nowMs)"
+            SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
+            self?.notifyMetalViewLocalScansChanged()
+            call.resolve(["ok": true, "id": rawId, "label": label])
+        }
+    }
+
+    @objc func roomScanDeleteLocal(_ call: CAPPluginCall) {
+        let rawId = (call.getString("id") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard SpatialDisplayPlugin.isValidLocalScanId(rawId) else {
+            call.resolve(["ok": false])
+            return
+        }
+        cacheControlQueue.async { [weak self] in
+            if let dir = SpatialHdrMetalView.spatialUserScansDir() {
+                for suffix in ["_erp.jpg", "_depth.png", "_thumb.jpg"] {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(rawId)\(suffix)"))
+                }
+            }
+            var root = SpatialDisplayPlugin.readLocalUserScansManifestDict()
+            var rooms = (root["rooms"] as? [String: Any]) ?? [:]
+            rooms.removeValue(forKey: rawId)
+            root["rooms"] = rooms
+            root["rev"] = "local_\(Int64(Date().timeIntervalSince1970 * 1000.0))"
+            SpatialDisplayPlugin.writeLocalUserScansManifestDict(root)
+            self?.notifyMetalViewLocalScansChanged()
+            call.resolve(["ok": true, "id": rawId])
         }
     }
 }

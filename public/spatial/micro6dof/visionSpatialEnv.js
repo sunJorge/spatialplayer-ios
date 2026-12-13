@@ -1218,7 +1218,7 @@ export function resolveRoomAssetUrl(relOrAbs, opts = {}) {
   if (!relOrAbs || typeof relOrAbs !== 'string') return '';
   const trimmed = relOrAbs.trim();
   if (!trimmed) return '';
-  if (/^(data:|blob:)/i.test(trimmed)) return trimmed;
+  if (/^(data:|blob:|file:|capacitor:)/i.test(trimmed)) return trimmed;
 
   const explicitBase = Boolean(opts && typeof opts === 'object' && opts.assetBaseUrl && String(opts.assetBaseUrl).trim());
   const baseHref = explicitBase ? normalizeAssetBaseUrl(opts.assetBaseUrl) : ASSETS_BASE_URL;
@@ -1280,7 +1280,7 @@ export function resolveRoomAssetUrl(relOrAbs, opts = {}) {
       return resolved;
     }
   }
-  if (ver) {
+  if (ver && !/^file:\/\//i.test(resolved)) {
     try {
       const u = new URL(resolved);
       if (!u.searchParams.has('v')) u.searchParams.set('v', ver);
@@ -1749,7 +1749,14 @@ export function registerDynamicRoomsFromManifest(manifest, assetBaseUrl = '', op
   const merge = Boolean(opts?.merge);
 
   if (!merge) {
+    const preservedLocalScans = [];
+    for (const [k, v] of _dynamicRooms.entries()) {
+      if (v && v.isLocalScan) preservedLocalScans.push([k, v]);
+    }
     _dynamicRooms.clear();
+    for (const [k, v] of preservedLocalScans) {
+      _dynamicRooms.set(k, v);
+    }
     _builtInRoomOverrides.clear();
   }
 
@@ -1818,6 +1825,46 @@ export function registerDynamicRoomsFromManifest(manifest, assetBaseUrl = '', op
     entries,
     catalog: getSpatialEnvCatalog(),
   };
+}
+
+/**
+ * Registers or updates local device-sandboxed user-scanned 6DoF rooms (never cleared by remote manifest refresh).
+ */
+export function registerLocalScannedRooms(scannedRooms = []) {
+  const list = Array.isArray(scannedRooms) ? scannedRooms : [scannedRooms];
+  const registeredIds = [];
+  for (const rawEntry of list) {
+    if (!rawEntry || typeof rawEntry !== 'object') continue;
+    const rawKey = String(rawEntry.id || '').trim().toLowerCase();
+    if (!rawKey || resolveBuiltInSpatialEnvId(rawKey) || !isValidDynamicRoomId(rawKey)) continue;
+    const normEntry = normalizeRoomManifestEntry(rawKey, rawEntry, {}, {});
+    _dynamicRooms.set(rawKey, {
+      id: rawKey,
+      label: normEntry.label,
+      shortLabel: normEntry.shortLabel,
+      enLabel: normEntry.enLabel,
+      swatches: normEntry.swatches,
+      version: normEntry.version,
+      isRealRoom: true,
+      isDynamic: true,
+      isLocalScan: true,
+      entry: normEntry,
+    });
+    registeredIds.push(rawKey);
+  }
+  return {
+    ok: registeredIds.length > 0,
+    registeredIds,
+    catalog: getSpatialEnvCatalog(),
+  };
+}
+
+export function removeLocalScannedRoom(roomId) {
+  const key = String(roomId || '').trim().toLowerCase();
+  if (!key) return false;
+  const existing = _dynamicRooms.get(key);
+  if (!existing || !existing.isLocalScan) return false;
+  return _dynamicRooms.delete(key);
 }
 
 /**
@@ -2035,6 +2082,7 @@ vec3 softShoulderSdr(vec3 lin) {
 
 vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
   vec3 lin = srgbToLinear(baseSrgb);
+  float preDimLuma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
   float expAdapt = uHdrActive > 0.5
     ? (uExposure * mix(0.84, 1.06, smoothstep(0.08, 0.45, uVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35))
     : uExposure;
@@ -2047,7 +2095,7 @@ vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
   lin += bounce;
   if (uRoomHdrPeak > 1.02) {
     float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    float hiT = smoothstep(0.58, 1.0, y);
+    float hiT = smoothstep(0.58, 1.0, max(preDimLuma, y));
     lin *= 1.0 + (uRoomHdrPeak - 1.0) * hiT * hiT * 0.92;
   }
   if (uScRgbOutput > 0.5) {
@@ -2131,7 +2179,9 @@ void main() {
         vec2 dx2I = vec2(dFdx(u2I), dFdx(vI));
         vec2 dy1I = vec2(dFdy(u1I), dFdy(vI));
         vec2 dy2I = vec2(dFdy(u2I), dFdy(vI));
-        if (texture(uAliveTex, vec2(u1, vErp)).b > 0.5) {
+        // Two-sided test: the far sample itself must also land inside the opening, otherwise a shifted head would pull
+        // frame / wall pixels into the window (keep the wall mapping there instead).
+        if (texture(uAliveTex, vec2(u1, vErp)).b > 0.5 && texture(uAliveTex, vec2(u1I, vI)).b > 0.5) {
           u1 = u1I;
           vErp = vI;
           ddx = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
@@ -2353,6 +2403,8 @@ uniform float uVideoLuma;
 uniform float uUserBright;
 uniform vec3 uWinCenterW;
 uniform float uScRgbOutput;
+uniform float uHasSh9;
+uniform vec3 uSh9[9];
 out vec4 outColor;
 
 vec2 dirToErpUvFlipY(vec3 d) {
@@ -2451,8 +2503,9 @@ void main() {
     float keyDot = max(dot(N, normalize(vec3(0.25, 0.72, 0.65))), 0.0);
     float rimDot = max(dot(N, normalize(vec3(-0.35, 0.35, -0.86))), 0.0);
     float shade = 0.78 + 0.14 * hemi + 0.14 * keyDot + 0.06 * rimDot;
+    float darkKeyGain = clamp((uKeyColor.r + uKeyColor.g + uKeyColor.b) / (3.0 * 1.55), 0.30, 1.0);
     if (uHdrActive < 0.5 && uScRgbOutput < 0.5) {
-      vec3 lit = clamp(albedoSrgb * shade * uExposure, 0.0, 1.0);
+      vec3 lit = clamp(albedoSrgb * shade * uExposure * darkKeyGain, 0.0, 1.0);
       outColor = vec4(lit, 1.0);
       return;
     }
@@ -2535,9 +2588,30 @@ void main() {
 
   vec3 kS_env = F_SchlickRoughness(NdotV, F0, roughness);
   vec3 kD_env = (vec3(1.0) - kS_env) * (1.0 - metallic);
-  vec3 irr = sampleEnvLinear(N, uMaxMip - 0.5) * 0.65
-           + sampleEnvLinear(normalize(N + vec3(0.0, 0.5, 0.0)), uMaxMip - 0.5) * 0.25
-           + sampleEnvLinear(vec3(0.0, -1.0, 0.0), uMaxMip - 0.5) * 0.10;
+  vec3 irr;
+  if (uHasSh9 > 0.5) {
+    irr = max(
+      uSh9[0]
+      + uSh9[1] * N.y
+      + uSh9[2] * N.z
+      + uSh9[3] * N.x
+      + uSh9[4] * (N.x * N.y)
+      + uSh9[5] * (N.y * N.z)
+      + uSh9[6] * (3.0 * N.z * N.z - 1.0)
+      + uSh9[7] * (N.x * N.z)
+      + uSh9[8] * (N.x * N.x - N.y * N.y),
+      vec3(0.0)
+    );
+    if (uRoomHdrPeak > 1.02) {
+      float ySh = dot(irr, vec3(0.2126, 0.7152, 0.0722));
+      float hiSh = smoothstep(0.55, 1.0, ySh);
+      irr *= 1.0 + (uRoomHdrPeak - 1.0) * hiSh * hiSh * 1.15;
+    }
+  } else {
+    irr = sampleEnvLinear(N, uMaxMip - 0.5) * 0.65
+        + sampleEnvLinear(normalize(N + vec3(0.0, 0.5, 0.0)), uMaxMip - 0.5) * 0.25
+        + sampleEnvLinear(vec3(0.0, -1.0, 0.0), uMaxMip - 0.5) * 0.10;
+  }
   vec3 diffuseIBL = kD_env * albedo * irr * ao * 0.94;
 
   vec3 R = reflect(-V, N);
@@ -3753,6 +3827,16 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._activeMeshEntries = [];
     // Claude branch: playback theater dim (Apple-style 'Dim'), multiplies room/mesh exposure; video bounce stays undimmed.
     this._envDim = 1.0;
+    // Claude branch: room-switch fade. Switching rooms used to flash the default sunlit placeholder until the next
+    // panorama arrived (about 1 s at 20 Mbps, longer on phones) and then pop the room in; now the room shell and its
+    // meshes go dark at the switch and fade in once the panorama (and depth shell) are ready. Off under automation so
+    // screenshot tests see the settled room; `switchFadeEnabled` overrides.
+    this._switchFade = 1.0;
+    this._switchPending = false;
+    this._switchStartMs = 0;
+    this._switchFadeLastMs = 0;
+    this._lastSwitchEnvId = null;
+    this.switchFadeEnabled = !(typeof navigator !== 'undefined' && navigator.webdriver);
     this._panoBaseExposure = 1.0;
     this._sm3dGeomCache = new Map(); // meshUrl -> { geom, parsed, ready, failed, promise }
     this._sm3dTexCache = new Map();  // texUrl  -> { tex, ready, failed, callbacks }
@@ -4016,7 +4100,22 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   getRoomManifestEntry(envId) {
     const id = normalizeSpatialEnvId(envId);
-    return this._roomManifest.get(id) || getDynamicRoomEntry(id) || null;
+    const dyn = getDynamicRoomEntry(id);
+    if (dyn && _dynamicRooms.get(id)?.isLocalScan) {
+      return dyn;
+    }
+    return this._roomManifest.get(id) || dyn || null;
+  }
+
+  invalidateLocalRoomCache(envId) {
+    const id = String(envId || '').trim().toLowerCase();
+    if (!id) return;
+    this._roomManifest.delete(id);
+    this._depthShellCache.delete(id);
+    if (this._panoTextureCache) this._panoTextureCache.delete(id);
+    if (this.envId === id && isReal6DofRoomId(id)) {
+      this._applyRealRoomConfig(id);
+    }
   }
 
   getRoomShellInfo() {
@@ -4306,6 +4405,21 @@ export class VisionSpatialEnvironment extends THREE.Group {
       Math.min(2.65, Math.max(1.20, ((Number(rawKr[1]) || 1.0) / krMean) * keyScale)),
       Math.min(2.65, Math.max(1.20, ((Number(rawKr[2]) || 1.0) / krMean) * keyScale))
     );
+    // Dark rooms (night deck, cinema): the furniture key follows the panorama's measured brightness, so props are lit
+    // like the floor next to them instead of like daytime. Rooms at or above meanLumaLin 0.2 keep the full key.
+    const sceneLuma = Number(lt.meanLumaLin);
+    const keyGain = Number.isFinite(sceneLuma) && sceneLuma > 0 ? Math.min(1.0, Math.max(0.3, sceneLuma / 0.2)) : 1.0;
+    keyColor.multiplyScalar(keyGain);
+    const hasSh9 = Array.isArray(lt.sh9) && lt.sh9.length === 9 && lt.sh9.every((c) => Array.isArray(c) && c.length >= 3);
+    const sh9Vecs = Array.from({ length: 9 }, (_, idx) => {
+      if (!hasSh9) return new THREE.Vector3(0, 0, 0);
+      const c = lt.sh9[idx];
+      return new THREE.Vector3(
+        Number.isFinite(Number(c[0])) ? Number(c[0]) : 0,
+        Number.isFinite(Number(c[1])) ? Number(c[1]) : 0,
+        Number.isFinite(Number(c[2])) ? Number(c[2]) : 0
+      );
+    });
     const activePanoTex = this._panoMat?.uniforms?.uTexReady?.value > 0.5 ? this._panoMat.uniforms.uPanoTex.value : null;
 
     for (const spec of entry.meshes) {
@@ -4327,7 +4441,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
           uHasOrm: { value: 0.0 },
           uHasEnv: { value: activePanoTex ? 1.0 : 0.0 },
           uMaxMip: { value: 9.0 },
-          uExposure: { value: exposure * (this._envDim ?? 1.0) },
+          uExposure: { value: exposure * (this._envDim ?? 1.0) * (this._switchFade ?? 1.0) },
           uKeyDir: { value: keyDir.clone() },
           uKeyColor: { value: keyColor.clone() },
           uHdrActive: { value: h.hdrActive },
@@ -4337,6 +4451,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
           uUserBright: { value: h.userBright },
           uWinCenterW: { value: h.winCenterW.clone() },
           uScRgbOutput: { value: h.scRgbOutput },
+          uHasSh9: { value: hasSh9 ? 1.0 : 0.0 },
+          uSh9: { value: sh9Vecs.map((v) => v.clone()) },
         },
         side: isThinFoliage ? THREE.DoubleSide : THREE.FrontSide,
         depthTest: true,
@@ -4364,6 +4480,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
       this._roomMeshesGroup.add(shadowMesh, meshObj);
 
+      const skipHeavyPbrMaps = Boolean(this._mobilePerf);
       const rec = {
         spec,
         mat,
@@ -4371,8 +4488,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
         shadowMesh,
         geomLoaded: false,
         texSettled: !spec.textureUrl,
-        normalSettled: !spec.normalUrl,
-        ormSettled: !spec.ormUrl,
+        normalSettled: skipHeavyPbrMaps || !spec.normalUrl,
+        ormSettled: skipHeavyPbrMaps || !spec.ormUrl,
         texLoaded: false,
         loaded: false,
         vertexCount: 0,
@@ -4436,7 +4553,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         tryReveal();
       });
 
-      if (spec.normalUrl) {
+      if (spec.normalUrl && !skipHeavyPbrMaps) {
         this._loadSm3dTexture(spec.normalUrl, (tex, ok) => {
           if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
           if (ok && tex) {
@@ -4448,7 +4565,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         });
       }
 
-      if (spec.ormUrl) {
+      if (spec.ormUrl && !skipHeavyPbrMaps) {
         this._loadSm3dTexture(spec.ormUrl, (tex, ok) => {
           if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
           if (ok && tex) {
@@ -4595,7 +4712,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     if (!entry) return;
     this._panoSkyMesh.rotation.y = (entry.yawOffsetDeg * Math.PI) / 180;
     this._panoBaseExposure = entry.exposure;
-    this._panoMat.uniforms.uExposure.value = entry.exposure * (this._envDim ?? 1.0);
+    this._panoMat.uniforms.uExposure.value = entry.exposure * (this._envDim ?? 1.0) * (this._switchFade ?? 1.0);
     this._panoMat.uniforms.uFallbackTheme.value = entry.fallbackTheme;
     const uCenter = (((0.75 + (Number(entry.yawOffsetDeg) || 0) / 360) % 1) + 1) % 1;
     this._panoMat.uniforms.uCenterOffset.value = uCenter;
@@ -4704,7 +4821,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         tex.generateMipmaps = true;
         tex.minFilter = THREE.LinearMipmapLinearFilter;
         tex.magFilter = THREE.LinearFilter;
-        tex.anisotropy = this._maxAnisotropy;
+        tex.anisotropy = this._mobilePerf ? 1 : this._maxAnisotropy;
         tex.colorSpace = THREE.NoColorSpace;
         tex.needsUpdate = true;
         entry.tex = tex;
@@ -5326,6 +5443,18 @@ export class VisionSpatialEnvironment extends THREE.Group {
   setEnvironment(rawEnvId) {
     const id = normalizeSpatialEnvId(rawEnvId);
     this.envId = id;
+    if (id !== this._lastSwitchEnvId) {
+      this._lastSwitchEnvId = id;
+      if (this.switchFadeEnabled && isReal6DofRoomId(id)) {
+        this._switchFade = 0.0;
+        this._switchPending = true;
+        this._switchReadyFrames = 0;
+        this._switchStartMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      } else {
+        this._switchFade = 1.0;
+        this._switchPending = false;
+      }
+    }
 
     const isAlpine = id === 'alpine_terrace';
     const isSkyLounge = id === 'sky_lounge';
@@ -5494,7 +5623,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       tex.generateMipmaps = true;
       tex.minFilter = THREE.LinearMipmapLinearFilter;
       tex.magFilter = THREE.LinearFilter;
-      tex.anisotropy = this._maxAnisotropy;
+      tex.anisotropy = this._mobilePerf ? 1 : this._maxAnisotropy;
       tex.colorSpace = THREE.NoColorSpace;
       tex.needsUpdate = true;
       if (this._skyTex) this._skyTex.dispose();
@@ -5506,6 +5635,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   /** Claude branch: advance the living-environment clock (seconds). */
   tickAlive(timeSec) {
+    this._tickSwitchFade();
     const u = this._panoMat?.uniforms;
     if (u?.uAliveTime) u.uAliveTime.value = (Number(timeSec) || 0) % 3600;
     if (u?.uSkyBand && this._skyTurnsPerHour > 0) {
@@ -5520,14 +5650,48 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const v = Math.max(0.2, Math.min(1.0, Number(f) || 1.0));
     if (Math.abs(v - this._envDim) < 1e-3) return this._envDim;
     this._envDim = v;
+    this._applyRoomExposure();
+    return this._envDim;
+  }
+
+  /** Room shell + PBR meshes exposure = base x theater dim x room-switch fade. */
+  _applyRoomExposure() {
+    const k = (this._envDim ?? 1.0) * (this._switchFade ?? 1.0);
     const pu = this._panoMat?.uniforms;
-    if (pu?.uExposure) pu.uExposure.value = this._panoBaseExposure * v;
+    if (pu?.uExposure && Number.isFinite(this._panoBaseExposure)) pu.uExposure.value = this._panoBaseExposure * k;
     for (let i = 0; i < this._activeMeshEntries.length; i++) {
       const rec = this._activeMeshEntries[i];
       const mu = rec?.mat?.uniforms;
-      if (mu?.uExposure && Number.isFinite(rec.baseExposure)) mu.uExposure.value = rec.baseExposure * v;
+      if (mu?.uExposure && Number.isFinite(rec.baseExposure)) mu.uExposure.value = rec.baseExposure * k;
     }
-    return this._envDim;
+  }
+
+  /** Room-switch fade: panorama decoded and, for depth-shell rooms, the depth shell built (or given up). */
+  _isRoomReadyForFade(envId) {
+    if (this._panoMat?.uniforms?.uTexReady?.value !== 1) return false;
+    if (this._activeRoomBox) return true;
+    const shell = this._depthShellCache?.get(envId);
+    return !shell || shell.fromDepthMap === true || shell.loading === false;
+  }
+
+  _tickSwitchFade() {
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const dt = this._switchFadeLastMs ? Math.min(0.1, Math.max(0, (now - this._switchFadeLastMs) / 1000)) : 0;
+    this._switchFadeLastMs = now;
+    if (this._switchPending) {
+      // A few frames after the texture flag so the upload is on screen; give up after 4 s (the placeholder fades in).
+      if (this._isRoomReadyForFade(this.envId)) {
+        this._switchReadyFrames = (this._switchReadyFrames || 0) + 1;
+        if (this._switchReadyFrames >= 2) this._switchPending = false;
+      } else if (now - this._switchStartMs > 4000) {
+        this._switchPending = false;
+      }
+      return;
+    }
+    if (this._switchFade < 1.0) {
+      this._switchFade = Math.min(1.0, this._switchFade + dt / 0.5);
+      this._applyRoomExposure();
+    }
   }
 
   getEnvDim() {

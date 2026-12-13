@@ -3,6 +3,8 @@ import UIKit
 import Metal
 import QuartzCore
 import AVFoundation
+import CoreMedia
+import MediaToolbox
 import CoreVideo
 import VideoToolbox
 import simd
@@ -1422,6 +1424,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var hdrHarmony0: SIMD4<Float>       // (roomHdrPeak, hdrActive, videoLuma, userBright)
         var hdrHarmony1: SIMD4<Float>       // (videoTint.x, videoTint.y, videoTint.z, 0)
         var winCenterAndBounce: SIMD4<Float>// (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
+        var sh0: SIMD4<Float> = .zero       // (L00.rgb, hasSh9)
+        var sh1: SIMD4<Float> = .zero
+        var sh2: SIMD4<Float> = .zero
+        var sh3: SIMD4<Float> = .zero
+        var sh4: SIMD4<Float> = .zero
+        var sh5: SIMD4<Float> = .zero
+        var sh6: SIMD4<Float> = .zero
+        var sh7: SIMD4<Float> = .zero
+        var sh8: SIMD4<Float> = .zero
     }
 
     private struct WorldQuadUniforms {
@@ -1614,6 +1625,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 hdrHarmony0;
         float4 hdrHarmony1;
         float4 winCenterAndBounce;
+        float4 sh0;
+        float4 sh1;
+        float4 sh2;
+        float4 sh3;
+        float4 sh4;
+        float4 sh5;
+        float4 sh6;
+        float4 sh7;
+        float4 sh8;
     };
 
     struct RoomMeshVsOut {
@@ -2211,9 +2231,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? (1.0f + userShadow * 0.55f * blackToe * (1.0f - smoothstep(0.0f, 0.24f, yCont)))
             : (1.0f + userShadow * 0.65f * (1.0f - smoothstep(0.0f, 0.22f, yCont)));
 
-        // 4. Natural photographic EDR curve (exact WebGL2/WebGPU parity; ZERO double-boost on HLG!)
+        // 4. Natural photographic EDR curve (exact WebGL2/Android parity; strictly monotonic HLG contrast S-curve restores translucent P95/P05)
+        float hlgToeHold = smoothstep(0.004f, 0.035f, yCont) * (1.0f - smoothstep(0.08f, 0.24f, yCont));
+        float hlgHiPresence = smoothstep(0.20f, 0.85f, yCont);
         float transGain = isHlgBt2020
-            ? 1.0f
+            ? (1.0f - 0.040f * hlgToeHold + 0.055f * hlgHiPresence)
             : (1.02f + 0.16f * pow(clamp(yCont / (yCont + 0.45f), 0.0f, 1.0f), 0.85f));
         float softGloss = isHlgBt2020
             ? 1.0f
@@ -2222,7 +2244,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float yGraded = yCont * shadowFactor * transGain * softGloss;
 
         // 5. C1 rational photographic highlight shoulder into ambient-aware XDR peak (zero chalky white cliff!)
-        float knee = isHlgBt2020 ? min(peak * 0.42f, 0.72f) : min(peak * 0.48f, 0.82f);
+        float knee = isHlgBt2020 ? min(peak * 0.54f, 0.86f) : min(peak * 0.52f, 0.85f);
         float head = max(peak - knee, 0.15f);
         float yOut = yGraded <= knee
             ? yGraded
@@ -2435,6 +2457,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float fringeRgbAaW = 0.0f;
         float2 inwardGrad = float2(0.0f);
         float inwardDecontamW = 0.0f;
+        float2 packedRimVec = float2(u.obliqueParams.w, u.extraFlags.z);
+        float packedRimStr = length(packedRimVec);
+        float2 packedRimDir = (packedRimStr > 1e-4f) ? (packedRimVec / packedRimStr) : float2(0.0f, 1.0f);
+        float subjectRimFactor = 0.0f;
         if (layerPass == 1) {
             // L1_solid pass: alpha >= 0.965 writes depth FIRST so protruding face/hand occludes far regions
             if (aRaw < 0.965f || fFr < 0.965f || bustBotAlpha < 0.965f) {
@@ -2525,6 +2551,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         if (videoBgRemoved) {
                             inwardGrad = float2(gx, gy) / gLen;
                             inwardDecontamW = smoothstep(0.88f, 0.14f, aRaw) * smoothstep(0.15f, 0.65f, gLen) * 0.72f;
+                            if (packedRimStr > 0.005f) {
+                                float ndl = max(dot(-inwardGrad, packedRimDir), 0.0f);
+                                subjectRimFactor = ndl * smoothstep(0.14f, 0.68f, aRaw) * (1.0f - smoothstep(0.76f, 0.97f, aRaw));
+                            }
                         }
                     } else {
                         a = mix(a, avg9, aaW * 0.6f);
@@ -2574,6 +2604,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             rgb = mix(rgb, 0.5f * (rtA + rtB), fringeRgbAaW);
         }
         float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning, u.roomAmbientTint, u.clipHarmonyParams);
+        if (subjectRimFactor > 0.002f && packedRimStr > 0.005f) {
+            float3 rimTint = mix(float3(1.0f, 0.98f, 0.94f), clamp(u.roomAmbientTint.xyz, float3(0.75f), float3(1.30f)), 0.65f);
+            linP3Edr += linearRec709ToDisplayP3(rimTint) * (subjectRimFactor * packedRimStr);
+        }
         float3 encodedP3 = encodeMetalOutputColor(linP3Edr, in.position.xy, u.extraFlags.y);
         float outA = alpha * winMask * clamp(u.portalFlags.w, 0.0f, 1.0f);
         return float4(encodedP3 * outA, outA);
@@ -2878,6 +2912,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     : mix(horizon * 0.75f, ground, smoothstep(0.0f, -0.25f, h));
                 lin = srgbToLinear(clamp(fbSrgb, 0.0f, 1.0f));
             }
+            float preDimLumaBg = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
             lin = lin * expAdapt * wbTint;
             if (bounceStrength > 0.001f) {
                 float approxT = 3.8f;
@@ -2892,7 +2927,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 lin += videoTint * videoLuma * 0.14f * exp(-(dist * dist) / 3.2f) * bounceStrength;
             }
             if (roomHdrPeak > 1.02f) {
-                float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+                float y = max(preDimLumaBg, dot(lin, float3(0.2126f, 0.7152f, 0.0722f)));
                 float hiT = smoothstep(0.58f, 1.0f, y);
                 lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
             }
@@ -3515,6 +3550,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             u.edrParams.z,
             u.hdrTuning
         );
+        float2 splatRimVec = u.extraFlags.yz;
+        float splatRimStr = length(splatRimVec);
+        if (splatRimStr > 0.005f && c.a < 0.96f) {
+            float2 outNorm = -float2(nR.a - nL.a, nU.a - nD.a);
+            float nl = length(outNorm);
+            if (nl > 0.05f) {
+                float ndl = max(dot(outNorm / nl, splatRimVec / splatRimStr), 0.0f);
+                float rimBand = ndl * smoothstep(0.12f, 0.65f, c.a) * (1.0f - smoothstep(0.75f, 0.96f, c.a));
+                float3 rimTint = mix(float3(1.0f, 0.98f, 0.94f), clamp(u.roomAmbientTint.xyz, float3(0.75f), float3(1.30f)), 0.65f);
+                edrSubject += linearRec709ToDisplayP3(rimTint) * (rimBand * splatRimStr);
+            }
+        }
         if (externalBackdrop) {
             float3 encSub = encodeMetalOutputColor(edrSubject, in.pos.xy, u.panoParams.z);
             return float4(encSub * compA, compA);
@@ -3592,7 +3639,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     float2 dx2I = float2(dfdx(u2I), dfdx(vI));
                     float2 dy1I = float2(dfdy(u1I), dfdy(vI));
                     float2 dy2I = float2(dfdy(u2I), dfdy(vI));
-                    if (aliveTex.sample(aliveSamp, float2(uErp, vErp)).b > 0.5f) {
+                    if (aliveTex.sample(aliveSamp, float2(uErp, vErp)).b > 0.5f &&
+                        aliveTex.sample(aliveSamp, float2(u1I, vI)).b > 0.5f) {
                         uErp = u1I;
                         vErp = vI;
                         ddxUv = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
@@ -3633,6 +3681,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         // HDR Unified Room <-> Video Exposure Adaptation, White-Balance Harmony, Video Bounce & XDR EDR Highlights
+        float preDimLuma = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
         float expAdapt = (hdrActive > 0.5f)
             ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
@@ -3644,7 +3693,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             lin += videoTint * videoLuma * 0.14f * exp(-(dist * dist) / 3.2f) * bounceStrength;
         }
         if (roomHdrPeak > 1.02f) {
-            float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+            float y = max(preDimLuma, dot(lin, float3(0.2126f, 0.7152f, 0.0722f)));
             float hiT = smoothstep(0.58f, 1.0f, y);
             lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
         }
@@ -3865,10 +3914,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float shade = 0.78f + 0.14f * hemi + 0.14f * keyDot + 0.06f * rimDot;
             float3 albedoLin = srgbToLinear(clamp(albedoSrgb, 0.0f, 1.0f));
             float wrapNdotL2 = clamp((dot(N, L2) + 0.25f) / 1.25f, 0.0f, 1.0f);
-            float3 lin = srgbToLinear(clamp(albedoSrgb * shade, 0.0f, 1.0f)) * expAdapt * wbTint
+            float3 shadedPreDim = srgbToLinear(clamp(albedoSrgb * shade, 0.0f, 1.0f));
+            float preDimLumaMesh = dot(max(shadedPreDim, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+            float3 lin = shadedPreDim * expAdapt * wbTint
                        + albedoLin * videoLightCol * wrapNdotL2;
             if (roomHdrPeak > 1.02f) {
-                float y = dot(lin, float3(0.2126f, 0.7152f, 0.0722f));
+                float y = max(preDimLumaMesh, dot(lin, float3(0.2126f, 0.7152f, 0.0722f)));
                 float hiT = smoothstep(0.58f, 1.0f, y);
                 lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
             }
@@ -3953,10 +4004,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         float3 kS_env = F_SchlickRoughness(NdotV, F0, roughness);
         float3 kD_env = (float3(1.0f) - kS_env) * (1.0f - metallic);
-        float diffLod = max(maxMip - 0.5f, 0.0f);
-        float3 irr = sampleEnvLinear(envErpTex, envSamp, N, diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.65f
-                   + sampleEnvLinear(envErpTex, envSamp, N + float3(0.0f, 0.5f, 0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.25f
-                   + sampleEnvLinear(envErpTex, envSamp, float3(0.0f, -1.0f, 0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak) * 0.10f;
+        float3 irr;
+        if (u.sh0.w > 0.5f) {
+            float x = N.x, y = N.y, z = N.z;
+            float3 shIrr = u.sh0.xyz
+                         + u.sh1.xyz * y + u.sh2.xyz * z + u.sh3.xyz * x
+                         + u.sh4.xyz * (x * y) + u.sh5.xyz * (y * z) + u.sh6.xyz * (3.0f * z * z - 1.0f)
+                         + u.sh7.xyz * (x * z) + u.sh8.xyz * (x * x - y * y);
+            irr = max(shIrr, float3(0.015f));
+        } else {
+            float diffLod = max(maxMip - 0.5f, 0.0f);
+            float3 ePx = sampleEnvLinear(envErpTex, envSamp, float3( 1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 eNx = sampleEnvLinear(envErpTex, envSamp, float3(-1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 ePy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 eNy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f, -1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 ePz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f,  1.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 eNz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f, -1.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 shL0 = (ePx + eNx + ePy + eNy + ePz + eNz) * (1.0f / 6.0f);
+            float3 shDir = max( N.x, 0.0f) * ePx + max(-N.x, 0.0f) * eNx
+                         + max( N.y, 0.0f) * ePy + max(-N.y, 0.0f) * eNy
+                         + max( N.z, 0.0f) * ePz + max(-N.z, 0.0f) * eNz;
+            float3 envN = sampleEnvLinear(envErpTex, envSamp, N, diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            irr = shL0 * 0.34f + shDir * 0.42f + envN * 0.24f;
+        }
         float3 diffuseIBL = kD_env * albedo * irr * ao * 0.94f;
 
         float3 R = reflect(-V, N);
@@ -4026,22 +4096,47 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     ) {
         float2 p = in.uv * 2.0f - 1.0f;
         float rCircle = length(p);
-        float rect = clamp(u.params1.x, 0.0f, 0.90f);
-        float boxT = smoothstep(0.0f, 0.70f, rect);
-        // Pure rounded-box SDF (cornerR interpolates smoothly from circle 0.76 -> grounded furniture footprint 0.22):
-        // Never discards furniture corners/legs at (+-0.80, +-0.80), casting crisp contact AO under all 4 legs!
-        float2 halfBox = mix(float2(0.76f), float2(0.84f), boxT);
-        float cornerR = mix(0.76f, 0.22f, boxT);
-        float sd = sdRoundedBox(p, halfBox, cornerR);
-        float penumbra = mix(0.24f, 0.16f, boxT);
-        if (sd >= penumbra) {
-            discard_fragment();
+        float2 castVec = u.params1.yz;
+        float castLen = length(castVec);
+        float shadowA = 0.0f;
+        if (castLen > 1e-3f) {
+            // Directional light-cast penumbra + dual-foot grounded contact AO (eliminates circular black-sticker halo!)
+            float2 cDir = castVec / castLen;
+            float2 cPerp = float2(-cDir.y, cDir.x);
+            float2 fL = p - float2(-0.14f, 0.0f);
+            float2 fR = p - float2( 0.14f, 0.0f);
+            float contactAO = max(
+                exp(-((fL.x * fL.x) / 0.022f + (fL.y * fL.y) / 0.016f)),
+                exp(-((fR.x * fR.x) / 0.022f + (fR.y * fR.y) / 0.016f))
+            ) * 0.95f;
+            float along = dot(p, cDir);
+            float across = dot(p, cPerp);
+            float reach = clamp(castLen, 0.08f, 0.62f);
+            float normT = clamp((along + 0.06f) / (reach + 0.22f), 0.0f, 1.5f);
+            float widthT = 0.22f + 0.20f * normT;
+            float acrossG = exp(-(across * across) / max(widthT * widthT, 1e-4f));
+            float alongEnv = smoothstep(-0.10f, 0.06f, along) * (1.0f - smoothstep(reach * 0.45f, reach + 0.24f, along));
+            float castPenumbra = acrossG * alongEnv * 0.62f;
+            float edgeFade = 1.0f - smoothstep(0.72f, 0.98f, rCircle);
+            shadowA = max(contactAO, castPenumbra) * edgeFade * clamp(u.params0.x, 0.0f, 0.78f);
+        } else {
+            float rect = clamp(u.params1.x, 0.0f, 0.90f);
+            float boxT = smoothstep(0.0f, 0.70f, rect);
+            // Pure rounded-box SDF (cornerR interpolates smoothly from circle 0.76 -> grounded furniture footprint 0.22):
+            // Never discards furniture corners/legs at (+-0.80, +-0.80), casting crisp contact AO under all 4 legs!
+            float2 halfBox = mix(float2(0.76f), float2(0.84f), boxT);
+            float cornerR = mix(0.76f, 0.22f, boxT);
+            float sd = sdRoundedBox(p, halfBox, cornerR);
+            float penumbra = mix(0.24f, 0.16f, boxT);
+            if (sd >= penumbra) {
+                discard_fragment();
+            }
+            float tOut = clamp(sd / max(penumbra, 1e-4f), 0.0f, 1.0f);
+            float edgeFade = 1.0f - tOut * tOut * (3.0f - 2.0f * tOut);
+            float r2 = dot(p, p);
+            float coreW = mix(exp(-r2 * 2.8f), mix(1.0f, 0.76f, clamp((sd + 0.55f) / 0.55f, 0.0f, 1.0f)), boxT);
+            shadowA = coreW * edgeFade * clamp(u.params0.x, 0.0f, 0.75f);
         }
-        float tOut = clamp(sd / max(penumbra, 1e-4f), 0.0f, 1.0f);
-        float edgeFade = 1.0f - tOut * tOut * (3.0f - 2.0f * tOut);
-        float r2 = dot(p, p);
-        float coreW = mix(exp(-r2 * 2.8f), mix(1.0f, 0.76f, clamp((sd + 0.55f) / 0.55f, 0.0f, 1.0f)), boxT);
-        float shadowA = coreW * edgeFade * clamp(u.params0.x, 0.0f, 0.75f);
         float ringAmt = 0.0f;
         if (u.params0.y > 0.001f) {
             float rd = (rCircle - 0.62f) / 0.055f;
@@ -4291,8 +4386,134 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var lastBgManifestRefreshSec: Double = 0.0
     private var lastBgManifestRefreshBaseSig: String = ""
     private var bgManifestRefreshInFlight: Bool = false
+    private var roomSwitchEnvKey: String = ""
+    private var roomSwitchFade: Float = 1.0
+    private var lastRoomSwitchTickSec: Double = 0.0
     private let roomAssetSessionDelegate = RoomAssetTrustDelegate()
     private var roomAssetSession: URLSession? = nil
+
+    private func evaluateRoomSwitchFade(canonicalEnvId: String, isRoomShell: Bool, hasPano: Bool) -> Float {
+        let nowSec = CACurrentMediaTime()
+        if roomSwitchEnvKey.isEmpty {
+            roomSwitchEnvKey = canonicalEnvId
+            roomSwitchFade = 1.0
+            lastRoomSwitchTickSec = nowSec
+            return 1.0
+        }
+        if roomSwitchEnvKey != canonicalEnvId {
+            roomSwitchEnvKey = canonicalEnvId
+            roomSwitchFade = 0.0
+            lastRoomSwitchTickSec = nowSec
+            return 0.0
+        }
+        let dt = Float(min(max(nowSec - lastRoomSwitchTickSec, 0.0), 0.25))
+        lastRoomSwitchTickSec = nowSec
+        if !isRoomShell || hasPano {
+            roomSwitchFade += (1.0 - roomSwitchFade) * (1.0 - expf(-dt / 0.16))
+            if roomSwitchFade > 0.996 {
+                roomSwitchFade = 1.0
+            }
+        }
+        return min(max(roomSwitchFade, 0.0), 1.0)
+    }
+
+    private static func resolveCanonicalShotType(spatialMeta: [String: Any], aspect: Float) -> String {
+        let rso = spatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
+        let rawSt = ((rso["shot_type"] as? String) ?? (spatialMeta["shot_type"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if rawSt == "full_body" || rawSt == "full" || rawSt == "standing" { return "full_body" }
+        if rawSt == "half_body" || rawSt == "half" || rawSt == "medium_body" || rawSt == "waist" || rawSt == "bust" { return "half_body" }
+        if rawSt == "closeup" || rawSt == "close_up" || rawSt == "portrait_closeup" || rawSt == "head" { return "closeup" }
+        if rawSt == "wide_scene" || rawSt == "wide" || rawSt == "landscape" { return "wide_scene" }
+        let fk = ((rso["framing_kind"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if fk == "full_body" { return "full_body" }
+        if fk == "medium_body" || fk == "half_body" { return "half_body" }
+        if fk == "portrait_closeup" || fk == "closeup" { return "closeup" }
+        if fk == "wide_scene" { return "wide_scene" }
+        return (aspect > 1.15) ? "half_body" : "full_body"
+    }
+
+    private static func resolveSubjectHarmonizedLight(
+        manifestEntry: RoomManifestEntry?,
+        daylightMode: Float,
+        spatialMeta: [String: Any],
+        winRightW: SIMD3<Float>,
+        winUpW: SIMD3<Float>,
+        isCutoutInRoom: Bool,
+        isRealRoom: Bool
+    ) -> (castVecXZ: SIMD2<Float>, rimVec2D: SIMD2<Float>, shadowScale: Float, bustBottomFade: Bool) {
+        let srcDict = spatialMeta["source"] as? [String: Any] ?? [:]
+        let sW = SpatialHdrMetalView.numericFloat(spatialMeta["src_width"])
+            ?? SpatialHdrMetalView.numericFloat(srcDict["width"]) ?? 1080.0
+        let sH = SpatialHdrMetalView.numericFloat(spatialMeta["src_height"])
+            ?? SpatialHdrMetalView.numericFloat(srcDict["height"]) ?? 1920.0
+        let aspect = max(0.25, min(4.0, sW / max(sH, 1.0)))
+        let shotType = resolveCanonicalShotType(spatialMeta: spatialMeta, aspect: aspect)
+        let bustBottomFade = isCutoutInRoom && isRealRoom && (shotType == "half_body" || shotType == "closeup" || (shotType == "wide_scene" && aspect >= 1.15))
+        let shadowScale: Float
+        if !isCutoutInRoom || !isRealRoom {
+            shadowScale = 1.0
+        } else if shotType == "closeup" {
+            shadowScale = 0.16
+        } else if shotType == "half_body" {
+            shadowScale = 0.36
+        } else if shotType == "wide_scene" {
+            shadowScale = 0.45
+        } else {
+            shadowScale = 1.0
+        }
+
+        let rawKd = manifestEntry?.keyDir ?? SIMD3<Float>(0.20, 0.65, -0.73)
+        let elevKd = SIMD3<Float>(rawKd.x, max(0.45, rawKd.y), rawKd.z)
+        let kdLen = simd_length(elevKd)
+        let roomKeyDir = (kdLen > 1e-4) ? (elevKd / kdLen) : simd_normalize(SIMD3<Float>(0.20, 0.65, -0.73))
+
+        var subjDirOpt: SIMD3<Float>? = nil
+        let slDict = spatialMeta["scene_lighting"] as? [String: Any] ?? [:]
+        let rawSubjAny = spatialMeta["subject_key_light_dir"] ?? slDict["subject_key_light_dir"] ?? slDict["key_light_dir"]
+        if let arr = rawSubjAny as? [Any], arr.count >= 3,
+           let sx = SpatialHdrMetalView.numericFloat(arr[0]),
+           let sy = SpatialHdrMetalView.numericFloat(arr[1]),
+           let sz = SpatialHdrMetalView.numericFloat(arr[2]) {
+            let v = SIMD3<Float>(sx, sy, sz)
+            let vl = simd_length(v)
+            if vl > 1e-4 { subjDirOpt = v / vl }
+        }
+        var effKeyDir = roomKeyDir
+        if let sd = subjDirOpt {
+            let b = roomKeyDir * 0.62 + sd * 0.38
+            let bl = simd_length(b)
+            if bl > 1e-4 { effKeyDir = b / bl }
+        }
+
+        var castVecXZ = SIMD2<Float>(0.0, 0.0)
+        if isRealRoom && isCutoutInRoom {
+            let rawCx = -effKeyDir.x
+            let rawCz = -effKeyDir.z
+            let hLen = sqrtf(rawCx * rawCx + rawCz * rawCz)
+            if hLen > 1e-3 {
+                let elevRatio = hLen / max(0.32, effKeyDir.y)
+                let reach = min(max(elevRatio * 0.42, 0.08), 0.56)
+                castVecXZ = SIMD2<Float>((rawCx / hLen) * reach, (rawCz / hLen) * reach)
+            } else {
+                castVecXZ = SIMD2<Float>(0.0, 0.14)
+            }
+        }
+
+        var rimVec2D = SIMD2<Float>(0.0, 0.0)
+        if isRealRoom && isCutoutInRoom {
+            let rx = simd_dot(effKeyDir, winRightW)
+            let ry = simd_dot(effKeyDir, winUpW)
+            let rl = sqrtf(rx * rx + ry * ry)
+            let dir2 = (rl > 1e-3) ? SIMD2<Float>(rx / rl, ry / rl) : SIMD2<Float>(0.0, 1.0)
+            let meanLuma = manifestEntry?.meanLumaLin ?? ((daylightMode > 0.5) ? 0.28 : 0.08)
+            let keyGain = min(max(meanLuma / 0.20, 0.30), 1.0)
+            let rimStr = min(max(0.14 + 0.16 * keyGain, 0.14), 0.34)
+            rimVec2D = dir2 * rimStr
+        }
+        return (castVecXZ, rimVec2D, shadowScale, bustBottomFade)
+    }
 
     private func resolveEnvSpec(_ rawId: String) -> SplatEnvSpec {
         roomAssetLock.lock()
@@ -4533,6 +4754,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2BulletYOffsetM: Float = 0.0
     private var v2BulletOrbitActive: Bool = false
     private var v2BulletOrbitPhaseRad: Float = 0.0
+    private let binauralVoiceProcessor = NativeBinauralVoiceTapProcessor()
     private var v2BulletOrbitLastSec: Double = 0.0
     private var v2SpatialMeta: [String: Any] = [:]
     private var lastOpticsSnapshot: [String: Any] = [:]
@@ -5627,6 +5849,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
         }
+    }
+
+    public static func spatialUserScansDir() -> URL? {
+        return SpzCodec.spatialUserScansDir()
+    }
+
+    public func invalidateLocalUserScansManifest() {
+        roomAssetLock.lock()
+        parsedRoomManifest.removeAll()
+        activeRoomManifestRev = ""
+        activeRoomManifestHash = ""
+        attemptedUnknownCustomRoomIds.removeAll()
+        loadedManifestBaseSig = ""
+        roomAssetLock.unlock()
     }
 
     public func clearRoomCaches() {
@@ -7144,6 +7380,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func startBoundedDecoder(fileUrl: URL, requestedPixFmt: OSType) -> Bool {
+        binauralVoiceProcessor.reset()
         guard let dec = BoundedLocalVideoDecoder(
             fileUrl: fileUrl,
             requestedPixFmt: requestedPixFmt,
@@ -7152,7 +7389,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             muted: pendingVideoMuted,
             volume: pendingVideoVolume,
             playbackRate: desiredPlaybackRate,
-            loopPlayback: loopPlayback
+            loopPlayback: loopPlayback,
+            binauralProcessor: binauralVoiceProcessor
         ) else {
             return false
         }
@@ -7161,11 +7399,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private func setupAvPlayerFallback(url: URL, requestedPixFmt: OSType) {
+        binauralVoiceProcessor.reset()
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
         item.audioTimePitchAlgorithm = .timeDomain
         item.preferredForwardBufferDuration = resourceBudget.forwardBufferSec
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        let procRef = self.binauralVoiceProcessor
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak item] in
+            var err: NSError? = nil
+            guard asset.statusOfValue(forKey: "tracks", error: &err) == .loaded,
+                  let aTrack = asset.tracks(withMediaType: .audio).first else { return }
+            DispatchQueue.main.async {
+                guard let liveItem = item else { return }
+                if let mix = procRef.buildAudioMix(for: aTrack) {
+                    liveItem.audioMix = mix
+                }
+            }
+        }
         if resourceBudget.maxDecodeLongSide < 3840 {
             let maxW = Double(resourceBudget.maxDecodeLongSide)
             let maxH = (maxW * 9.0 / 16.0).rounded()
@@ -8053,6 +8304,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let rsoDictAll = spatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
         let framingKind = (rsoDictAll["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalShotType = SpatialHdrMetalView.resolveCanonicalShotType(spatialMeta: spatialMeta, aspect: aspect)
+        let rawCamPitch = SpatialHdrMetalView.numericFloat(rsoDictAll["camera_pitch_deg"])
+            ?? SpatialHdrMetalView.numericFloat(spatialMeta["camera_pitch_deg"]) ?? 0.0
+        let camPitchClamped = min(max(rawCamPitch.isFinite ? rawCamPitch : 0.0, -35.0), 35.0)
+        let pitchYComp = min(max(-tanf(camPitchClamped * .pi / 180.0) * 0.22, -0.10), 0.10)
         let targetFrameHRaw = SpatialHdrMetalView.numericFloat(rsoDictAll["target_frame_height_m"]) ?? 0.0
         let metaBaseDistRaw = SpatialHdrMetalView.numericFloat(vwDict["window_dist_m"]) ?? 0.0
         let rsoRefDistRaw = SpatialHdrMetalView.numericFloat(rsoDictAll["recommended_window_dist_m"]) ?? 0.0
@@ -8072,10 +8328,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if isRealRoom && !effImmersive && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
             effBaseYOffsetM = min(max(sby, -0.75), 0.35)
         }
-        let isBustOrCloseupFrame = (framingKind == "portrait_closeup") || (framingKind != "full_body" && aspect > 1.15)
+        let isBustOrCloseupFrame = (canonicalShotType == "half_body" || canonicalShotType == "closeup")
+            || (canonicalShotType == "wide_scene" && aspect >= 1.15)
+        if isRealRoom && videoBgRemoved && isUprightPlacement && isBustOrCloseupFrame && smartBaseYOffsetM == nil {
+            effBaseYOffsetM = (canonicalShotType == "closeup") ? (-0.04 + pitchYComp) : (-0.08 + pitchYComp)
+        }
         if isRealRoom && videoBgRemoved && isUprightPlacement && isBustOrCloseupFrame {
-            // Cropped bust / upper-body cutout in a real 6DoF room: keep natural eye-level height matching 3DGS
-            // `scene` mode so shoulders/elbows float cleanly above foreground benches/beds without clipping!
+            // Cropped bust / upper-body cutout: keep natural eye-level height matching 3DGS `scene` mode.
             effBaseYOffsetM = min(max(effBaseYOffsetM, -0.08), 0.08)
         }
 
@@ -8361,6 +8620,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
         let zNearM = cushion.zNearM
         emitNativeVrPoseIfNeeded(nowSec: nowSec, poseSnap: pose, headPos: effHeadPos, isSbs: isSbs)
+        binauralVoiceProcessor.updateSpatialState(
+            headPos: effHeadPos,
+            headQuat: pose.headQuat,
+            windowPos: winCenterW,
+            envId: envSpec.canonicalId,
+            isOutdoor: manifestEntry?.isOutdoor,
+            roomWidthM: {
+                if let lw = manifestEntry?.leftWallDistM, let rw = manifestEntry?.rightWallDistM {
+                    return max(1.5, lw + rw)
+                }
+                return nil
+            }(),
+            roomDepthM: {
+                if let fw = manifestEntry?.frontWallDistM, let bw = manifestEntry?.backWallDistM {
+                    return max(1.5, fw + bw)
+                }
+                return nil
+            }(),
+            roomHeightM: manifestEntry?.roomHeightM
+        )
 
         let effIpdMm = isSbs ? SpatialHdrMetalView.computePercivalComfortIpd(ipdMm: v2IpdMm, effDistM: cushion.effDistM) : 0.0
         let halfIpd: Float = isSbs ? (effIpdMm * 0.0005) : 0.0
@@ -9171,13 +9450,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effInternalReliefAtten = state["internalReliefAtten"] != nil
             ? internalReliefAtten
             : min(SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta), tanBoundedFb)
-        let rsoDictObl = v2SpatialMeta["real_scale_optics"] as? [String: Any] ?? [:]
-        let framingKindObl = (rsoDictObl["framing_kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let isBustOrCloseupVideo = (framingKindObl == "portrait_closeup")
-            || (framingKindObl != "full_body" && srcW > srcH * 1.15)
-        let bustBottomFadeFlag: Float = (videoBgRemoved && isBustOrCloseupVideo) ? 1.0 : 0.0
-        let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, bustBottomFadeFlag, 0.0)
         let activeManifestEntry = currentManifestEntryForEnv(envSpec.canonicalId)
+        let winRightWorld = simd_normalize(SIMD3<Float>(winWorld.columns.0.x, winWorld.columns.0.y, winWorld.columns.0.z))
+        let winUpWorld = simd_normalize(SIMD3<Float>(winWorld.columns.1.x, winWorld.columns.1.y, winWorld.columns.1.z))
+        let subjLight = SpatialHdrMetalView.resolveSubjectHarmonizedLight(
+            manifestEntry: activeManifestEntry,
+            daylightMode: daylightMode,
+            spatialMeta: v2SpatialMeta,
+            winRightW: winRightWorld,
+            winUpW: winUpWorld,
+            isCutoutInRoom: videoBgRemoved,
+            isRealRoom: envSpec.isRoomShellEnv
+        )
+        let bustBottomFadeFlag: Float = subjLight.bustBottomFade ? 1.0 : 0.0
+        let obliqueParamsVec = SIMD4<Float>(absCosTheta, videoBgRemoved ? 1.0 : 0.0, bustBottomFadeFlag, subjLight.rimVec2D.x)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
             spatialMeta: v2SpatialMeta,
@@ -9210,7 +9496,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPanoTex) : dummyPanoTex
         let use3dRoomShell = renderRoomBackdrop && envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
-        let roomExposure = ((activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure) * v2EnvDim
+        let switchFade = captures.isEmpty ? evaluateRoomSwitchFade(canonicalEnvId: envSpec.canonicalId, isRoomShell: envSpec.isRoomShellEnv, hasPano: hasPano) : 1.0
+        let roomExposure = ((activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure) * v2EnvDim * switchFade
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && activeRoomUsesAnalyticalErp) ? roomUCenterOffset : -1.0
         let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallWallPoint
@@ -9230,7 +9517,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeVrRetPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrReticleFloat16Pipeline ?? vrReticlePipeline) : vrReticlePipeline
         let dsAlways = depthStateAlways ?? dsRead
         let v2TightPortalFlag: Float = nativeV2Configured ? 1.0 : 0.0
-        let extraFlagsVec = SIMD4<Float>(isFullRange ? 1.0 : 0.0, preDistortBgraFlag, 0.0, v2TightPortalFlag)
+        let extraFlagsVec = SIMD4<Float>(isFullRange ? 1.0 : 0.0, preDistortBgraFlag, subjLight.rimVec2D.y, v2TightPortalFlag)
         let fullRangeFlag: Float = isFullRange ? 1.0 : 0.0
 
         func encodeEye(enc: MTLRenderCommandEncoder, vp: simd_float4x4, eyeW: SIMD3<Float>, eyeLocal: SIMD4<Float>, viewport: MTLViewport) {
@@ -9329,8 +9616,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         isBgra8Out: preDistortBgraFlag
                     )
                 }
-                if videoBgRemoved {
-                    let subShadowR = max(winHalfW * 1.08, 0.42)
+                if videoBgRemoved && subjLight.shadowScale > 0.02 {
+                    let subShadowR = max(winHalfW * 1.35, 0.48)
                     encodeFloorContactShadow(
                         enc: enc,
                         shadowPipe: shPipe,
@@ -9340,11 +9627,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         floorY: roomFloorY + shellOff.y + 0.006,
                         centerZ: winCenterWorld.z,
                         radiusX: subShadowR,
-                        radiusZ: subShadowR * 0.78,
-                        shadowAlpha: (daylightMode > 0.5) ? 0.36 : 0.28,
+                        radiusZ: subShadowR,
+                        shadowAlpha: ((daylightMode > 0.5) ? 0.38 : 0.30) * subjLight.shadowScale,
                         ringAlpha: 0.0,
                         daylight: daylightMode,
-                        isBgra8Out: preDistortBgraFlag
+                        isBgra8Out: preDistortBgraFlag,
+                        castVecXZ: subjLight.castVecXZ
                     )
                 }
             }
@@ -10601,12 +10889,31 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let keyDir = (kdLen > 1e-4) ? (elevatedKd / kdLen) : simd_normalize(SIMD3<Float>(0.20, 0.65, -0.73))
         let rawKr = mEntry?.keyRgb ?? SIMD3<Float>(1.0, 0.97, 0.93)
         let krMean = max(0.35, (rawKr.x + rawKr.y + rawKr.z) / 3.0)
-        let keyScale: Float = 2.18
+        let meanLuma = mEntry?.meanLumaLin ?? ((mEntry?.isOutdoor == true) ? 0.32 : 0.25)
+        let keyGain = min(max(meanLuma / 0.20, 0.30), 1.0)
+        let keyScale: Float = 2.18 * keyGain
+        let keyMin: Float = 1.20 * keyGain
         let keyColor = SIMD3<Float>(
-            min(2.65, max(1.20, (rawKr.x / krMean) * keyScale)),
-            min(2.65, max(1.20, (rawKr.y / krMean) * keyScale)),
-            min(2.65, max(1.20, (rawKr.z / krMean) * keyScale))
+            min(2.65, max(keyMin, (rawKr.x / krMean) * keyScale)),
+            min(2.65, max(keyMin, (rawKr.y / krMean) * keyScale)),
+            min(2.65, max(keyMin, (rawKr.z / krMean) * keyScale))
         )
+        let shArr = mEntry?.sh9
+        let hasSh9 = (shArr?.count ?? 0) >= 9
+        func shVec(_ idx: Int, flag: Float = 0.0) -> SIMD4<Float> {
+            guard hasSh9, let arr = shArr, idx < arr.count else { return SIMD4<Float>(0, 0, 0, flag) }
+            let v = arr[idx]
+            return SIMD4<Float>(v.x, v.y, v.z, flag)
+        }
+        let sh0 = shVec(0, flag: hasSh9 ? 1.0 : 0.0)
+        let sh1 = shVec(1)
+        let sh2 = shVec(2)
+        let sh3 = shVec(3)
+        let sh4 = shVec(4)
+        let sh5 = shVec(5)
+        let sh6 = shVec(6)
+        let sh7 = shVec(7)
+        let sh8 = shVec(8)
 
         enc.setRenderPipelineState(meshPipe)
         enc.setDepthStencilState(dsWrite)
@@ -10630,7 +10937,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 keyColorAndUnused: SIMD4<Float>(keyColor.x, keyColor.y, keyColor.z, 0.0),
                 hdrHarmony0: hdrHarmony0,
                 hdrHarmony1: hdrHarmony1,
-                winCenterAndBounce: winCenterAndBounce
+                winCenterAndBounce: winCenterAndBounce,
+                sh0: sh0, sh1: sh1, sh2: sh2, sh3: sh3, sh4: sh4, sh5: sh5, sh6: sh6, sh7: sh7, sh8: sh8
             )
             enc.setVertexBuffer(item.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 1)
@@ -10765,7 +11073,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         daylight: Float,
         isBgra8Out: Float,
         yawDeg: Float = 0.0,
-        rectness: Float = 0.0
+        rectness: Float = 0.0,
+        castVecXZ: SIMD2<Float> = .zero
     ) {
         guard shadowAlpha > 0.004 || ringAlpha > 0.004 else { return }
         let rx2 = max(radiusX, 0.10) * 2.0
@@ -10784,7 +11093,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             viewProj: vp,
             modelMat: modelMat,
             params0: SIMD4<Float>(shadowAlpha, ringAlpha, daylight, isBgra8Out),
-            params1: SIMD4<Float>(min(max(rectness, 0.0), 0.90), 0.0, 0.0, 0.0)
+            params1: SIMD4<Float>(min(max(rectness, 0.0), 0.90), castVecXZ.x, castVecXZ.y, 0.0)
         )
         enc.setRenderPipelineState(shadowPipe)
         enc.setDepthStencilState(dsRead)
@@ -11472,8 +11781,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             )
             let edrParams = SIMD4<Float>(liveHeadroom, splatSceneHi, splatSceneMid, splatOpacity)
             let anchorAndShadow = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, shadowRadiusM)
-            let panoParams = SIMD4<Float>(roomUCenterOffset, roomExposure, resolveBgraFlag, portalFeatherFrac)
+            let switchFade3d = captures.isEmpty ? evaluateRoomSwitchFade(canonicalEnvId: envSpec.canonicalId, isRoomShell: envSpec.isRoomShellEnv, hasPano: hasPano) : 1.0
+            let effRoomExposure3d = roomExposure * switchFade3d
+            let panoParams = SIMD4<Float>(roomUCenterOffset, effRoomExposure3d, resolveBgraFlag, portalFeatherFrac)
             let externalBackdropFlag: Float = (use3dRoomShell && activeShellPipe != nil) ? 1.0 : 0.0
+            let anchorRight3d = simd_normalize(SIMD3<Float>(anchorWorldMat.columns.0.x, anchorWorldMat.columns.0.y, anchorWorldMat.columns.0.z))
+            let anchorUp3d = simd_normalize(SIMD3<Float>(anchorWorldMat.columns.1.x, anchorWorldMat.columns.1.y, anchorWorldMat.columns.1.z))
+            let subjLight3d = SpatialHdrMetalView.resolveSubjectHarmonizedLight(
+                manifestEntry: activeManifestEntry3d,
+                daylightMode: daylightMode,
+                spatialMeta: v2SpatialMeta,
+                winRightW: anchorRight3d,
+                winUpW: anchorUp3d,
+                isCutoutInRoom: !isFullMode,
+                isRealRoom: envSpec.isRoomShellEnv
+            )
 
             func encodeResolveEye(
                 viewMat: simd_float4x4,
@@ -11512,7 +11834,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         portalParams: .zero,
                         eyeWorldAndFloor: SIMD4<Float>(eyeRel3d.x, eyeRel3d.y, eyeRel3d.z, floorY),
                         modeFlags: SIMD4<Float>(daylightMode, Float(envSpec.envKind), hasPano ? 1.0 : 0.0, resolveBgraFlag),
-                        panoParams: SIMD4<Float>(roomExposure, 0.0, 0.0, analyticalCenterFlag),
+                        panoParams: SIMD4<Float>(effRoomExposure3d, 0.0, 0.0, analyticalCenterFlag),
                         hdrHarmony0: roomHdrHarmony0,
                         hdrHarmony1: roomHdrHarmony1,
                         winCenterAndBounce: roomWinCenterAndBounce3d,
@@ -11553,7 +11875,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                                 isBgra8Out: resolveBgraFlag
                             )
                         }
-                        if !isFullMode {
+                        if !isFullMode && subjLight3d.shadowScale > 0.02 {
+                            let r3d = max(shadowRadiusM * 1.25, 0.34)
                             encodeFloorContactShadow(
                                 enc: enc2,
                                 shadowPipe: flPipe,
@@ -11562,12 +11885,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                                 centerX: anchorPos.x,
                                 floorY: floorY + shellOff3d.y + 0.005,
                                 centerZ: anchorPos.z,
-                                radiusX: max(shadowRadiusM, 0.25),
-                                radiusZ: max(shadowRadiusM, 0.25),
-                                shadowAlpha: (daylightMode > 0.5) ? 0.34 : 0.28,
+                                radiusX: r3d,
+                                radiusZ: r3d,
+                                shadowAlpha: ((daylightMode > 0.5) ? 0.36 : 0.30) * subjLight3d.shadowScale,
                                 ringAlpha: (daylightMode > 0.5) ? 0.0 : 0.09,
                                 daylight: daylightMode,
-                                isBgra8Out: resolveBgraFlag
+                                isBgra8Out: resolveBgraFlag,
+                                castVecXZ: subjLight3d.castVecXZ
                             )
                         }
                     }
@@ -11584,7 +11908,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             envErpTex: hasPano ? activePanoTex : nil,
                             hasEnv: hasPano,
                             envCenterOffset: roomUCenterOffset,
-                            exposure: roomExposure,
+                            exposure: effRoomExposure3d,
                             sdrWhite: 1.0,
                             isBgra8Out: resolveBgraFlag,
                             hdrHarmony0: roomHdrHarmony0,
@@ -11629,7 +11953,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     anchorAndShadow: anchorAndShadow,
                     panoParams: panoParams,
                     portalBounds: portalBoundsVec,
-                    extraFlags: SIMD4<Float>(externalBackdropFlag, 0.0, 0.0, 0.0),
+                    extraFlags: SIMD4<Float>(externalBackdropFlag, subjLight3d.rimVec2D.x, subjLight3d.rimVec2D.y, 0.0),
                     roomAmbientTint: roomAmbientTintVec,
                     aliveParams: aliveState3d.aliveParams,
                     aliveExtra: aliveState3d.aliveExtra
@@ -12457,6 +12781,8 @@ private struct RoomManifestEntry: Sendable {
     var ambientRgb: SIMD3<Float>? = nil
     var keyDir: SIMD3<Float>? = nil
     var keyRgb: SIMD3<Float>? = nil
+    var meanLumaLin: Float? = nil
+    var sh9: [SIMD3<Float>]? = nil
     var roomBox: RoomBoxSpec? = nil
     var aliveFile: String? = nil
     var skyFile: String? = nil
@@ -13377,6 +13703,14 @@ private enum SpzCodec {
     ) -> Data? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        let lastComp = (trimmed as NSString).lastPathComponent
+        if lastComp.range(of: "^local_scan_[a-z0-9_]{3,48}_(erp\\.jpg|depth\\.png|thumb\\.jpg)$", options: .regularExpression) != nil,
+           let scansDir = spatialUserScansDir() {
+            let localScanFile = scansDir.appendingPathComponent(lastComp, isDirectory: false)
+            if let data = try? Data(contentsOf: localScanFile), !data.isEmpty {
+                return data
+            }
+        }
         let isAbsoluteHttp = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
         let diskUrl = cachedAssetFileUrl(relativePath: trimmed, defaultExt: defaultExt)
 
@@ -13554,15 +13888,15 @@ private enum SpzCodec {
                 props: [],
                 meshes: [
                     RoomMeshSpec(
-                        id: "pink_king_bed",
-                        mesh: "meshes/pink_king_bed.sm3d",
-                        texture: "meshes/pink_king_bed_albedo.jpg",
-                        normal: "meshes/pink_king_bed_normal.jpg",
-                        orm: "meshes/pink_king_bed_orm.jpg",
-                        pos: SIMD3<Float>(1.02, -1.35, -0.45),
-                        yawDeg: -90.0,
-                        scale: 0.58,
-                        shadowRadiusM: 0.87
+                        id: "pink_single_daybed",
+                        mesh: "meshes/pink_single_daybed.sm3d",
+                        texture: "meshes/pink_single_daybed_albedo.jpg",
+                        normal: "meshes/pink_single_daybed_normal.jpg",
+                        orm: "meshes/pink_single_daybed_orm.jpg",
+                        pos: SIMD3<Float>(1.18, -1.35, -0.36),
+                        yawDeg: -8.0,
+                        scale: 1.00,
+                        shadowRadiusM: 0.86
                     ),
                     RoomMeshSpec(
                         id: "oak_nightstand_lamp",
@@ -13570,10 +13904,10 @@ private enum SpzCodec {
                         texture: "meshes/oak_nightstand_lamp_albedo.jpg",
                         normal: "meshes/oak_nightstand_lamp_normal.jpg",
                         orm: "meshes/oak_nightstand_lamp_orm.jpg",
-                        pos: SIMD3<Float>(1.155, -1.35, -1.488),
-                        yawDeg: -52.0,
-                        scale: 0.78,
-                        shadowRadiusM: 0.25
+                        pos: SIMD3<Float>(0.96, -1.35, -1.88),
+                        yawDeg: -28.0,
+                        scale: 0.90,
+                        shadowRadiusM: 0.30
                     ),
                     RoomMeshSpec(
                         id: "blush_armchair",
@@ -13581,10 +13915,10 @@ private enum SpzCodec {
                         texture: "meshes/blush_armchair_albedo.jpg",
                         normal: "meshes/blush_armchair_normal.jpg",
                         orm: "meshes/blush_armchair_orm.jpg",
-                        pos: SIMD3<Float>(-1.24, -1.35, -0.72),
+                        pos: SIMD3<Float>(-1.32, -1.35, -0.48),
                         yawDeg: 55.0,
-                        scale: 0.80,
-                        shadowRadiusM: 0.35
+                        scale: 0.98,
+                        shadowRadiusM: 0.42
                     ),
                     RoomMeshSpec(
                         id: "fiddle_plant_basket",
@@ -13592,21 +13926,10 @@ private enum SpzCodec {
                         texture: "meshes/fiddle_plant_basket_albedo.jpg",
                         normal: "meshes/fiddle_plant_basket_normal.jpg",
                         orm: "meshes/fiddle_plant_basket_orm.jpg",
-                        pos: SIMD3<Float>(-0.993, -1.35, -1.545),
+                        pos: SIMD3<Float>(-1.02, -1.35, -1.78),
                         yawDeg: 32.0,
-                        scale: 0.76,
-                        shadowRadiusM: 0.22
-                    ),
-                    RoomMeshSpec(
-                        id: "boucle_bed_bench",
-                        mesh: "meshes/boucle_bed_bench.sm3d",
-                        texture: "meshes/boucle_bed_bench_albedo.jpg",
-                        normal: "meshes/boucle_bed_bench_normal.jpg",
-                        orm: "meshes/boucle_bed_bench_orm.jpg",
-                        pos: SIMD3<Float>(0.02, -1.35, -1.86),
-                        yawDeg: 0.0,
-                        scale: 0.78,
-                        shadowRadiusM: 0.47
+                        scale: 0.92,
+                        shadowRadiusM: 0.32
                     )
                 ],
                 ceilY: 1.38,
@@ -14007,6 +14330,21 @@ private enum SpzCodec {
             let ambientRgb = manifestVec3(ltDict["ambientRgb"] ?? ltDict["ambient_rgb"])
             let keyDir = manifestVec3(ltDict["keyDir"] ?? ltDict["key_dir"])
             let keyRgb = manifestVec3(ltDict["keyRgb"] ?? ltDict["key_rgb"])
+            let rawMeanLuma = manifestFloat(ltDict, ["meanLumaLin", "mean_luma_lin"], -1.0)
+            let meanLumaLin: Float? = (rawMeanLuma.isFinite && rawMeanLuma > 0.0) ? min(max(rawMeanLuma, 0.005), 2.0) : nil
+            var sh9Parsed: [SIMD3<Float>]? = nil
+            if let shRaw = (ltDict["sh9"] as? [Any]) ?? (rd["sh9"] as? [Any]), shRaw.count >= 9 {
+                var coeffs: [SIMD3<Float>] = []
+                coeffs.reserveCapacity(9)
+                for k in 0..<9 {
+                    if let c = manifestVec3(shRaw[k]) {
+                        coeffs.append(c)
+                    }
+                }
+                if coeffs.count == 9 {
+                    sh9Parsed = coeffs
+                }
+            }
             var parsedRoomBox: RoomBoxSpec? = nil
             if let rbDict = rd["roomBox"] as? [String: Any] {
                 let rbF = manifestFloat(rbDict, ["front"], 0.0)
@@ -14069,6 +14407,8 @@ private enum SpzCodec {
                 ambientRgb: ambientRgb,
                 keyDir: keyDir,
                 keyRgb: keyRgb,
+                meanLumaLin: meanLumaLin,
+                sh9: sh9Parsed,
                 roomBox: parsedRoomBox,
                 aliveFile: aliveFile,
                 skyFile: skyFile,
@@ -14083,6 +14423,35 @@ private enum SpzCodec {
 
     static func parseRoomManifestJson(_ data: Data) -> [String: RoomManifestEntry] {
         return parseRoomManifestPayload(data)?.rooms ?? [:]
+    }
+
+    static func spatialUserScansDir() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        var dir = appSupport
+            .appendingPathComponent("SpatialRooms", isDirectory: true)
+            .appendingPathComponent("user_scans", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? dir.setResourceValues(rv)
+        }
+        return dir
+    }
+
+    static func overlayLocalUserScannedRooms(_ merged: inout [String: RoomManifestEntry]) {
+        guard let dir = spatialUserScansDir() else { return }
+        let manifestUrl = dir.appendingPathComponent("user_scans_manifest.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: manifestUrl),
+              !data.isEmpty,
+              let parsed = parseRoomManifestPayload(data) else {
+            return
+        }
+        for (k, v) in parsed.rooms {
+            merged[k] = v
+        }
     }
 
     static func loadRoomManifestLocalOnly() -> ParsedRoomManifest {
@@ -14106,6 +14475,7 @@ private enum SpzCodec {
                 activeHash = diskParsed.contentHash
             }
         }
+        overlayLocalUserScannedRooms(&merged)
         return ParsedRoomManifest(rev: activeRev, contentHash: activeHash, rooms: merged)
     }
 
@@ -14195,6 +14565,7 @@ private enum SpzCodec {
                             }
                         }
                     }
+                    overlayLocalUserScannedRooms(&merged)
                     return ParsedRoomManifest(rev: remoteParsed.rev, contentHash: remoteParsed.contentHash, rooms: merged)
                 }
             }
@@ -14205,9 +14576,11 @@ private enum SpzCodec {
             for (k, v) in dp.rooms {
                 merged[k] = v
             }
+            overlayLocalUserScannedRooms(&merged)
             return ParsedRoomManifest(rev: dp.rev, contentHash: dp.contentHash, rooms: merged)
         }
 
+        overlayLocalUserScannedRooms(&merged)
         return ParsedRoomManifest(rev: activeRev, contentHash: activeHash, rooms: merged)
     }
 
@@ -14704,7 +15077,8 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         muted: Bool,
         volume: Float,
         playbackRate: Float,
-        loopPlayback: Bool
+        loopPlayback: Bool,
+        binauralProcessor: NativeBinauralVoiceTapProcessor? = nil
     ) {
         let avAsset = AVURLAsset(url: fileUrl)
         guard let vTrack = avAsset.tracks(withMediaType: .video).first else {
@@ -14748,6 +15122,9 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                 try? compAudio.insertTimeRange(CMTimeRange(start: .zero, duration: durTime), of: aTrack, at: .zero)
                 let aItem = AVPlayerItem(asset: comp)
                 aItem.audioTimePitchAlgorithm = .timeDomain
+                if let mix = binauralProcessor?.buildAudioMix(for: compAudio) {
+                    aItem.audioMix = mix
+                }
                 let ap = AVPlayer(playerItem: aItem)
                 ap.actionAtItemEnd = .none
                 ap.automaticallyWaitsToMinimizeStalling = false
@@ -15333,5 +15710,584 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                 cond.unlock()
             }
         }
+    }
+}
+
+/**
+ * Lock-free / real-time `MTAudioProcessingTap` 3D Binaural Voice Spatializer + Sabine Room Reverb for iOS native AVPlayer.
+ * Mirrors Web `SpatialAudioEngine` & Android/Qiyu C++ `sn::BinauralVoiceSpatializer` 1:1:
+ *   - Head-relative 3D vector `q_head^* * (windowPos - headPos)`
+ *   - Woodworth spherical-head fractional-delay ITD (`a = 0.0875m`, `c = 343 m/s`)
+ *   - Two-band cranial head-shadow ILD (>700 Hz contralateral HF roll-off) + rear pinna damping
+ *   - Inverse distance law (`refDist = 1.6m`, `rolloff = 0.8`) + direct-to-reverberant ratio scaling
+ *   - Stereo decorrelated 4-comb + 2-allpass damped Schroeder/Moorer Sabine room reverb
+ */
+final class NativeBinauralVoiceTapProcessor {
+    fileprivate static let itdRingSize = 256
+    fileprivate static let numCombs = 4
+    fileprivate static let numAllpass = 2
+    fileprivate static let maxCombLen = 2400
+    fileprivate static let maxAllpassLen = 720
+
+    fileprivate struct SpatialTargetsSnapshot {
+        var itdSecL: Float = 0.0
+        var itdSecR: Float = 0.0
+        var lowGainL: Float = 1.0
+        var lowGainR: Float = 1.0
+        var highGainL: Float = 1.0
+        var highGainR: Float = 1.0
+        var wetSend: Float = 0.11
+        var rt60Sec: Float = 0.38
+        var resetGeneration: UInt64 = 0
+    }
+
+    private var stateLock = os_unfair_lock_s()
+    private var targets = SpatialTargetsSnapshot()
+
+    init() {}
+
+    func reset() {
+        os_unfair_lock_lock(&stateLock)
+        targets.resetGeneration &+= 1
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    fileprivate func snapshotTargets() -> SpatialTargetsSnapshot {
+        os_unfair_lock_lock(&stateLock)
+        let snap = targets
+        os_unfair_lock_unlock(&stateLock)
+        return snap
+    }
+
+    private static func estimateRoomAcoustics(
+        envId: String,
+        isOutdoor: Bool?,
+        roomWidthM: Float?,
+        roomDepthM: Float?,
+        roomHeightM: Float?
+    ) -> (rt60: Float, wet: Float) {
+        let baseRt60: Float
+        let wet: Float
+        let absorption: Float
+        switch envId {
+        case "alpine_terrace", "cl_alpine_deck", "vision_mountain":
+            (baseRt60, wet, absorption) = (0.18, 0.05, 0.65)
+        case "cl_night_lake_deck":
+            (baseRt60, wet, absorption) = (0.20, 0.05, 0.65)
+        case "seaside_villa_suite":
+            (baseRt60, wet, absorption) = (0.55, 0.12, 0.18)
+        case "cozy_pink_bedroom":
+            (baseRt60, wet, absorption) = (0.42, 0.14, 0.28)
+        case "sky_lounge", "cl_lake_lounge":
+            (baseRt60, wet, absorption) = (0.50, 0.13, 0.24)
+        case "cl_rain_reading_room":
+            (baseRt60, wet, absorption) = (0.45, 0.13, 0.26)
+        case "vision_cinema", "cl_home_cinema":
+            (baseRt60, wet, absorption) = (0.28, 0.10, 0.55)
+        case "calib_room", "vision_void":
+            (baseRt60, wet, absorption) = (0.30, 0.08, 0.35)
+        default:
+            if isOutdoor == true {
+                (baseRt60, wet, absorption) = (0.18, 0.05, 0.65)
+            } else if roomWidthM != nil {
+                (baseRt60, wet, absorption) = (0.42, 0.14, 0.28)
+            } else {
+                (baseRt60, wet, absorption) = (0.30, 0.08, 0.35)
+            }
+        }
+        guard isOutdoor != true, let w = roomWidthM, let d = roomDepthM else {
+            return (baseRt60, wet)
+        }
+        let h = max(2.2, roomHeightM ?? 2.7)
+        let ww = max(1.5, w)
+        let dd = max(1.5, d)
+        let vol = ww * dd * h
+        let surf = 2.0 * (ww * dd + ww * h + dd * h)
+        let sabine = (0.161 * vol) / max(1.0, surf * absorption)
+        return (min(1.20, max(0.15, 0.5 * sabine + 0.5 * baseRt60)), wet)
+    }
+
+    func updateSpatialState(
+        headPos: SIMD3<Float>,
+        headQuat: simd_quatf,
+        windowPos: SIMD3<Float>,
+        envId: String,
+        isOutdoor: Bool?,
+        roomWidthM: Float?,
+        roomDepthM: Float?,
+        roomHeightM: Float?
+    ) {
+        guard headPos.x.isFinite && headPos.y.isFinite && headPos.z.isFinite &&
+              windowPos.x.isFinite && windowPos.y.isFinite && windowPos.z.isFinite &&
+              headQuat.vector.x.isFinite && headQuat.vector.y.isFinite &&
+              headQuat.vector.z.isFinite && headQuat.vector.w.isFinite else {
+            return
+        }
+        let deltaW = windowPos - headPos
+        let dist = max(0.25, simd_length(deltaW))
+        let qLen = simd_length(headQuat.vector)
+        let safeQuat = qLen > 1e-5 ? simd_quatf(vector: headQuat.vector / qLen) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        let relH = safeQuat.inverse.act(deltaW)
+        let sinAz = min(max(relH.x / dist, -1.0), 1.0)
+        let absSinAz = abs(sinAz)
+        let azRad = asin(sinAz)
+        let frontCos = min(max(-relH.z / dist, -1.0), 1.0)
+
+        let itdSec = (0.0875 / 343.0) * (abs(azRad) + absSinAz)
+        let dSecL: Float = (sinAz >= 0.0) ? itdSec : 0.0
+        let dSecR: Float = (sinAz >= 0.0) ? 0.0 : itdSec
+
+        let rawDistGain: Float = (dist > 1.6)
+            ? (1.6 / (1.6 + 0.8 * (dist - 1.6)))
+            : (1.0 + 0.16 * ((1.6 - dist) / 1.35))
+        let distGain = min(max(rawDistGain, 0.18), 1.22)
+        let rearHfDamp: Float = (frontCos < 0.0) ? (1.0 - 0.34 * (-frontCos)) : 1.0
+
+        let lowL = min(max(1.0 - 0.20 * sinAz, 0.72), 1.20) * distGain
+        let lowR = min(max(1.0 + 0.20 * sinAz, 0.72), 1.20) * distGain
+        let highLBase: Float = (sinAz >= 0.0) ? (1.0 - 0.58 * absSinAz) : (1.0 + 0.18 * absSinAz)
+        let highRBase: Float = (sinAz >= 0.0) ? (1.0 + 0.18 * absSinAz) : (1.0 - 0.58 * absSinAz)
+
+        let ac = NativeBinauralVoiceTapProcessor.estimateRoomAcoustics(
+            envId: envId,
+            isOutdoor: isOutdoor,
+            roomWidthM: roomWidthM,
+            roomDepthM: roomDepthM,
+            roomHeightM: roomHeightM
+        )
+        let reverbDistFactor = min(max(sqrt(1.6 / max(0.8, dist)), 0.55), 1.25)
+
+        os_unfair_lock_lock(&stateLock)
+        targets.itdSecL = dSecL
+        targets.itdSecR = dSecR
+        targets.lowGainL = lowL
+        targets.lowGainR = lowR
+        targets.highGainL = highLBase * rearHfDamp * distGain
+        targets.highGainR = highRBase * rearHfDamp * distGain
+        targets.wetSend = ac.wet * reverbDistFactor
+        targets.rt60Sec = ac.rt60
+        os_unfair_lock_unlock(&stateLock)
+    }
+
+    /**
+     * Isolated per-`MTAudioProcessingTap` DSP instance so overlapping CoreAudio taps during
+     * clip switches NEVER race on ring buffers, comb indices, or sample-rate state.
+     */
+    fileprivate final class TapDspInstance {
+        private let shared: NativeBinauralVoiceTapProcessor
+        private var lastResetGen: UInt64 = 0
+
+        private var sampleRate: Float = 48000.0
+        private var asbdIsFloat: Bool = true
+        private var asbdIsSignedInt16: Bool = false
+        private var asbdIsNonInterleaved: Bool = true
+        private var asbdChannels: Int = 2
+
+        private var curDelayL: Float = 0.0
+        private var curDelayR: Float = 0.0
+        private var curLowGainL: Float = 1.0
+        private var curLowGainR: Float = 1.0
+        private var curHighGainL: Float = 1.0
+        private var curHighGainR: Float = 1.0
+        private var curWetSend: Float = 0.11
+        private var lpAlpha: Float = 0.087
+        private var lpStateL: Float = 0.0
+        private var lpStateR: Float = 0.0
+
+        private var itdRingL = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.itdRingSize)
+        private var itdRingR = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.itdRingSize)
+        private var itdWriteIdx: Int = 0
+
+        private var combLenL = [Int](repeating: 1400, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combLenR = [Int](repeating: 1423, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combIdxL = [Int](repeating: 0, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combIdxR = [Int](repeating: 0, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combFeedback = [Float](repeating: 0.70, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combDampL = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combDampR = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numCombs)
+        private var combBufL = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numCombs * NativeBinauralVoiceTapProcessor.maxCombLen)
+        private var combBufR = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numCombs * NativeBinauralVoiceTapProcessor.maxCombLen)
+
+        private var apLenL = [Int](repeating: 240, count: NativeBinauralVoiceTapProcessor.numAllpass)
+        private var apLenR = [Int](repeating: 252, count: NativeBinauralVoiceTapProcessor.numAllpass)
+        private var apIdxL = [Int](repeating: 0, count: NativeBinauralVoiceTapProcessor.numAllpass)
+        private var apIdxR = [Int](repeating: 0, count: NativeBinauralVoiceTapProcessor.numAllpass)
+        private var apBufL = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numAllpass * NativeBinauralVoiceTapProcessor.maxAllpassLen)
+        private var apBufR = [Float](repeating: 0.0, count: NativeBinauralVoiceTapProcessor.numAllpass * NativeBinauralVoiceTapProcessor.maxAllpassLen)
+
+        init(shared: NativeBinauralVoiceTapProcessor) {
+            self.shared = shared
+            self.lastResetGen = shared.snapshotTargets().resetGeneration
+            configureSampleRate(48000.0)
+        }
+
+        private func configureSampleRate(_ sr: Float) {
+            let clamped = min(max(sr, 8000.0), 96000.0)
+            sampleRate = clamped
+            lpAlpha = min(max(1.0 - exp((-2.0 * Float.pi * 700.0) / clamped), 0.01), 0.45)
+            let combTimes: [Float] = [0.0297, 0.0371, 0.0411, 0.0437]
+            let spread = max(7, Int(clamped * 0.00052))
+            for i in 0..<NativeBinauralVoiceTapProcessor.numCombs {
+                let bL = Int((combTimes[i] * clamped).rounded())
+                combLenL[i] = min(max(64, bL), NativeBinauralVoiceTapProcessor.maxCombLen - 1)
+                combLenR[i] = min(max(64, bL + spread), NativeBinauralVoiceTapProcessor.maxCombLen - 1)
+                combIdxL[i] %= combLenL[i]
+                combIdxR[i] %= combLenR[i]
+            }
+            let apTimes: [Float] = [0.0050, 0.0017]
+            for i in 0..<NativeBinauralVoiceTapProcessor.numAllpass {
+                let bL = Int((apTimes[i] * clamped).rounded())
+                apLenL[i] = min(max(16, bL), NativeBinauralVoiceTapProcessor.maxAllpassLen - 1)
+                apLenR[i] = min(max(16, bL + spread / 2), NativeBinauralVoiceTapProcessor.maxAllpassLen - 1)
+                apIdxL[i] %= apLenL[i]
+                apIdxR[i] %= apLenR[i]
+            }
+        }
+
+        func clearDspBuffersOnAudioThread() {
+            lpStateL = 0.0
+            lpStateR = 0.0
+            for i in 0..<itdRingL.count { itdRingL[i] = 0.0; itdRingR[i] = 0.0 }
+            itdWriteIdx = 0
+            for i in 0..<combIdxL.count { combIdxL[i] = 0; combIdxR[i] = 0; combDampL[i] = 0.0; combDampR[i] = 0.0 }
+            for i in 0..<combBufL.count { combBufL[i] = 0.0; combBufR[i] = 0.0 }
+            for i in 0..<apIdxL.count { apIdxL[i] = 0; apIdxR[i] = 0 }
+            for i in 0..<apBufL.count { apBufL[i] = 0.0; apBufR[i] = 0.0 }
+        }
+
+        func prepareOnAudioThread(asbd: AudioStreamBasicDescription) {
+            if asbd.mSampleRate > 1000 {
+                configureSampleRate(Float(asbd.mSampleRate))
+            }
+            asbdIsFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            asbdIsSignedInt16 = (!asbdIsFloat) &&
+                ((asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0) &&
+                (asbd.mBitsPerChannel == 16)
+            asbdIsNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+            asbdChannels = max(1, Int(asbd.mChannelsPerFrame))
+            clearDspBuffersOnAudioThread()
+        }
+
+        @inline(__always)
+        private func stepBinauralFrame(
+            inL: Float,
+            inR: Float,
+            tDelayL: Float,
+            tDelayR: Float,
+            tLowL: Float,
+            tLowR: Float,
+            tHighL: Float,
+            tHighR: Float,
+            tWet: Float
+        ) -> (Float, Float) {
+            let slew: Float = 0.0035
+            let combDamp: Float = 0.32
+            let combDampInv: Float = 0.68
+            let ringMask = NativeBinauralVoiceTapProcessor.itdRingSize - 1
+            let ringLenF = Float(NativeBinauralVoiceTapProcessor.itdRingSize)
+
+            let mono = 0.5 * (inL + inR)
+            let side = 0.20 * (inL - inR)
+            let srcL = mono + side
+            let srcR = mono - side
+
+            curDelayL += slew * (tDelayL - curDelayL)
+            curDelayR += slew * (tDelayR - curDelayR)
+            curLowGainL += slew * (tLowL - curLowGainL)
+            curLowGainR += slew * (tLowR - curLowGainR)
+            curHighGainL += slew * (tHighL - curHighGainL)
+            curHighGainR += slew * (tHighR - curHighGainR)
+            curWetSend += slew * (tWet - curWetSend)
+
+            lpStateL += lpAlpha * (srcL - lpStateL)
+            lpStateR += lpAlpha * (srcR - lpStateR)
+            let shL = lpStateL * curLowGainL + (srcL - lpStateL) * curHighGainL
+            let shR = lpStateR * curLowGainR + (srcR - lpStateR) * curHighGainR
+
+            itdRingL[itdWriteIdx] = shL
+            itdRingR[itdWriteIdx] = shR
+
+            var rPosL = Float(itdWriteIdx) - curDelayL
+            if rPosL < 0.0 { rPosL += ringLenF }
+            let i0L = Int(rPosL) & ringMask
+            let fracL = rPosL - floor(rPosL)
+            let dryL = itdRingL[i0L] * (1.0 - fracL) + itdRingL[(i0L + 1) & ringMask] * fracL
+
+            var rPosR = Float(itdWriteIdx) - curDelayR
+            if rPosR < 0.0 { rPosR += ringLenF }
+            let i0R = Int(rPosR) & ringMask
+            let fracR = rPosR - floor(rPosR)
+            let dryR = itdRingR[i0R] * (1.0 - fracR) + itdRingR[(i0R + 1) & ringMask] * fracR
+
+            itdWriteIdx = (itdWriteIdx + 1) & ringMask
+
+            var outL = dryL
+            var outR = dryR
+            if curWetSend > 1e-4 {
+                let revIn = mono * curWetSend * 0.32
+                var accL: Float = 0.0
+                var accR: Float = 0.0
+                for c in 0..<NativeBinauralVoiceTapProcessor.numCombs {
+                    let fb = combFeedback[c]
+                    let baseOff = c * NativeBinauralVoiceTapProcessor.maxCombLen
+                    let il = combIdxL[c]
+                    let yl = combBufL[baseOff + il]
+                    combDampL[c] = yl * combDampInv + combDampL[c] * combDamp
+                    combBufL[baseOff + il] = revIn + combDampL[c] * fb
+                    combIdxL[c] = (il + 1 == combLenL[c]) ? 0 : (il + 1)
+                    accL += yl
+
+                    let ir = combIdxR[c]
+                    let yr = combBufR[baseOff + ir]
+                    combDampR[c] = yr * combDampInv + combDampR[c] * combDamp
+                    combBufR[baseOff + ir] = revIn + combDampR[c] * fb
+                    combIdxR[c] = (ir + 1 == combLenR[c]) ? 0 : (ir + 1)
+                    accR += yr
+                }
+                for a in 0..<NativeBinauralVoiceTapProcessor.numAllpass {
+                    let baseOff = a * NativeBinauralVoiceTapProcessor.maxAllpassLen
+                    let il = apIdxL[a]
+                    let bl = apBufL[baseOff + il]
+                    let ul = accL
+                    accL = -ul + bl
+                    apBufL[baseOff + il] = ul + bl * 0.5
+                    apIdxL[a] = (il + 1 == apLenL[a]) ? 0 : (il + 1)
+
+                    let ir = apIdxR[a]
+                    let br = apBufR[baseOff + ir]
+                    let ur = accR
+                    accR = -ur + br
+                    apBufR[baseOff + ir] = ur + br * 0.5
+                    apIdxR[a] = (ir + 1 == apLenR[a]) ? 0 : (ir + 1)
+                }
+                outL += accL
+                outR += accR
+            }
+            return (min(max(outL, -0.995), 0.995), min(max(outR, -0.995), 0.995))
+        }
+
+        func processAudioBufferList(_ ablPtr: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+            if frameCount <= 0 { return }
+            let snap = shared.snapshotTargets()
+            if snap.resetGeneration != lastResetGen {
+                lastResetGen = snap.resetGeneration
+                clearDspBuffersOnAudioThread()
+            }
+            let sr = max(8000.0, sampleRate)
+            let maxItdSamp = Float(NativeBinauralVoiceTapProcessor.itdRingSize - 8)
+            let tDelayL = min(max(snap.itdSecL * sr, 0.0), maxItdSamp)
+            let tDelayR = min(max(snap.itdSecR * sr, 0.0), maxItdSamp)
+            let rt60 = max(0.12, snap.rt60Sec)
+            for c in 0..<NativeBinauralVoiceTapProcessor.numCombs {
+                let delaySec = Float(combLenL[c]) / sr
+                combFeedback[c] = min(max(pow(10.0, (-3.0 * delaySec) / rt60), 0.15), 0.90)
+            }
+
+            let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+            guard abl.count >= 1, (asbdIsFloat || asbdIsSignedInt16) else { return }
+
+            if asbdIsFloat {
+                if asbdIsNonInterleaved {
+                    guard let p0 = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+                    if abl.count >= 2, let p1 = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                        let p2 = (abl.count >= 3) ? abl[2].mData?.assumingMemoryBound(to: Float.self) : nil
+                        let p4 = (abl.count >= 6) ? abl[4].mData?.assumingMemoryBound(to: Float.self) : nil
+                        let p5 = (abl.count >= 6) ? abl[5].mData?.assumingMemoryBound(to: Float.self) : nil
+                        for f in 0..<frameCount {
+                            let fc = (p2 != nil) ? (p2![f] * 0.70710678) : 0.0
+                            let sl = (p4 != nil) ? (p4![f] * 0.5) : 0.0
+                            let srCh = (p5 != nil) ? (p5![f] * 0.5) : 0.0
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: min(max(p0[f] + fc + sl, -1.0), 1.0),
+                                inR: min(max(p1[f] + fc + srCh, -1.0), 1.0),
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[f] = outL
+                            p1[f] = outR
+                        }
+                        if abl.count > 2 {
+                            for extraIdx in 2..<abl.count {
+                                if let px = abl[extraIdx].mData?.assumingMemoryBound(to: Float.self) {
+                                    for f in 0..<frameCount { px[f] = 0.0 }
+                                }
+                            }
+                        }
+                    } else {
+                        // Mono 1-channel tap: apply distance rolloff, rear pinna HF head shadow, and room reverb
+                        for f in 0..<frameCount {
+                            let s = p0[f]
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: s, inR: s,
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[f] = 0.5 * (outL + outR)
+                        }
+                    }
+                } else {
+                    guard let p0 = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return }
+                    let ch = max(1, asbdChannels)
+                    for f in 0..<frameCount {
+                        let base = f * ch
+                        if ch == 1 {
+                            let s = p0[base]
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: s, inR: s,
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[base] = 0.5 * (outL + outR)
+                        } else {
+                            let fc: Float = (ch >= 3) ? (p0[base + 2] * 0.70710678) : 0.0
+                            let sl: Float = (ch >= 6) ? (p0[base + 4] * 0.5) : 0.0
+                            let srCh: Float = (ch >= 6) ? (p0[base + 5] * 0.5) : 0.0
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: min(max(p0[base] + fc + sl, -1.0), 1.0),
+                                inR: min(max(p0[base + 1] + fc + srCh, -1.0), 1.0),
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[base] = outL
+                            p0[base + 1] = outR
+                            if ch > 2 {
+                                for k in 2..<ch { p0[base + k] = 0.0 }
+                            }
+                        }
+                    }
+                }
+            } else if asbdIsSignedInt16 {
+                let inv32768: Float = 1.0 / 32768.0
+                guard let p0 = abl[0].mData?.assumingMemoryBound(to: Int16.self) else { return }
+                if asbdIsNonInterleaved {
+                    if abl.count >= 2, let p1 = abl[1].mData?.assumingMemoryBound(to: Int16.self) {
+                        for f in 0..<frameCount {
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: Float(p0[f]) * inv32768,
+                                inR: Float(p1[f]) * inv32768,
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[f] = Int16(min(max((outL * 32767.0).rounded(), -32768.0), 32767.0))
+                            p1[f] = Int16(min(max((outR * 32767.0).rounded(), -32768.0), 32767.0))
+                        }
+                    } else {
+                        for f in 0..<frameCount {
+                            let s = Float(p0[f]) * inv32768
+                            let (outL, outR) = stepBinauralFrame(
+                                inL: s, inR: s,
+                                tDelayL: tDelayL, tDelayR: tDelayR,
+                                tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                                tHighL: snap.highGainL, tHighR: snap.highGainR,
+                                tWet: snap.wetSend
+                            )
+                            p0[f] = Int16(min(max((0.5 * (outL + outR) * 32767.0).rounded(), -32768.0), 32767.0))
+                        }
+                    }
+                } else {
+                    let ch = max(1, asbdChannels)
+                    for f in 0..<frameCount {
+                        let base = f * ch
+                        let inL = Float(p0[base]) * inv32768
+                        let inR = (ch >= 2) ? (Float(p0[base + 1]) * inv32768) : inL
+                        let (outL, outR) = stepBinauralFrame(
+                            inL: inL, inR: inR,
+                            tDelayL: tDelayL, tDelayR: tDelayR,
+                            tLowL: snap.lowGainL, tLowR: snap.lowGainR,
+                            tHighL: snap.highGainL, tHighR: snap.highGainR,
+                            tWet: snap.wetSend
+                        )
+                        if ch >= 2 {
+                            p0[base] = Int16(min(max((outL * 32767.0).rounded(), -32768.0), 32767.0))
+                            p0[base + 1] = Int16(min(max((outR * 32767.0).rounded(), -32768.0), 32767.0))
+                            for k in 2..<ch { p0[base + k] = 0 }
+                        } else {
+                            p0[base] = Int16(min(max((0.5 * (outL + outR) * 32767.0).rounded(), -32768.0), 32767.0))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    fileprivate static func unwrapTapStorage(_ tap: MTAudioProcessingTap) -> UnsafeMutableRawPointer? {
+        let ptr: UnsafeMutableRawPointer? = MTAudioProcessingTapGetStorage(tap)
+        return ptr
+    }
+
+    func buildAudioMix(for audioTrack: AVAssetTrack) -> AVMutableAudioMix? {
+        let tapDsp = TapDspInstance(shared: self)
+        let retainedCtx = Unmanaged.passRetained(tapDsp)
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: UnsafeMutableRawPointer(retainedCtx.toOpaque()),
+            init: { _, clientInfo, tapStorageOut in
+                tapStorageOut.pointee = clientInfo
+            },
+            finalize: { tap in
+                guard let storage = NativeBinauralVoiceTapProcessor.unwrapTapStorage(tap) else { return }
+                Unmanaged<TapDspInstance>.fromOpaque(storage).release()
+            },
+            prepare: { tap, _, processingFormat in
+                guard let storage = NativeBinauralVoiceTapProcessor.unwrapTapStorage(tap) else { return }
+                let inst = Unmanaged<TapDspInstance>.fromOpaque(storage).takeUnretainedValue()
+                inst.prepareOnAudioThread(asbd: processingFormat.pointee)
+            },
+            unprepare: { tap in
+                guard let storage = NativeBinauralVoiceTapProcessor.unwrapTapStorage(tap) else { return }
+                let inst = Unmanaged<TapDspInstance>.fromOpaque(storage).takeUnretainedValue()
+                inst.clearDspBuffersOnAudioThread()
+            },
+            process: { tap, numberFrames, _, bufferListInOut, numberFramesOut, flagsOut in
+                let status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, nil, numberFramesOut)
+                guard status == noErr, numberFramesOut.pointee > 0 else { return }
+                guard let storage = NativeBinauralVoiceTapProcessor.unwrapTapStorage(tap) else { return }
+                let inst = Unmanaged<TapDspInstance>.fromOpaque(storage).takeUnretainedValue()
+                inst.processAudioBufferList(bufferListInOut, frameCount: Int(numberFramesOut.pointee))
+            }
+        )
+        let tapFlags = MTAudioProcessingTapCreationFlags(rawValue: 0x02) // kMTAudioProcessingTapCreationFlag_PostEffects (1 << 1)
+        #if compiler(>=6.0)
+        var tapOut: MTAudioProcessingTap? = nil
+        let err = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            tapFlags,
+            &tapOut
+        )
+        guard err == noErr, let tap = tapOut else {
+            retainedCtx.release()
+            return nil
+        }
+        #else
+        var tapOut: Unmanaged<MTAudioProcessingTap>? = nil
+        let err = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            tapFlags,
+            &tapOut
+        )
+        guard err == noErr, let tapUnmanaged = tapOut else {
+            retainedCtx.release()
+            return nil
+        }
+        let tap = tapUnmanaged.takeRetainedValue()
+        #endif
+        let params = AVMutableAudioMixInputParameters(track: audioTrack)
+        params.audioTapProcessor = tap
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [params]
+        return mix
     }
 }

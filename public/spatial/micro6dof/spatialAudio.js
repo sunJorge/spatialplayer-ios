@@ -26,10 +26,12 @@ const PROFILE_BY_ENV = Object.freeze({
   vision_mountain: 'mountain',
   seaside_villa_suite: 'ocean',
   cozy_pink_bedroom: 'indoor_window',
+  cl_lake_lounge: 'indoor_window',
   sky_lounge: 'lounge',
   vision_cinema: 'cinema',
   cl_home_cinema: 'cinema',
   cl_rain_reading_room: 'rain',
+  cl_night_lake_deck: 'night',
   calib_room: 'silent',
   vision_void: 'silent',
 });
@@ -42,6 +44,7 @@ const REVERB_BY_PROFILE = Object.freeze({
   lounge: [0.5, 0.13],
   cinema: [0.28, 0.1],
   rain: [0.45, 0.13],
+  night: [0.2, 0.05],
   silent: [0.3, 0.08],
 });
 
@@ -54,6 +57,34 @@ export const SAMPLE_BEDS = Object.freeze({
   birds: Object.freeze({ file: 'assets/audio/birds_dawn_loop.m4a', pad: 0.5, loopSec: 45 }),
   surf: Object.freeze({ file: 'assets/audio/surf_beach_loop.m4a', pad: 0.5, loopSec: 45 }),
   rain: Object.freeze({ file: 'assets/audio/rain_garden_loop.m4a', pad: 0.5, loopSec: 45 }),
+  night: Object.freeze({ file: 'assets/audio/night_crickets_loop.m4a', pad: 0.5, loopSec: 45 }),
+});
+
+// Occasional recorded calls at fixed places in a scene (an owl in the treeline, a hawk over the valley, ducks on the
+// lake): a sound that comes from one spot every now and then anchors the space better than a steady bed. Each file is
+// a sprite of 0.3-0.6 s-separated calls; `segments` are [start, duration] in seconds with 0.1 s margins, so an AAC
+// priming shift never clips a call. Sources: assets/audio/CREDITS.md (CC0, AudioSet-screened).
+export const ONE_SHOT_SPRITES = Object.freeze({
+  owl: Object.freeze({ file: 'assets/audio/owl_calls.m4a', segments: Object.freeze([[0.2, 3.0], [3.6, 2.95]]) }),
+  hawk: Object.freeze({ file: 'assets/audio/hawk_calls.m4a', segments: Object.freeze([[0.2, 2.0], [2.6, 1.9], [4.9, 2.1]]) }),
+  ducks: Object.freeze({ file: 'assets/audio/duck_calls.m4a', segments: Object.freeze([[0.2, 3.9], [4.5, 5.1]]) }),
+});
+
+// Per room: which calls, from where (metres, viewer at the origin facing -Z), how loud and how often (seconds).
+export const ONE_SHOTS_BY_ENV = Object.freeze({
+  cl_night_lake_deck: Object.freeze([
+    Object.freeze({ sprite: 'owl', pos: [[-18, 7, -6], [16, 8, -14], [-12, 6, 10]], gain: 0.1, every: [35, 80], first: [8, 20], hp: 120, lp: 9000, ref: 8, rolloff: 0.7 }),
+  ]),
+  cl_alpine_deck: Object.freeze([
+    Object.freeze({ sprite: 'hawk', pos: [[-25, 30, -45], [30, 35, -50], [0, 40, -70]], gain: 0.5, every: [50, 120], first: [10, 25], hp: 300, lp: 12000, ref: 10, rolloff: 0.6 }),
+  ]),
+  alpine_terrace: Object.freeze([
+    Object.freeze({ sprite: 'hawk', pos: [[-25, 30, -45], [30, 35, -50], [0, 40, -70]], gain: 0.5, every: [50, 120], first: [10, 25], hp: 300, lp: 12000, ref: 10, rolloff: 0.6 }),
+  ]),
+  cl_lake_lounge: Object.freeze([
+    // outside the glass: lower and duller than in the open
+    Object.freeze({ sprite: 'ducks', pos: [[-9, -2, -16], [11, -2, -20]], gain: 0.16, every: [55, 120], first: [12, 30], hp: 200, lp: 3800, ref: 6, rolloff: 0.8 }),
+  ]),
 });
 
 /**
@@ -91,6 +122,37 @@ export function resolveAmbienceProfile(envId, roomMeta = null) {
   if (m?.isOutdoor) return 'mountain';
   if (m) return 'indoor_window';
   return 'silent';
+}
+
+/**
+ * Sample vocal speech activity envelope (`dialogue_ducking/1`) at `clipTimeSec` and map to room ambience target gain:
+ *   - Paused / muted / 3DGS (`!clipAudible`): `1.0` (full room soundscape).
+ *   - Active speech (`act -> 1.0`): `0.26` (clear foreground voice over surf/rain/wind).
+ *   - Non-speech clip passage (`act -> 0.0`): `0.68` (room soundscape breathes naturally during dialogue pauses).
+ *   - Legacy clip without `dialogue_ducking`: `0.35`.
+ */
+export function sampleDialogueDuckingGain(dialogueDucking, clipTimeSec = 0, clipAudible = false) {
+  if (!clipAudible) return 1.0;
+  const dd = dialogueDucking && typeof dialogueDucking === 'object' ? dialogueDucking : null;
+  const env = Array.isArray(dd?.envelope) ? dd.envelope : (Array.isArray(dd?.values) ? dd.values : null);
+  const hop = Number(dd?.hop_sec ?? dd?.step_sec);
+  if (!env || env.length === 0 || !Number.isFinite(hop) || hop <= 0) {
+    return 0.35;
+  }
+  const scale = env.some((x) => Number(x) > 1.001) ? 0.01 : 1.0;
+  const t = Math.max(0, Number.isFinite(Number(clipTimeSec)) ? Number(clipTimeSec) : 0);
+  const pos = t / hop;
+  const i0 = Math.min(env.length - 1, Math.max(0, Math.floor(pos)));
+  const i1 = Math.min(env.length - 1, i0 + 1);
+  const frac = Math.max(0, Math.min(1, pos - i0));
+  const v0 = Math.max(0, Math.min(1, (Number(env[i0]) || 0) * scale));
+  const v1 = Math.max(0, Math.min(1, (Number(env[i1]) || 0) * scale));
+  const act = v0 * (1 - frac) + v1 * frac;
+  const speechDuckGain = Number.isFinite(Number(dd.duck_ambience_gain))
+    ? Math.max(0.12, Math.min(0.55, Number(dd.duck_ambience_gain)))
+    : 0.26;
+  const nonSpeechGain = 0.68;
+  return +(nonSpeechGain - (nonSpeechGain - speechDuckGain) * act).toFixed(4);
 }
 
 /** Sabine-style RT60 estimate from room metrics, blended with the profile's character. */
@@ -185,6 +247,7 @@ export class SpatialAudioEngine {
     this._listenerState = null;
     this._unlockTried = false;
     this._ducked = false;
+    this._duckGain = 1.0;
     this._lastWindow = [0, 0, -1.6];
     this._samples = {}; // name -> decoded AudioBuffer
     this._sampleLoads = {}; // name -> in-flight Promise
@@ -192,7 +255,7 @@ export class SpatialAudioEngine {
 
   /** Fetch + decode a recorded bed once; the live scene swaps its synthetic stand-in when it arrives. */
   _ensureSample(name) {
-    const spec = SAMPLE_BEDS[name];
+    const spec = SAMPLE_BEDS[name] || ONE_SHOT_SPRITES[name];
     if (!spec || !this.ctx || this._samples[name] || this._sampleLoads[name] || typeof fetch !== 'function') return;
     const url = resolveSampleBedUrl(spec.file);
     if (!url) return;
@@ -441,6 +504,42 @@ export class SpatialAudioEngine {
     };
     const birdsRecorded = (beds, syntheticFallback) => recorded('birds', beds, syntheticFallback);
 
+    // One-shot calls (ONE_SHOTS_BY_ENV): one sprite segment per call through its own panner, then a random gap.
+    // Until the sprite is decoded a call is simply skipped; nothing synthetic stands in for it.
+    sc.calls = [];
+    const callsFor = (c) => {
+      const spec = ONE_SHOT_SPRITES[c.sprite];
+      if (!spec || !Array.isArray(c.pos) || !c.pos.length) return;
+      this._ensureSample(c.sprite);
+      const every = this.lowPower ? [c.every[0] * 1.5, c.every[1] * 1.5] : c.every;
+      const fire = (reschedule = true) => {
+        const buf = this._samples[c.sprite];
+        if (buf && sc.alive) {
+          const seg = spec.segments[Math.floor(Math.random() * spec.segments.length)];
+          const p0 = c.pos[Math.floor(Math.random() * c.pos.length)];
+          const pnr = this._hrtf(p0[0] + rnd(-3, 3), p0[1] + rnd(-1, 1), p0[2] + rnd(-3, 3), c.ref ?? 8, c.rolloff ?? 0.7);
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.playbackRate.value = rnd(0.96, 1.04);
+          const f1 = ctx.createBiquadFilter(); f1.type = 'highpass'; f1.frequency.value = c.hp ?? 120;
+          const f2 = ctx.createBiquadFilter(); f2.type = 'lowpass'; f2.frequency.value = c.lp ?? 12000;
+          const g = ctx.createGain(); g.gain.value = (c.gain ?? 0.2) * rnd(0.7, 1.0);
+          src.connect(f1); f1.connect(f2); f2.connect(g); g.connect(pnr); pnr.connect(out);
+          sc.voices.push(src);
+          src.onended = () => {
+            const i = sc.voices.indexOf(src);
+            if (i >= 0) sc.voices.splice(i, 1);
+            try { pnr.disconnect(); } catch (_) {}
+          };
+          src.start(ctx.currentTime + 0.02, Math.min(seg[0], Math.max(0, buf.duration - 0.1)), seg[1]);
+          sc.lastCall = { sprite: c.sprite, at: ctx.currentTime, pos: p0 };
+        }
+        if (reschedule) later(rnd(every[0], every[1]) * 1000, () => fire(true));
+      };
+      sc.calls.push(fire);
+      later(rnd(c.first?.[0] ?? 8, c.first?.[1] ?? 20) * 1000, () => fire(true));
+    };
+
     const surf = (pos, phase) => {
       const body = addBed(pink, { lp: 500, hp: 60, gain: 0.0, pos });
       const hiss = addBed(makeNoiseBuffer(ctx, 5, 'white'), { lp: 9000, hp: 2500, gain: 0.0, pos });
@@ -522,6 +621,19 @@ export class SpatialAudioEngine {
         });
         break;
       }
+      case 'night': {
+        // Moonlit lake deck: crickets and frogs along the shore (recorded night garden), three decorrelated
+        // instances left, right and to the side of the deck; the cabin behind stays quiet.
+        recorded('night', [
+          { pos: [-9, -1.2, -10], gain: 0.6, hp: 200, ref: 4, rolloff: 0.8 },
+          { pos: [10, -1.2, -8], gain: 0.56, hp: 200, ref: 4, rolloff: 0.8, rate: 0.97 },
+          { pos: [12, 0.5, 4], gain: 0.36, hp: 200, ref: 4, rolloff: 0.8, rate: 1.03 },
+        ], () => {
+          const chirps = addBed(pink, { bp: 4600, q: 6, gain: 0.05, pos: [0, 0, -9] });
+          wander(chirps, { gMin: 0.02, gMax: 0.06, fMin: 4200, fMax: 5000, every: [300, 900] });
+        });
+        break;
+      }
       case 'cinema': {
         addBed(brown, { lp: 110, gain: 0.025 });
         addBed(pink, { hp: 180, lp: 2600, gain: 0.006, pos: [-1.4, 1.8, -1.0] });
@@ -531,8 +643,17 @@ export class SpatialAudioEngine {
       default:
         break;
     }
+    (ONE_SHOTS_BY_ENV[this.envId] || []).forEach(callsFor);
     sc.wants = wants;
     out.gain.setTargetAtTime(1, ctx.currentTime, 0.8);
+  }
+
+  /** Lab/debug: play call `i` of the current scene now (does not change its schedule). */
+  debugFireCall(i = 0) {
+    const fire = this._scene?.calls?.[i];
+    if (typeof fire !== 'function') return false;
+    fire(false);
+    return true;
   }
 
   _ensureClipRouting() {
@@ -571,7 +692,15 @@ export class SpatialAudioEngine {
    * Per-frame update. headPos [x,y,z] metres and headQuat [x,y,z,w] in the same world frame as windowPos.
    * clipAudible: the clip is playing with sound. useClipRouting: Web media path (not the native player).
    */
-  update({ headPos = null, headQuat = null, windowPos = null, clipAudible = false, useClipRouting = false } = {}) {
+  update({
+    headPos = null,
+    headQuat = null,
+    windowPos = null,
+    clipAudible = false,
+    useClipRouting = false,
+    clipTimeSec = 0,
+    dialogueDucking = null,
+  } = {}) {
     if (!this.ctx || this.ctx.state !== 'running') return;
     const L = this.ctx.listener;
     const t = this.ctx.currentTime;
@@ -604,9 +733,12 @@ export class SpatialAudioEngine {
     if (useClipRouting && clipAudible && this.enabled) this._ensureClipRouting();
     if (this._clip && !this._clip.failed && windowPos) setPannerPosition(this._clip.panner, windowPos[0], windowPos[1], windowPos[2], this.ctx);
     const duck = Boolean(clipAudible);
-    if (duck !== this._ducked && this._ambBus) {
+    const targetDuckGain = sampleDialogueDuckingGain(dialogueDucking, clipTimeSec, duck);
+    if ((duck !== this._ducked || Math.abs(targetDuckGain - this._duckGain) >= 0.018) && this._ambBus) {
+      const tau = targetDuckGain < this._duckGain ? 0.14 : 0.45;
       this._ducked = duck;
-      this._ambBus.gain.setTargetAtTime(duck ? 0.35 : 1, t, 0.4);
+      this._duckGain = targetDuckGain;
+      this._ambBus.gain.setTargetAtTime(targetDuckGain, t, tau);
     }
   }
 
@@ -619,10 +751,13 @@ export class SpatialAudioEngine {
       voices: this._scene ? this._scene.voices.length : 0,
       recorded: Object.keys(this._samples),
       sceneWants: this._scene?.wants || [],
+      calls: (ONE_SHOTS_BY_ENV[this.envId] || []).map((c) => c.sprite),
+      lastCall: this._scene?.lastCall || null,
       clipRouted: Boolean(this._clip && !this._clip.failed),
       clipRoutingFailed: Boolean(this._clip?.failed),
       lowPower: this.lowPower,
       ducked: this._ducked,
+      duckGain: this._duckGain,
       reverb: this._reverb || null,
       listener: this._listenerState,
       window: this._lastWindow,

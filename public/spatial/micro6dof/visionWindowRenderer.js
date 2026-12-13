@@ -2133,7 +2133,7 @@ export class VisionWindowRenderer {
     this.recenterMesh.renderOrder = 34;
     this.overlayScene.add(this.recenterMesh);
 
-    // Soft grounded radial contact shadow disc under subject when videoBgRemoved === true (Point 6)
+    // Directional contact + cast penumbra floor shadow under subject when videoBgRemoved === true (Items 2 & 14)
     this.videoSubjectShadowGeom = new THREE.PlaneGeometry(1, 1);
     this.videoSubjectShadowGeom.rotateX(-Math.PI * 0.5);
     this.videoSubjectShadowMat = new THREE.ShaderMaterial({
@@ -2150,17 +2150,44 @@ export class VisionWindowRenderer {
         precision highp float;
         in vec2 vUv;
         uniform float uStrength;
+        uniform vec2 uShadowCastVec;
+        uniform float uShadowScale;
         out vec4 outColor;
         void main() {
-          vec2 d = (vUv - vec2(0.5)) * 2.0;
-          float r2 = dot(d, d);
+          // PlaneGeometry(1,1) rotated -PI/2 around X: p.x = +worldX, p.y = +worldZ
+          vec2 p = vec2((vUv.x - 0.5) * 2.0, (0.5 - vUv.y) * 2.0);
+          float r2 = dot(p, p);
           if (r2 >= 1.0) discard;
-          float a = uStrength * exp(-r2 * 2.85) * (1.0 - smoothstep(0.52, 1.0, r2));
+          vec2 fL = (p - vec2(-0.14, 0.0)) / vec2(0.18, 0.14);
+          vec2 fR = (p - vec2( 0.14, 0.0)) / vec2(0.18, 0.14);
+          vec2 fC = p / vec2(0.34, 0.22);
+          float contactAo = clamp(
+            0.78 * max(exp(-dot(fL, fL) * 2.15), exp(-dot(fR, fR) * 2.15)) + 0.34 * exp(-dot(fC, fC) * 2.2),
+            0.0,
+            1.0
+          );
+          float castLen = length(uShadowCastVec);
+          vec2 castDir = castLen > 1e-3 ? (uShadowCastVec / castLen) : vec2(0.0, 1.0);
+          vec2 castPerp = vec2(-castDir.y, castDir.x);
+          float along = dot(p, castDir);
+          float across = dot(p, castPerp);
+          float reach = clamp(0.24 + castLen * 1.12, 0.24, 0.92);
+          float tCast = clamp(along / max(reach, 0.1), 0.0, 1.0);
+          float halfWid = mix(0.22, 0.44, tCast);
+          float latTerm = across / max(halfWid, 0.08);
+          float longMask = smoothstep(-0.16, 0.06, along) * (1.0 - smoothstep(reach * 0.42, reach, along));
+          float castPenumbra = exp(-latTerm * latTerm * 1.85) * longMask * mix(0.38, 0.74, clamp(castLen * 1.8, 0.0, 1.0));
+          float borderFade = 1.0 - smoothstep(0.68, 1.0, r2);
+          float a = uStrength * clamp(uShadowScale, 0.12, 1.0) * clamp(max(contactAo * 0.92, castPenumbra), 0.0, 1.0) * borderFade;
           if (a < 0.004) discard;
           outColor = vec4(0.02, 0.02, 0.03, a);
         }
       `,
-      uniforms: { uStrength: { value: 0.38 } },
+      uniforms: {
+        uStrength: { value: 0.38 },
+        uShadowCastVec: { value: new THREE.Vector2(0.0, 0.24) },
+        uShadowScale: { value: 1.0 },
+      },
       transparent: true,
       depthTest: true,
       depthWrite: false,
@@ -2885,10 +2912,35 @@ export class VisionWindowRenderer {
       for (let i = 0; i < mats.length; i++) applyMat(mats[i]);
     }
     if (this.ldiMesh.l1SolidMat) applyMat(this.ldiMesh.l1SolidMat);
+    const rimDir = smart?.rimLightDir2D || [0.0, 1.0];
+    const rimCol = smart?.rimLightColor || [1.0, 0.98, 0.94];
+    const rimStr = (!this.captureMode && !this.immersiveTheater && this._videoBgRemoved)
+      ? (Number.isFinite(smart?.rimStrength) ? smart.rimStrength : 0.28)
+      : 0.0;
+    if (typeof this.ldiMesh.setSubjectRimLight === 'function') {
+      this.ldiMesh.setSubjectRimLight(rimDir[0], rimDir[1], rimStr, rimCol);
+    }
+    const castVec = smart?.shadowCastVec || [0.0, 0.24];
+    const shScale = Number.isFinite(smart?.shadowScale) ? smart.shadowScale : 1.0;
+    if (this.videoSubjectShadowMat?.uniforms) {
+      this.videoSubjectShadowMat.uniforms.uShadowCastVec?.value?.set?.(castVec[0], castVec[1]);
+      if (this.videoSubjectShadowMat.uniforms.uShadowScale) {
+        this.videoSubjectShadowMat.uniforms.uShadowScale.value = shScale;
+      }
+    }
+    if (this.bulletTime && typeof this.bulletTime.setDirectionalLightAndShadow === 'function') {
+      this.bulletTime.setDirectionalLightAndShadow({
+        shadowCastVec: castVec,
+        shadowScale: shScale,
+        rimLightDir2D: rimDir,
+        rimStrength: !this.captureMode ? (isDaylight ? 0.32 : 0.18) : 0.0,
+        rimLightColor: rimCol,
+      });
+    }
   }
 
   _syncHdrLightingHarmony({ scRgbOutput = false, nowMs = 0 } = {}) {
-    if (!this.captureMode) {
+    if (!this.captureMode && !isMobilePerfTier(this.deviceTier)) {
       this._updateLiveVideoLightProbe(nowMs);
     }
     const hdrActive = Boolean(!this.captureMode && (this._hdrRenderMode || 0) > 0);
@@ -3342,9 +3394,13 @@ export class VisionWindowRenderer {
       referenceDistM: effImmersive ? immRefDistM : refDistForLock,
     });
     m.framingKind = framingKindResolved;
+    m.shotType = smartMatch?.shotType || null;
     this.winMetrics = m;
-    const isBustOrCloseupVideo = framingKindResolved === 'portrait_closeup'
-      || (framingKindResolved !== 'full_body' && m.aspect >= 1.15);
+    const isBustOrCloseupVideo = typeof smartMatch?.bustBottomFade === 'boolean'
+      ? smartMatch.bustBottomFade
+      : (framingKindResolved === 'portrait_closeup'
+          || framingKindResolved === 'medium_body'
+          || (framingKindResolved !== 'full_body' && m.aspect >= 1.15));
     this._bustBottomFade = Boolean(this._videoBgRemoved && isBustOrCloseupVideo);
     if (this.ldiMesh && typeof this.ldiMesh.setBustBottomFade === 'function') {
       this.ldiMesh.setBustBottomFade(this._bustBottomFade);
@@ -4640,12 +4696,19 @@ export class VisionWindowRenderer {
     const bgRemoved = Boolean(this._videoBgRemoved);
     const showCasing = !bgRemoved && Boolean(this.vrCalib.boxFrame) && effImmersiveFade < 0.25 && this.spatialEnv.envId !== 'vision_void';
 
-    // Cross-fade schedule between spatial video portal (fade 0..0.5) and Bullet-Time 3DGS (fade 0.5..1.0)
-    const bulletFade = this.bulletTime.fade;
+    // Overlapping C2 cross-fade in Mono (simultaneous video -> 3DGS dissolve, zero empty-room dip!)
+    // and split-phase fast fade in SBS (avoids double stereo LDI3 + stereo 3DGS pass on mobile VR boxes).
+    const bulletFade = Math.max(0.0, Math.min(1.0, Number(this.bulletTime.fade) || 0.0));
+    const isSbsEye = Boolean(eyeOpt?.isSbs);
+    const smoothBf = bulletFade * bulletFade * (3.0 - 2.0 * bulletFade);
     const portalOpacity = (!this.ldiMesh)
       ? 0.0
-      : (bulletFade <= 0.5 ? Math.max(0.0, 1.0 - bulletFade * 2.0) : 0.0);
-    const bulletOpacity = bulletFade > 0.5 ? Math.min(1.0, (bulletFade - 0.5) * 2.0) : 0.0;
+      : (isSbsEye
+        ? (bulletFade <= 0.5 ? Math.max(0.0, 1.0 - bulletFade * 2.0) : 0.0)
+        : ((this.bulletTime.ready || !this.bulletTime.active) ? Math.max(0.0, 1.0 - smoothBf) : 1.0));
+    const bulletOpacity = isSbsEye
+      ? (bulletFade > 0.5 ? Math.min(1.0, (bulletFade - 0.5) * 2.0) : 0.0)
+      : (this.bulletTime.ready ? smoothBf : 0.0);
     const showPortalWindow = portalOpacity > 0.01;
     const drawBullet3dgs = bulletOpacity > 0.01 && this.bulletTime.ready;
 
@@ -4786,10 +4849,10 @@ export class VisionWindowRenderer {
       this.videoSubjectShadowMesh.visible = showSubShadow;
       if (showSubShadow) {
         const floorY = Number.isFinite(this._activeEnvFloorY) ? this._activeEnvFloorY : -1.35;
-        const shW = Math.max(0.42, (m ? m.widthM : 1.0) * 0.56);
+        const shW = Math.max(0.68, (m ? m.widthM : 1.0) * 0.92);
         this.videoSubjectShadowMesh.position.set(this._winCenterWScratch.x, floorY + 0.006, this._winCenterWScratch.z);
-        this.videoSubjectShadowMesh.scale.set(shW, 1, shW * 0.78);
-        this.videoSubjectShadowMat.uniforms.uStrength.value = 0.38 * portalOpacity;
+        this.videoSubjectShadowMesh.scale.set(shW, 1, shW);
+        this.videoSubjectShadowMat.uniforms.uStrength.value = 0.40 * portalOpacity;
       }
     }
 
@@ -4999,7 +5062,8 @@ export class VisionWindowRenderer {
 
       r.render(this.portalInteriorScene, this.worldCamera);
       }
-    } else if (drawBullet3dgs) {
+    }
+    if (drawBullet3dgs) {
       // Bullet-Time High-Quality 3DGS Pass: subject stands directly in the 3D spatial environment
       // with full hardware depth testing and locked 1.0 opacity (never bake transient fade alpha into accumulator!)
       if (this.bulletTime._activeMesh && this.bulletTime._activeMesh.opacity !== 1.0) {
@@ -5443,6 +5507,14 @@ export class VisionWindowRenderer {
     return this.bulletTime.prewarmMoment(moment, opts);
   }
 
+  isBulletMomentPrewarmed(moment, opts = {}) {
+    return Boolean(this.bulletTime?.isMomentPrewarmed?.(
+      moment,
+      opts.placementMode || 'full',
+      opts.urlResolver || null
+    ));
+  }
+
   exitBulletTime(immediate = false) {
     this.bulletTime.exit();
     if (immediate) {
@@ -5533,7 +5605,7 @@ export class VisionWindowRenderer {
       this.bulletTime.tick(dtSec, this.humanWinMetrics || this.winMetrics, this.spatialEnv.envId);
     }
 
-    if (uploadTex && this.texture) {
+    if (uploadTex && this.texture && (this.captureMode || this.video?.paused || !this.texture._requestVideoFrameCallbackId)) {
       this.texture.needsUpdate = true;
     }
     if (this._hdrEdrActive && !this._nativeHdrMetalActive && this.ldiMesh && this.video && this.video.readyState >= 2) {
@@ -6009,6 +6081,7 @@ export class VisionWindowRenderer {
       this.backPanelThinMesh.visible = false;
       this.portalRimMesh.visible = false;
       this.chromeBarMesh.visible = false;
+      if (this.videoSubjectShadowMesh) this.videoSubjectShadowMesh.visible = false;
       if (this.spatialEnv?._floorMat?.uniforms?.uGlowStrength) {
         this.spatialEnv._floorMat.uniforms.uGlowStrength.value = 0.0;
       }
@@ -6088,6 +6161,7 @@ export class VisionWindowRenderer {
       this.backPanelThinMesh.visible = false;
       this.portalRimMesh.visible = false;
       this.chromeBarMesh.visible = false;
+      if (this.videoSubjectShadowMesh) this.videoSubjectShadowMesh.visible = false;
       if (this.spatialEnv?._floorMat?.uniforms?.uGlowStrength) {
         this.spatialEnv._floorMat.uniforms.uGlowStrength.value = 0.0;
       }

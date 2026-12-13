@@ -4,6 +4,7 @@
   "rooms": [
     {
       "id": "cozy_pink_bedroom",
+      "version": "20261213-v2341",
       "label": "温馨粉调卧室",
       "shortLabel": "粉色卧室",
       "erp": "cozy_pink_bedroom_erp.jpg",
@@ -15,19 +16,19 @@
       "props": [],
       "meshes": [
         {
-          "id": "pink_king_bed",
-          "mesh": "meshes/pink_king_bed.sm3d",
-          "texture": "meshes/pink_king_bed_albedo.jpg",
-          "normal": "meshes/pink_king_bed_normal.jpg",
-          "orm": "meshes/pink_king_bed_orm.jpg",
+          "id": "pink_single_daybed",
+          "mesh": "meshes/pink_single_daybed.sm3d",
+          "texture": "meshes/pink_single_daybed_albedo.jpg",
+          "normal": "meshes/pink_single_daybed_normal.jpg",
+          "orm": "meshes/pink_single_daybed_orm.jpg",
           "pos": [
-            1.02,
+            1.18,
             -1.35,
-            -0.45
+            -0.36
           ],
-          "yawDeg": -90,
-          "scale": 0.58,
-          "shadowRadiusM": 0.84
+          "yawDeg": -8,
+          "scale": 1.0,
+          "shadowRadiusM": 0.86
         },
         {
           "id": "oak_nightstand_lamp",
@@ -36,13 +37,13 @@
           "normal": "meshes/oak_nightstand_lamp_normal.jpg",
           "orm": "meshes/oak_nightstand_lamp_orm.jpg",
           "pos": [
-            1.155,
+            0.96,
             -1.35,
-            -1.488
+            -1.88
           ],
-          "yawDeg": -52,
-          "scale": 0.78,
-          "shadowRadiusM": 0.26
+          "yawDeg": -28,
+          "scale": 0.9,
+          "shadowRadiusM": 0.3
         },
         {
           "id": "blush_armchair",
@@ -51,13 +52,13 @@
           "normal": "meshes/blush_armchair_normal.jpg",
           "orm": "meshes/blush_armchair_orm.jpg",
           "pos": [
-            -1.24,
+            -1.32,
             -1.35,
-            -0.72
+            -0.48
           ],
           "yawDeg": 55,
-          "scale": 0.8,
-          "shadowRadiusM": 0.34
+          "scale": 0.98,
+          "shadowRadiusM": 0.42
         },
         {
           "id": "fiddle_plant_basket",
@@ -66,28 +67,13 @@
           "normal": "meshes/fiddle_plant_basket_normal.jpg",
           "orm": "meshes/fiddle_plant_basket_orm.jpg",
           "pos": [
-            -0.993,
+            -1.02,
             -1.35,
-            -1.545
+            -1.78
           ],
           "yawDeg": 32,
-          "scale": 0.76,
-          "shadowRadiusM": 0.22
-        },
-        {
-          "id": "boucle_bed_bench",
-          "mesh": "meshes/boucle_bed_bench.sm3d",
-          "texture": "meshes/boucle_bed_bench_albedo.jpg",
-          "normal": "meshes/boucle_bed_bench_normal.jpg",
-          "orm": "meshes/boucle_bed_bench_orm.jpg",
-          "pos": [
-            0.02,
-            -1.35,
-            -1.86
-          ],
-          "yawDeg": 0,
-          "scale": 0.78,
-          "shadowRadiusM": 0.47
+          "scale": 0.92,
+          "shadowRadiusM": 0.32
         }
       ],
       "roomMetrics": {
@@ -123,7 +109,54 @@
         "meanLumaLin": 0.4291,
         "contrast": 2.761,
         "saturation": 0.1608,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.50354,
+            0.41634,
+            0.33739
+          ],
+          [
+            0.00628,
+            0.01382,
+            0.01619
+          ],
+          [
+            -0.07783,
+            -0.1199,
+            -0.14032
+          ],
+          [
+            -0.02538,
+            -0.0236,
+            -0.01868
+          ],
+          [
+            0.01339,
+            0.01313,
+            0.01089
+          ],
+          [
+            0.00573,
+            0.00766,
+            0.00659
+          ],
+          [
+            0.00203,
+            0.00155,
+            0.00095
+          ],
+          [
+            0.00503,
+            0.00382,
+            0.00236
+          ],
+          [
+            0.00505,
+            0.00168,
+            0.00029
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -280,7 +313,54 @@
         "meanLumaLin": 0.384,
         "contrast": 4.072,
         "saturation": 0.1961,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.43819,
+            0.37549,
+            0.30721
+          ],
+          [
+            -0.02195,
+            -0.0258,
+            -0.02471
+          ],
+          [
+            -0.05734,
+            -0.08913,
+            -0.10952
+          ],
+          [
+            -0.00098,
+            -0.00278,
+            -0.00348
+          ],
+          [
+            0.01372,
+            0.01069,
+            0.00645
+          ],
+          [
+            0.01543,
+            0.01122,
+            0.004
+          ],
+          [
+            0.00554,
+            0.01386,
+            0.01991
+          ],
+          [
+            -0.00601,
+            -0.00659,
+            -0.00659
+          ],
+          [
+            -0.01376,
+            -0.00885,
+            -0.00692
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -381,7 +461,54 @@
         "meanLumaLin": 0.2349,
         "contrast": 4.308,
         "saturation": 0.3765,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.19092,
+            0.24479,
+            0.26658
+          ],
+          [
+            0.02365,
+            0.0853,
+            0.23686
+          ],
+          [
+            0.00785,
+            0.00118,
+            -0.00362
+          ],
+          [
+            0.0017,
+            -0.00306,
+            -0.00565
+          ],
+          [
+            -0.04649,
+            -0.04706,
+            -0.03602
+          ],
+          [
+            -0.03465,
+            -0.03358,
+            -0.02689
+          ],
+          [
+            0.00258,
+            0.00329,
+            0.00145
+          ],
+          [
+            0.02591,
+            0.02205,
+            0.01352
+          ],
+          [
+            -2e-05,
+            -0.00657,
+            -0.02754
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -438,7 +565,54 @@
         "meanLumaLin": 0.2445,
         "contrast": 12.0,
         "saturation": 0.3451,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.21775,
+            0.24256,
+            0.34362
+          ],
+          [
+            0.11347,
+            0.16698,
+            0.32204
+          ],
+          [
+            -0.04229,
+            -0.04074,
+            -0.02443
+          ],
+          [
+            0.06369,
+            0.03752,
+            -0.01434
+          ],
+          [
+            0.0536,
+            0.04124,
+            0.00411
+          ],
+          [
+            -0.04877,
+            -0.0329,
+            -0.00896
+          ],
+          [
+            -0.00118,
+            -0.00042,
+            -0.00348
+          ],
+          [
+            -0.02887,
+            -0.02495,
+            -0.01586
+          ],
+          [
+            0.01387,
+            0.01372,
+            -0.00415
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -452,6 +626,7 @@
     },
     {
       "id": "cl_alpine_deck",
+      "version": "20261213-v2341",
       "label": "雪山木平台（照片级）",
       "shortLabel": "雪山平台",
       "erp": "cl_alpine_deck_erp.jpg",
@@ -484,9 +659,9 @@
           "normal": "meshes/deck_side_table_lantern_normal.jpg",
           "orm": "meshes/deck_side_table_lantern_orm.jpg",
           "pos": [
-            -0.4,
+            -0.78,
             -1.35,
-            -1.32
+            -1.52
           ],
           "yawDeg": 18,
           "scale": 0.78,
@@ -514,9 +689,9 @@
           "normal": "meshes/fiddle_plant_basket_normal.jpg",
           "orm": "meshes/fiddle_plant_basket_orm.jpg",
           "pos": [
-            2.02,
+            2.16,
             -1.35,
-            0.7
+            0.88
           ],
           "yawDeg": -35,
           "scale": 1.0,
@@ -556,7 +731,54 @@
         "meanLumaLin": 0.2772,
         "contrast": 8.451,
         "saturation": 0.3098,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.25178,
+            0.27837,
+            0.34092
+          ],
+          [
+            -0.11411,
+            -0.01663,
+            0.12238
+          ],
+          [
+            -0.01307,
+            -0.07252,
+            -0.12157
+          ],
+          [
+            0.02899,
+            0.03663,
+            0.04033
+          ],
+          [
+            0.02792,
+            0.02915,
+            0.02694
+          ],
+          [
+            -0.04114,
+            -0.05121,
+            -0.07898
+          ],
+          [
+            -0.00814,
+            -0.01468,
+            -0.02381
+          ],
+          [
+            -0.0137,
+            -0.01216,
+            -0.00972
+          ],
+          [
+            -0.01206,
+            -0.00621,
+            -0.00942
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -656,7 +878,54 @@
         "meanLumaLin": 0.0316,
         "contrast": 2.984,
         "saturation": 0.3333,
-        "daylight": false
+        "daylight": false,
+        "sh9": [
+          [
+            0.04671,
+            0.02852,
+            0.0185
+          ],
+          [
+            0.00894,
+            0.00443,
+            0.00132
+          ],
+          [
+            0.01092,
+            0.00446,
+            0.00177
+          ],
+          [
+            0.00025,
+            0.00013,
+            7e-05
+          ],
+          [
+            -0.00046,
+            -0.00033,
+            -0.00025
+          ],
+          [
+            0.00801,
+            0.0042,
+            0.00218
+          ],
+          [
+            -0.00243,
+            -0.00178,
+            -0.00138
+          ],
+          [
+            -0.0001,
+            -9e-05,
+            -7e-05
+          ],
+          [
+            0.00069,
+            -0.00093,
+            -0.00142
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -742,7 +1011,7 @@
           "normal": "meshes/lounge_walnut_coffee_table_normal.jpg",
           "orm": "meshes/lounge_walnut_coffee_table_orm.jpg",
           "pos": [
-            -0.78,
+            -0.85,
             -1.35,
             -0.3
           ],
@@ -814,7 +1083,54 @@
         "meanLumaLin": 0.3339,
         "contrast": 4.697,
         "saturation": 0.2745,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.42341,
+            0.31866,
+            0.22289
+          ],
+          [
+            0.00643,
+            0.00731,
+            0.00391
+          ],
+          [
+            -0.05431,
+            -0.0701,
+            -0.06688
+          ],
+          [
+            -0.09168,
+            -0.07019,
+            -0.0461
+          ],
+          [
+            0.00967,
+            0.00325,
+            -0.00194
+          ],
+          [
+            0.02343,
+            0.02761,
+            0.02497
+          ],
+          [
+            -0.00052,
+            0.00454,
+            0.00647
+          ],
+          [
+            -0.07094,
+            -0.05484,
+            -0.0362
+          ],
+          [
+            -0.01498,
+            -0.00942,
+            -0.00582
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -932,7 +1248,54 @@
         "meanLumaLin": 0.2158,
         "contrast": 11.846,
         "saturation": 0.2863,
-        "daylight": true
+        "daylight": true,
+        "sh9": [
+          [
+            0.26056,
+            0.20933,
+            0.1474
+          ],
+          [
+            -0.01246,
+            -0.00349,
+            -0.0087
+          ],
+          [
+            -0.05058,
+            -0.09548,
+            -0.07519
+          ],
+          [
+            -0.00227,
+            -0.00157,
+            -0.00198
+          ],
+          [
+            0.00351,
+            0.00256,
+            0.00125
+          ],
+          [
+            0.03156,
+            0.025,
+            0.02089
+          ],
+          [
+            0.0032,
+            0.01098,
+            0.00738
+          ],
+          [
+            -0.00258,
+            -0.00192,
+            -0.00026
+          ],
+          [
+            -0.04284,
+            -0.03547,
+            -0.02981
+          ]
+        ]
       },
       "defaultPlacement": {
         "preset": "upright",
@@ -995,6 +1358,164 @@
         "#7c2d12"
       ],
       "outsideInf": 1
+    },
+    {
+      "id": "cl_night_lake_deck",
+      "version": "20261213-v2341",
+      "label": "月夜湖畔（照片级）",
+      "shortLabel": "月夜湖畔",
+      "erp": "cl_night_lake_deck_erp.jpg",
+      "depth": "cl_night_lake_deck_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "night_lounge_chair_l",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            -1.3,
+            -1.35,
+            -0.6
+          ],
+          "yawDeg": 152,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        },
+        {
+          "id": "night_side_table_lantern",
+          "mesh": "meshes/deck_side_table_lantern.sm3d",
+          "texture": "meshes/deck_side_table_lantern_albedo.jpg",
+          "normal": "meshes/deck_side_table_lantern_normal.jpg",
+          "orm": "meshes/deck_side_table_lantern_orm.jpg",
+          "pos": [
+            -0.78,
+            -1.35,
+            -1.56
+          ],
+          "yawDeg": 18,
+          "scale": 0.78,
+          "shadowRadiusM": 0.3
+        },
+        {
+          "id": "night_lounge_chair_r",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            1.3,
+            -1.35,
+            -0.35
+          ],
+          "yawDeg": 206,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 3.5,
+        "roomHeightM": 4.85,
+        "frontWallDistM": 29.925,
+        "leftWallDistM": 5.177,
+        "rightWallDistM": 19.481,
+        "backWallDistM": 3.76,
+        "minWallDistM": 1.824,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 1.003,
+        "isOutdoor": true
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.1268,
+          0.9144,
+          0.9588
+        ],
+        "keyRgb": [
+          1.1258,
+          0.9343,
+          0.9398
+        ],
+        "keyDir": [
+          -0.588,
+          0.505,
+          -0.632
+        ],
+        "colorTempK": 5881,
+        "meanLumaLin": 0.0577,
+        "contrast": 5.457,
+        "saturation": 0.4588,
+        "daylight": false,
+        "sh9": [
+          [
+            0.06758,
+            0.05484,
+            0.0575
+          ],
+          [
+            -0.02894,
+            -0.00563,
+            0.01724
+          ],
+          [
+            0.01675,
+            -0.01688,
+            -0.03988
+          ],
+          [
+            -0.0288,
+            -0.0075,
+            0.00498
+          ],
+          [
+            0.007,
+            0.00762,
+            0.00989
+          ],
+          [
+            -0.00929,
+            -0.01085,
+            -0.01565
+          ],
+          [
+            0.00484,
+            0.00514,
+            0.00573
+          ],
+          [
+            -0.01788,
+            -0.00484,
+            0.00107
+          ],
+          [
+            0.00061,
+            -0.00147,
+            -0.00351
+          ]
+        ]
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "enLabel": "Moonlit lake deck",
+      "swatches": [
+        "#93c5fd",
+        "#1e293b",
+        "#0b1120"
+      ],
+      "alive": "cl_night_lake_deck_alive.png"
     }
   ]
 }

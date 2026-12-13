@@ -38,6 +38,12 @@ import { VrRemoteInput } from './vrRemoteInput.js';
 import { MonoToast } from './monoToast.js';
 import { SpatialAudioEngine } from './spatialAudio.js';
 import { initUpdaterAtBoot } from '../v2/appUpdater.js';
+import {
+  RealRoomScannerController,
+  ROOM_SCAN_SECTOR_COUNT,
+  ROOM_SCAN_MIN_SECTORS,
+  synthesizeTestRoomSweepFrames,
+} from './roomScanner.js';
 
 const SERVER_STORAGE_KEY = 'micro6dof_server_url';
 const SERVER_TOKEN_STORAGE_KEY = 'micro6dof_server_token';
@@ -1411,6 +1417,271 @@ updateTheaterDimButtonHud();
 vrBoxUi.onToast = (text, ms) => {
   if (!captureMode && state.viewMode !== 'sbs') monoToast.show(text, ms);
 };
+
+// Consumer Stratified UI: developer telemetry strip (#pose-readout, #pose-source-badge, #fps-readout)
+// stays hidden by default unless toggled on in Advanced drawer or requested via ?debug=1 / ?telemetry=1.
+const DEV_TELEMETRY_STORAGE_KEY = 'micro6dof_dev_telemetry_v1';
+const devTelemetryStrip = document.getElementById('dev-telemetry-strip');
+const btnDevTelemetry = document.getElementById('btn-dev-telemetry');
+let devTelemetryVisible = (() => {
+  if (qs.get('debug') === '1' || qs.get('telemetry') === '1') return true;
+  try { return localStorage.getItem(DEV_TELEMETRY_STORAGE_KEY) === '1'; } catch (_) { return false; }
+})();
+function setDevTelemetryVisible(visible, { persist = true } = {}) {
+  devTelemetryVisible = Boolean(visible);
+  if (devTelemetryStrip) {
+    devTelemetryStrip.hidden = !devTelemetryVisible || captureMode || state.viewMode === 'sbs';
+  }
+  if (btnDevTelemetry) {
+    btnDevTelemetry.classList.toggle('is-active', devTelemetryVisible);
+    btnDevTelemetry.setAttribute('aria-pressed', devTelemetryVisible ? 'true' : 'false');
+    btnDevTelemetry.textContent = devTelemetryVisible ? '📊 隐藏坐标/帧率调试芯片' : '📊 显示坐标/帧率调试芯片';
+  }
+  if (persist) {
+    try { localStorage.setItem(DEV_TELEMETRY_STORAGE_KEY, devTelemetryVisible ? '1' : '0'); } catch (_) {}
+  }
+  return devTelemetryVisible;
+}
+btnDevTelemetry?.addEventListener('click', () => {
+  setDevTelemetryVisible(!devTelemetryVisible, { persist: true });
+});
+setDevTelemetryVisible(devTelemetryVisible, { persist: false });
+
+// Fast Real-Environment Scan -> Local Static 6DoF Spatial Scene (P1: Local Device Sandbox Only)
+const roomScanModalEl = document.getElementById('room-scan-modal');
+const roomScanPreviewEl = document.getElementById('room-scan-preview');
+const roomScanSectorsEl = document.getElementById('room-scan-sectors');
+const roomScanLockBadgeEl = document.getElementById('room-scan-lock-badge');
+const roomScanProgressTextEl = document.getElementById('room-scan-progress-text');
+const roomScanNameInputEl = document.getElementById('room-scan-name-input');
+const roomScanEyeHeightEl = document.getElementById('room-scan-eye-height');
+const roomScanEyeHeightValEl = document.getElementById('room-scan-eye-height-val');
+const roomScanStatusEl = document.getElementById('room-scan-status');
+const roomScanListEl = document.getElementById('room-scan-list');
+const btnRoomScanStart = document.getElementById('btn-room-scan-start');
+const btnRoomScanFinish = document.getElementById('btn-room-scan-finish');
+const btnRoomScanCancel = document.getElementById('btn-room-scan-cancel');
+
+if (roomScanSectorsEl && roomScanSectorsEl.childElementCount === 0) {
+  for (let i = 0; i < ROOM_SCAN_SECTOR_COUNT; i++) {
+    const dot = document.createElement('span');
+    dot.className = 'room-scan-sector-dot';
+    dot.dataset.sectorIdx = String(i);
+    roomScanSectorsEl.appendChild(dot);
+  }
+}
+
+const roomScanner = new RealRoomScannerController({
+  getPoseSnapshot: () => {
+    const euler = quatToEulerDeg(state.headQuat);
+    return { yawDeg: euler.yawDeg || 0, pitchDeg: euler.pitchDeg || 0, rollDeg: euler.rollDeg || 0 };
+  },
+  getNativeDisplayPlugin: () => window.Capacitor?.Plugins?.SpatialDisplay || null,
+  isLowPowerDevice: () => Boolean(renderer?.deviceTier?.isMobilePerf),
+  onCatalogChanged: () => {
+    syncEnvCatalogUi(getSpatialEnvCatalog());
+    renderScannedRoomsListUi();
+  },
+  onActivateRoom: async (newRoomId) => {
+    renderer?.spatialEnv?.invalidateLocalRoomCache?.(newRoomId);
+    syncEnvCatalogUi(getSpatialEnvCatalog());
+    setEnvironment(newRoomId);
+  },
+});
+
+function updateRoomScanProgressUi() {
+  const st = roomScanner.getScanState();
+  if (roomScanLockBadgeEl) {
+    roomScanLockBadgeEl.textContent = !st.scanning
+      ? 'AE/AWB: 待机'
+      : (st.aeAwbLocked ? 'AE/AWB: 已锁定防色差' : 'AE/AWB: 自动均衡');
+  }
+  if (roomScanProgressTextEl) {
+    roomScanProgressTextEl.textContent = `已覆盖 ${st.coveredSectors} / ${st.totalSectors} 扇区`;
+  }
+  if (roomScanSectorsEl) {
+    const dots = roomScanSectorsEl.children;
+    for (let i = 0; i < dots.length; i++) {
+      dots[i].classList.toggle('is-captured', Boolean(roomScanner.sectorFrames[i]));
+    }
+  }
+  if (btnRoomScanFinish) {
+    btnRoomScanFinish.disabled = st.coveredSectors < ROOM_SCAN_MIN_SECTORS && st.frameCount < ROOM_SCAN_MIN_SECTORS;
+  }
+  if (btnRoomScanCancel) {
+    btnRoomScanCancel.hidden = !st.scanning;
+  }
+  if (btnRoomScanStart) {
+    btnRoomScanStart.textContent = st.scanning ? '🔄 重新环扫' : '📷 开始环扫';
+  }
+  if (roomScanPreviewEl && st.scanning && roomScanner.capturedFrames.length > 0) {
+    const latest = roomScanner.capturedFrames[roomScanner.capturedFrames.length - 1];
+    const ctx = roomScanPreviewEl.getContext('2d');
+    if (ctx && latest?.rgba) {
+      const sec = Math.max(0, Math.min(ROOM_SCAN_SECTOR_COUNT - 1, Math.floor((((latest.yawDeg % 360) + 360) % 360) / (360 / ROOM_SCAN_SECTOR_COUNT))));
+      const slotW = Math.floor(roomScanPreviewEl.width / ROOM_SCAN_SECTOR_COUNT);
+      const tmp = document.createElement('canvas');
+      tmp.width = latest.width;
+      tmp.height = latest.height;
+      const tctx = tmp.getContext('2d');
+      if (tctx) {
+        const id = tctx.createImageData(latest.width, latest.height);
+        id.data.set(latest.rgba);
+        tctx.putImageData(id, 0, 0);
+        ctx.drawImage(tmp, sec * slotW, Math.round(roomScanPreviewEl.height * 0.16), slotW + 2, Math.round(roomScanPreviewEl.height * 0.68));
+      }
+    }
+  }
+}
+
+async function renderScannedRoomsListUi() {
+  if (!roomScanListEl) return;
+  const rooms = await roomScanner.listRooms();
+  roomScanListEl.innerHTML = '';
+  if (rooms.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'modal-status';
+    empty.textContent = '暂无本地扫描房间。点击上方「开始环扫」5–10 秒即可生成专属真实房间。';
+    roomScanListEl.appendChild(empty);
+    return;
+  }
+  for (const item of rooms) {
+    const row = document.createElement('div');
+    row.className = 'room-scan-item';
+    row.dataset.roomId = item.id;
+
+    const img = document.createElement('img');
+    img.className = 'room-scan-item-thumb';
+    img.alt = item.label;
+    if (item.thumbDataUrl) img.src = item.thumbDataUrl;
+
+    const info = document.createElement('div');
+    info.className = 'room-scan-item-info';
+    const title = document.createElement('div');
+    title.className = 'room-scan-item-title';
+    title.textContent = item.label;
+    const sub = document.createElement('div');
+    sub.className = 'room-scan-item-sub';
+    sub.textContent = `地面 ${Number(item.floorY || -1.35).toFixed(2)}m · 覆盖 ${item.coveredSectors || 12}/12 · 🔒本机沙盒`;
+    info.append(title, sub);
+
+    const actions = document.createElement('div');
+    actions.className = 'room-scan-item-actions';
+
+    const btnUse = document.createElement('button');
+    btnUse.type = 'button';
+    btnUse.className = `pill-btn${state.envId === item.id ? ' is-active' : ''}`;
+    btnUse.textContent = state.envId === item.id ? '使用中' : '进入';
+    btnUse.addEventListener('click', () => {
+      setEnvironment(item.id);
+      renderScannedRoomsListUi();
+    });
+
+    const btnRename = document.createElement('button');
+    btnRename.type = 'button';
+    btnRename.className = 'pill-btn';
+    btnRename.textContent = '改名';
+    btnRename.addEventListener('click', async () => {
+      const nextName = (roomScanNameInputEl?.value || '').trim();
+      const targetName = (nextName && nextName !== item.label)
+        ? nextName
+        : (typeof window.prompt === 'function' ? (window.prompt('重命名本机房间', item.label) || '').trim() : '');
+      if (!targetName) return;
+      await roomScanner.renameRoom(item.id, targetName);
+      renderer?.spatialEnv?.invalidateLocalRoomCache?.(item.id);
+      await renderScannedRoomsListUi();
+    });
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'pill-btn';
+    btnDel.textContent = '删除';
+    btnDel.addEventListener('click', async () => {
+      const wasCurrent = state.envId === item.id;
+      await roomScanner.deleteRoom(item.id);
+      if (wasCurrent) {
+        setEnvironment('cozy_pink_bedroom');
+      }
+      await renderScannedRoomsListUi();
+    });
+
+    actions.append(btnUse, btnRename, btnDel);
+    row.append(img, info, actions);
+    roomScanListEl.appendChild(row);
+  }
+}
+
+function toggleRoomScanModal(open) {
+  if (!roomScanModalEl) return false;
+  const next = open === undefined ? roomScanModalEl.hidden : Boolean(open);
+  if (next) {
+    vrBoxUi.toggleCalibModal(false);
+    vrBoxUi.toggleServerModal(false);
+    if (typeof togglePlacementModal === 'function') togglePlacementModal(false);
+    if (typeof toggleMonoMoreMenu === 'function') toggleMonoMoreMenu(false);
+    roomScanModalEl.hidden = false;
+    updateRoomScanProgressUi();
+    renderScannedRoomsListUi();
+  } else {
+    roomScanner.stopScan().catch(() => {});
+    roomScanModalEl.hidden = true;
+  }
+  return !roomScanModalEl.hidden;
+}
+
+document.getElementById('btn-room-scan')?.addEventListener('click', () => toggleRoomScanModal(true));
+document.getElementById('btn-vts-room-scan')?.addEventListener('click', () => {
+  vrBoxUi.toggleTouchPanel(false);
+  toggleRoomScanModal(true);
+});
+document.getElementById('btn-room-scan-close')?.addEventListener('click', () => toggleRoomScanModal(false));
+roomScanEyeHeightEl?.addEventListener('input', () => {
+  const v = Number(roomScanEyeHeightEl.value) || 1.35;
+  if (roomScanEyeHeightValEl) roomScanEyeHeightValEl.textContent = `${v.toFixed(2)} m`;
+});
+btnRoomScanStart?.addEventListener('click', async () => {
+  if (roomScanStatusEl) roomScanStatusEl.textContent = '正在启动相机并锁定曝光/白平衡，请原地缓慢水平转身一圈（5–10 秒）…';
+  if (roomScanPreviewEl) {
+    const ctx = roomScanPreviewEl.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, roomScanPreviewEl.width, roomScanPreviewEl.height);
+  }
+  try {
+    await roomScanner.startScan({
+      onProgress: (st) => {
+        updateRoomScanProgressUi();
+        if (roomScanStatusEl) {
+          roomScanStatusEl.textContent = st.coveredSectors >= ROOM_SCAN_SECTOR_COUNT
+            ? '已完成 360° 全方向采集！点击「生成并进入房间」即可保存。'
+            : `环扫采集中：已覆盖 ${st.coveredSectors}/${st.totalSectors} 扇区${st.detectedFloorYM ? ` · 已检测地面 ${st.detectedFloorYM.toFixed(2)}m` : ''}`;
+        }
+      },
+    });
+    updateRoomScanProgressUi();
+  } catch (err) {
+    if (roomScanStatusEl) roomScanStatusEl.textContent = `无法启动环扫: ${err?.message || err}`;
+    updateRoomScanProgressUi();
+  }
+});
+btnRoomScanCancel?.addEventListener('click', async () => {
+  await roomScanner.stopScan();
+  if (roomScanStatusEl) roomScanStatusEl.textContent = '已取消当前环扫。';
+  updateRoomScanProgressUi();
+});
+btnRoomScanFinish?.addEventListener('click', async () => {
+  const label = (roomScanNameInputEl?.value || '我的真实房间').trim() || '我的真实房间';
+  const eyeHeightM = Number(roomScanEyeHeightEl?.value) || 1.35;
+  if (roomScanStatusEl) roomScanStatusEl.textContent = '正在球面拼接全景、修补天顶/天底、生成轻量深度与环境光照并写入本机沙盒…';
+  try {
+    const res = await roomScanner.finishAndSaveScan({ label, eyeHeightM, activate: true });
+    updateRoomScanProgressUi();
+    await renderScannedRoomsListUi();
+    if (roomScanStatusEl) {
+      roomScanStatusEl.textContent = `已生成并切换至「${res.label}」（地面 ${res.floorY.toFixed(2)}m · 🔒仅存本机沙盒）`;
+    }
+  } catch (err) {
+    if (roomScanStatusEl) roomScanStatusEl.textContent = `生成失败: ${err?.message || err}`;
+  }
+});
 // Keep screen awake on web VR-box path (native shells hold wake lock natively).
 const screenWakeLock = new ScreenWakeLock();
 function syncScreenWakeLock() {
@@ -1694,6 +1965,9 @@ try {
       else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
     },
   });
+  if (renderer?.deviceTier) {
+    document.body.classList.toggle('is-mobile-perf', Boolean(renderer.deviceTier.isMobilePerf));
+  }
   if (renderer?.spatialEnv && typeof renderer.spatialEnv.setOnCatalogUpdated === 'function') {
     renderer.spatialEnv.setOnCatalogUpdated((catalog) => {
       syncEnvCatalogUi(catalog);
@@ -1797,21 +2071,26 @@ function formatEnvSelectOptionText(entry) {
 }
 
 // Claude branch: photoreal manifest scenes first in the scene list (window select + VR panel), older ones after.
-const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_home_cinema'];
+const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_night_lake_deck', 'cl_home_cinema'];
 function orderEnvCatalog(list) {
   const rank = (id) => { const i = PHOTOREAL_ENV_ORDER.indexOf(id); return i < 0 ? PHOTOREAL_ENV_ORDER.length : i; };
   return list.map((e, i) => ({ e, i })).sort((a, b) => (rank(a.e.id) - rank(b.e.id)) || (a.i - b.i)).map((x) => x.e);
 }
 
+// Retired legacy static/debug scene IDs hidden from default consumer #env-select dropdown
+// (still addressable by explicit ?env= URL param or programmatic setEnvironment for backward test compatibility).
+const RETIRED_UI_SCENE_IDS = new Set(['alpine_terrace', 'sky_lounge', 'vision_mountain', 'calib_room']);
+
 function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
   const list = orderEnvCatalog(Array.isArray(catalog) && catalog.length > 0 ? catalog : getSpatialEnvCatalog());
   state.envCatalog = list;
+  const uiList = list.filter((e) => !RETIRED_UI_SCENE_IDS.has(e.id));
   if (envSelect) {
     const prevSig = Array.from(envSelect.options).map((o) => `${o.value}\t${o.textContent}`).join('\n');
-    const nextSig = list.map((e) => `${e.id}\t${formatEnvSelectOptionText(e)}`).join('\n');
+    const nextSig = uiList.map((e) => `${e.id}\t${formatEnvSelectOptionText(e)}`).join('\n');
     if (prevSig !== nextSig) {
       envSelect.innerHTML = '';
-      for (const entry of list) {
+      for (const entry of uiList) {
         const opt = document.createElement('option');
         opt.value = entry.id;
         opt.textContent = formatEnvSelectOptionText(entry);
@@ -1832,7 +2111,9 @@ function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
     setEnvironment(validEnvId);
     return list;
   }
-  if (envSelect) envSelect.value = state.envId;
+  if (envSelect && uiList.some((e) => e.id === state.envId)) {
+    envSelect.value = state.envId;
+  }
   if (vrBoxUi && vrBoxUi.activePanel === 'envs') {
     vrBoxUi._lastDrawDrawerSig = '';
   }
@@ -1879,7 +2160,7 @@ function getEnvLabel(envId) {
 
 function updatePoseHud(force = false) {
   const now = performance.now();
-  if (!force && now - lastHudTs < 120) return;
+  if (!force && (now - lastHudTs < 120 || document.body.classList.contains('hud-hidden'))) return;
   lastHudTs = now;
 
   const hx = state.headPos[0];
@@ -2179,50 +2460,89 @@ function isNativeFlagship3dgsCapable() {
   return isFlagshipNative3dgsTier(renderer?.deviceTier);
 }
 
-// Warm the 3DGS path in idle time once a clip with bullet-time moments is ready so the first tap feels instant.
+// Warm the 3DGS path in idle time once a clip with bullet-time moments is ready AND continuously
+// prewarm the nearest keyframe as playback progresses so tapping 3DGS transitions without any loading pause!
 // `?bt_prewarm=0` disables it; capture mode never prewarms.
+let _lastPrewarmedBulletKey = '';
+let _lastPrewarmAttemptMs = 0;
+let _bulletDeferredPauseTimer = 0;
+let _bulletSlowLoadNoticeTimer = 0;
+let _bulletTransitionSeq = 0;
+
+function clearBulletTransitionTimers() {
+  if (_bulletDeferredPauseTimer) {
+    clearTimeout(_bulletDeferredPauseTimer);
+    _bulletDeferredPauseTimer = 0;
+  }
+  if (_bulletSlowLoadNoticeTimer) {
+    clearTimeout(_bulletSlowLoadNoticeTimer);
+    _bulletSlowLoadNoticeTimer = 0;
+  }
+}
+
+function prewarmBulletMomentTarget(moment) {
+  if (!renderer || !moment || captureMode || qs.get('bt_prewarm') === '0') return;
+  const mode = state.bulletPlacementMode || 'full';
+  const key = `${state.clipId}:${moment.id}:${mode}`;
+  if (key === _lastPrewarmedBulletKey) return;
+  _lastPrewarmedBulletKey = key;
+
+  if (canUseNativeMetal3dgs()) {
+    // Never load 250MB SparkJS WASM when Native Metal 3DGS EDR will handle Bullet Time!
+    // Instead silently warm iOS ProxyMediaRamCache over 127.0.0.1 if using the native loopback proxy.
+    if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
+      const picked = renderer.bulletTime.pickMomentAsset(moment, mode, {
+        urlResolver: apiUrl,
+        preferNativeHd: isNativeFlagship3dgsCapable(),
+        nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
+      });
+      if (picked?.resolvedUrl) {
+        fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
+      }
+    }
+    return;
+  }
+  if (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) {
+    if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
+      const picked = renderer.bulletTime.pickMomentAsset(moment, mode, {
+        urlResolver: apiUrl,
+        preferNativeHd: isNativeFlagship3dgsCapable(),
+        nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
+      });
+      if (picked?.resolvedUrl) {
+        fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
+      }
+    }
+    return;
+  }
+  renderer.prewarmBulletTime(moment, { placementMode: mode, urlResolver: apiUrl }).catch(() => {});
+}
+
+function maybePrewarmNearestBulletMoment(force = false) {
+  if (!renderer || captureMode || state.bulletActive || qs.get('bt_prewarm') === '0') return;
+  if (getBulletMoments().length === 0) return;
+  const now = performance.now();
+  if (!force && now - _lastPrewarmAttemptMs < 1100) return;
+  _lastPrewarmAttemptMs = now;
+  const curSec = (state.nativePlayerV2Active || state.nativeHdrMetalActive)
+    ? (state.nativeHdrTimeSec || 0)
+    : (video.currentTime || 0);
+  const nearest = pickNearestBulletMoment(curSec);
+  if (nearest) prewarmBulletMomentTarget(nearest);
+}
+
 function scheduleBulletPrewarm() {
   if (!renderer || captureMode || qs.get('bt_prewarm') === '0' || getBulletMoments().length === 0) return;
+  _lastPrewarmedBulletKey = '';
   const clipId = state.clipId;
   const run = () => {
     if (!renderer || state.clipId !== clipId || state.bulletActive) return;
-    const curSec = state.nativeHdrMetalActive ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0);
-    const moment = pickNearestBulletMoment(curSec);
-    if (!moment) return;
-    if (canUseNativeMetal3dgs()) {
-      // Never load 250MB SparkJS WASM when Native Metal 3DGS EDR will handle Bullet Time!
-      // Instead silently warm iOS ProxyMediaRamCache over 127.0.0.1 if using the native loopback proxy.
-      if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
-        const picked = renderer.bulletTime.pickMomentAsset(moment, state.bulletPlacementMode || 'full', {
-          urlResolver: apiUrl,
-          preferNativeHd: isNativeFlagship3dgsCapable(),
-          nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
-        });
-        if (picked?.resolvedUrl) {
-          fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
-        }
-      }
-      return;
-    }
-    if (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) {
-      if (state.usingNativeProxy && renderer.bulletTime?.pickMomentAsset) {
-        const picked = renderer.bulletTime.pickMomentAsset(moment, state.bulletPlacementMode || 'full', {
-          urlResolver: apiUrl,
-          preferNativeHd: isNativeFlagship3dgsCapable(),
-          nativeDeviceTier: state.nativeCapabilities?.deviceTier || null,
-        });
-        if (picked?.resolvedUrl) {
-          fetch(picked.resolvedUrl, { method: 'GET', cache: 'no-store' }).then((r) => r.arrayBuffer()).catch(() => {});
-        }
-      }
-      return;
-    }
-    renderer.prewarmBulletTime(moment, { placementMode: state.bulletPlacementMode || 'full', urlResolver: apiUrl }).catch(() => {});
+    maybePrewarmNearestBulletMoment(true);
   };
   setTimeout(() => {
-    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 3000 });
+    if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 2200 });
     else run();
-  }, 1500);
+  }, 900);
 }
 
 async function enterBulletTime(opts = {}) {
@@ -2236,7 +2556,9 @@ async function enterBulletTime(opts = {}) {
     moment = moments.find((m) => m.id === opts.momentId) || null;
   }
   if (!moment) {
-    const curSec = state.nativeHdrMetalActive ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0);
+    const curSec = (state.nativePlayerV2Active || state.nativeHdrMetalActive)
+      ? (state.nativeHdrTimeSec || 0)
+      : (video.currentTime || 0);
     moment = pickNearestBulletMoment(curSec);
   }
   const hasFullOf = (m) => Boolean(m && (m.native_hd_full_url || m.full_url || m.full_mobile_url));
@@ -2265,8 +2587,17 @@ async function enterBulletTime(opts = {}) {
   const hadReadyModel = Boolean(renderer.getBulletTimeState()?.ready);
   const useNativeV2 = canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false;
   const useNative3dgs = !useNativeV2 && canUseNativeMetal3dgs();
+  const isImmediate = Boolean(opts.immediate);
+  const isPrewarmed = !useNativeV2 && !useNative3dgs && Boolean(
+    renderer.isBulletMomentPrewarmed?.(moment, { placementMode: targetMode, urlResolver: apiUrl })
+  );
+  clearBulletTransitionTimers();
+  const transitionToken = ++_bulletTransitionSeq;
+
   if (!prevActive) {
-    state._wasPlayingBeforeBullet = state.nativeHdrMetalActive ? Boolean(state.nativeHdrPlaying) : !video.paused;
+    state._wasPlayingBeforeBullet = (state.nativePlayerV2Active || state.nativeHdrMetalActive)
+      ? Boolean(state.nativeHdrPlaying)
+      : !video.paused;
     if (state.nativePlayerV2Active) {
       if (useNativeV2) {
         state.nativeHdrPlaying = false;
@@ -2283,7 +2614,12 @@ async function enterBulletTime(opts = {}) {
         await disableNativeHdrMetal({ resumeHtmlVideo: false });
       }
     }
-    if (!video.paused) video.pause();
+    if (isImmediate || useNativeV2 || useNative3dgs) {
+      if (!video.paused) video.pause();
+    } else if (!video.paused && !isPrewarmed) {
+      // Smooth cinematic bullet-time deceleration instead of an abrupt freeze-frame while .spz decodes
+      try { video.playbackRate = Math.max(0.35, (Number(state.playbackRate) || 1.0) * 0.48); } catch (_) {}
+    }
   }
   state.bulletActive = true;
   state.bulletPlacementMode = targetMode;
@@ -2291,10 +2627,22 @@ async function enterBulletTime(opts = {}) {
   setHudHidden(false);
   updateBulletUi();
   if (bulletStatusEl) {
-    bulletStatusEl.textContent = `正在加载 ${moment.label || moment.id} 高画质${useNative3dgs ? ' HDR ' : ' '}3DGS…`;
+    bulletStatusEl.hidden = true;
+    bulletStatusEl.textContent = '';
   }
-  if (state.viewMode === 'sbs' && !captureMode) {
-    vrBoxUi.showToast(`正在加载${useNative3dgs ? ' HDR ' : ' '}3DGS ${moment.label || moment.id}…`, 3200);
+  if (!isPrewarmed && !isImmediate && !captureMode) {
+    // Suppress loading text/toast completely on prewarmed & fast (<340ms) transitions so entry feels effortless!
+    _bulletSlowLoadNoticeTimer = setTimeout(() => {
+      _bulletSlowLoadNoticeTimer = 0;
+      if (transitionToken !== _bulletTransitionSeq || !state.bulletActive) return;
+      if (bulletStatusEl) {
+        bulletStatusEl.hidden = false;
+        bulletStatusEl.textContent = '…';
+      }
+      if (state.viewMode === 'sbs') {
+        vrBoxUi.showToast(`3DGS ${moment.label || moment.id}…`, 1800);
+      }
+    }, 340);
   }
 
   try {
@@ -2338,8 +2686,23 @@ async function enterBulletTime(opts = {}) {
       res = await renderer.enterBulletTime(moment, {
         placementMode: targetMode,
         urlResolver: apiUrl,
-        immediate: Boolean(opts.immediate),
+        immediate: isImmediate,
       });
+    }
+    if (_bulletSlowLoadNoticeTimer) {
+      clearTimeout(_bulletSlowLoadNoticeTimer);
+      _bulletSlowLoadNoticeTimer = 0;
+    }
+    if (!isImmediate && !useNativeV2 && !useNative3dgs && !video.paused) {
+      // Let live video finish overlapping C2 crossfade (~320ms), then pause cleanly and restore user playbackRate
+      _bulletDeferredPauseTimer = setTimeout(() => {
+        _bulletDeferredPauseTimer = 0;
+        if (transitionToken !== _bulletTransitionSeq || !state.bulletActive) return;
+        if (!video.paused) video.pause();
+        applyVideoPlaybackRateToEl();
+      }, 320);
+    } else {
+      applyVideoPlaybackRateToEl();
     }
     state.bulletPlacementMode = res.placementMode || targetMode;
     syncSubjectCloseUpLimit();
@@ -2347,11 +2710,13 @@ async function enterBulletTime(opts = {}) {
     updateAngleGuideHud();
     if (state.viewMode === 'sbs' && !captureMode) {
       const hdrTag = (state.nativeHdr3dgsActive || state.hdrEngineKind === 'webgpu_edr') ? ' · HDR' : '';
-      vrBoxUi.showToast(`已进入 3DGS${hdrTag} · ${state.bulletPlacementMode === 'scene' ? '主体置入' : '背景融入'}`, 2000);
+      vrBoxUi.showToast(`3DGS${hdrTag} · ${state.bulletPlacementMode === 'scene' ? '主体置入' : '背景融入'}`, 1600);
     }
     renderCurrentFrame(false);
     return res;
   } catch (err) {
+    clearBulletTransitionTimers();
+    applyVideoPlaybackRateToEl();
     if (!prevActive || !hadReadyModel) {
       if (state.nativeHdr3dgsActive) {
         await disableNativeHdr3dgs();
@@ -2412,6 +2777,9 @@ async function enterBulletTime(opts = {}) {
 
 function exitBulletTime(immediate = false) {
   if (!renderer) return null;
+  clearBulletTransitionTimers();
+  _bulletTransitionSeq++;
+  applyVideoPlaybackRateToEl();
   const wasActive = state.bulletActive;
   const wasNativeV2 = Boolean(state.nativePlayerV2Active);
   const wasNative3dgs = Boolean(state.nativeHdr3dgsActive);
@@ -3012,6 +3380,7 @@ async function probeNativeCapabilities() {
         if (Number.isFinite(ev.currentTimeSec) && ev.currentTimeSec >= 0) {
           state.nativeHdrTimeSec = ev.currentTimeSec;
           if (renderer?.setCurrentVideoTime) renderer.setCurrentVideoTime(ev.currentTimeSec);
+          maybePrewarmNearestBulletMoment(false);
         }
         const evDuration = Number.isFinite(ev.duration) ? ev.duration : ev.durationSec;
         if (Number.isFinite(evDuration) && evDuration > 0) {
@@ -4558,6 +4927,10 @@ video.addEventListener('seeked', () => {
   applyVideoPlaybackRateToEl();
   state.videoDirty = true;
   if (!video.paused && state._rvfcHandle === null) armRvfc();
+  maybePrewarmNearestBulletMoment(false);
+});
+video.addEventListener('timeupdate', () => {
+  maybePrewarmNearestBulletMoment(false);
 });
 video.addEventListener('pause', () => {
   updatePlayButtonHud();
@@ -4890,7 +5263,7 @@ function setPose(dxM, dyM, dzM, shouldRender = true) {
   if (shouldRender && state.ready) {
     renderCurrentFrame(false);
   }
-  updatePoseHud(true);
+  updatePoseHud(!state._benchActive);
   return {
     dxM: clamped.dxM,
     dyM: clamped.dyM,
@@ -4924,7 +5297,7 @@ function setHeadPose(opts = {}, shouldRender = true) {
   if (shouldRender && state.ready) {
     renderCurrentFrame(false);
   }
-  updatePoseHud(true);
+  updatePoseHud(!state._benchActive);
   return getHeadPose();
 }
 
@@ -7170,7 +7543,19 @@ function updateSpatialAudioFrame() {
   const windowPos = c ? [c.x, c.y, c.z] : null;
   const playing = nativeMedia ? Boolean(state.nativeHdrPlaying) : !video.paused;
   const clipAudible = Boolean(state.meta?.has_audio) && !video.muted && playing && !state.bulletActive;
-  spatialAudio.update({ headPos, headQuat, windowPos, clipAudible, useClipRouting: !nativeMedia });
+  const clipTimeSec = nativeMedia
+    ? Number(state.nativeHdrTimeSec || 0)
+    : Number(video.currentTime || 0);
+  const dialogueDucking = state.rawMeta?.dialogue_ducking || state.meta?.dialogue_ducking || null;
+  spatialAudio.update({
+    headPos,
+    headQuat,
+    windowPos,
+    clipAudible,
+    useClipRouting: !nativeMedia,
+    clipTimeSec,
+    dialogueDucking,
+  });
 }
 
 function rafLoop(now) {
@@ -7427,6 +7812,13 @@ window.__MICRO6DOF_TEST__ = {
   loadClip,
   enterBulletTime,
   exitBulletTime,
+  isBulletMomentPrewarmed: (moment, opts = {}) => Boolean(renderer?.isBulletMomentPrewarmed?.(moment, { urlResolver: apiUrl, ...opts })),
+  maybePrewarmNearestBulletMoment: (force = true) => maybePrewarmNearestBulletMoment(force),
+  setDevTelemetryVisible: (visible, opts = {}) => setDevTelemetryVisible(visible, opts),
+  getDevTelemetryVisible: () => Boolean(devTelemetryVisible),
+  getRoomScanner: () => roomScanner,
+  toggleRoomScanModal: (open) => toggleRoomScanModal(open),
+  synthesizeTestRoomSweepFrames,
   setBulletTimeTransform: (opts) => {
     const res = renderer ? renderer.setBulletTimeTransform(opts) : null;
     syncNativePlayerV2ViewConfig();
@@ -8633,6 +9025,7 @@ async function runIosSimSmoke() {
     return;
   }
   try {
+    await roomScanner.loadSavedRoomsAtBoot().catch(() => {});
     await syncNativeRemoteServerProxy();
     refreshOnlineSpatialRooms({ force: true }).catch(() => {});
     vrBoxUi.setServerModalState(

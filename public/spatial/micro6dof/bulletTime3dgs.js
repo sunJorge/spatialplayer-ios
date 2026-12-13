@@ -44,16 +44,44 @@ precision highp float;
 in vec2 vUv;
 uniform float uAlpha;
 uniform float uDaylightMode;
+uniform vec2 uShadowCastVec;
+uniform float uShadowScale;
 out vec4 outColor;
 void main() {
-  vec2 p = (vUv - 0.5) * 2.0;
-  float r = length(p);
-  if (r > 1.0) discard;
-  // Pure realistic soft contact ambient occlusion shadow (no garish glowing ring in daylight!)
-  float shadow = exp(-r * r * 3.6) * mix(0.28, 0.34, uDaylightMode);
-  float ring = exp(-pow((r - 0.72) / 0.06, 2.0)) * (1.0 - uDaylightMode) * 0.09;
+  // PlaneGeometry rotated -PI/2 around X: p.x = +worldX, p.y = +worldZ
+  vec2 p = vec2((vUv.x - 0.5) * 2.0, (0.5 - vUv.y) * 2.0);
+  if (dot(p, p) > 1.0) discard;
+  // Dual-foot contact ambient occlusion + directional room-light cast penumbra (no undirected black sticker disc!)
+  vec2 fL = (p - vec2(-0.14, 0.0)) / vec2(0.18, 0.14);
+  vec2 fR = (p - vec2( 0.14, 0.0)) / vec2(0.18, 0.14);
+  vec2 fC = p / vec2(0.34, 0.22);
+  float contactAo = clamp(
+    0.76 * max(exp(-dot(fL, fL) * 2.15), exp(-dot(fR, fR) * 2.15)) + 0.34 * exp(-dot(fC, fC) * 2.2),
+    0.0,
+    1.0
+  );
+  float castLen = length(uShadowCastVec);
+  vec2 castDir = castLen > 1e-3 ? (uShadowCastVec / castLen) : vec2(0.0, 1.0);
+  vec2 castPerp = vec2(-castDir.y, castDir.x);
+  float along = dot(p, castDir);
+  float across = dot(p, castPerp);
+  float reach = clamp(0.24 + castLen * 1.12, 0.24, 0.92);
+  float tCast = clamp(along / max(reach, 0.1), 0.0, 1.0);
+  float halfWid = mix(0.22, 0.44, tCast);
+  float latTerm = across / max(halfWid, 0.08);
+  float longMask = smoothstep(-0.16, 0.06, along) * (1.0 - smoothstep(reach * 0.42, reach, along));
+  float castPenumbra = exp(-latTerm * latTerm * 1.85) * longMask * mix(0.36, 0.72, clamp(castLen * 1.8, 0.0, 1.0));
+  float r2 = dot(p, p);
+  float borderFade = 1.0 - smoothstep(0.68, 1.0, r2);
+  float shadow = clamp(max(contactAo * 0.92, castPenumbra), 0.0, 1.0)
+    * borderFade
+    * mix(0.28, 0.38, uDaylightMode)
+    * clamp(uShadowScale, 0.12, 1.0);
+  float r = sqrt(r2);
+  float ring = exp(-pow((r - 0.62) / 0.055, 2.0)) * (1.0 - uDaylightMode) * 0.08 * clamp(uShadowScale, 0.25, 1.0);
   vec3 ringCol = vec3(0.42, 0.74, 0.98);
   float a = clamp((shadow + ring) * uAlpha, 0.0, 0.65);
+  if (a <= 0.002) discard;
   vec3 premul = ringCol * ring * uAlpha;
   outColor = vec4(premul, a);
 }
@@ -163,6 +191,9 @@ uniform float uHdrMode;
 uniform float uHdrEdrPeak;
 uniform vec4 uHdrTuning;
 uniform vec2 uHdrSceneLuma;
+uniform vec3 uSubjectRimDir;
+uniform vec3 uSubjectRimColor;
+uniform float uFadeAlpha;
 out vec4 outColor;
 
 vec4 tapRt(vec2 uv) {
@@ -262,7 +293,8 @@ vec3 applyBulletCas(vec3 lin0, vec4 cL, vec4 cR, vec4 cU, vec4 cD) {
 }
 
 vec4 finishPremulSrgb(vec3 srgb, float a, float rimGlow, float topFactor) {
-  if (a <= 0.003) return vec4(0.0);
+  float effA = a * clamp(uFadeAlpha, 0.0, 1.0);
+  if (effA <= 0.003) return vec4(0.0);
   if (rimGlow > 0.002) {
     // Built-in Apple Vision Pro spatial dimensional mist rim: harmonizes indoor tones smoothly into daylight or dark rooms
     vec3 dayMist = vec3(0.86, 0.91, 0.96);
@@ -271,7 +303,7 @@ vec4 finishPremulSrgb(vec3 srgb, float a, float rimGlow, float topFactor) {
     float mistAmt = rimGlow * mix(0.14, 0.22, uDaylightMode) * (0.68 + 0.32 * topFactor);
     srgb = mix(srgb, max(srgb, mistCol), mistAmt);
   }
-  return vec4(srgb * a, a);
+  return vec4(srgb * effA, effA);
 }
 
 vec4 encodePremulSrgb(vec4 premulLin, float outerMask, float rimGlow, float topFactor) {
@@ -391,11 +423,18 @@ void main() {
       c *= (aClean / max(c.a, 1e-4));
     }
     vec4 iso4 = (c * 4.0 + nL + nR + nD + nU) / 8.0;
-    float gLen4 = length(vec2(nR.a - nL.a, nU.a - nD.a));
+    vec2 grad4 = vec2(nR.a - nL.a, nU.a - nD.a);
+    float gLen4 = length(grad4);
     float stW = smoothstep(0.45, 1.15, gLen4) * smoothstep(0.18, 0.55, c.a) * (1.0 - smoothstep(0.75, 0.96, c.a));
     vec4 res4 = mix(c, iso4, stW * 0.24);
     if (res4.a * outerMask <= 0.004) discard;
-    outColor = encodePremulSrgb(res4, outerMask, rimGlow, topFactor);
+    vec4 enc4 = encodePremulSrgb(res4, outerMask, rimGlow, topFactor);
+    if (uFullPortalFeather < 0.5 && uSubjectRimDir.z > 0.005 && gLen4 > 0.08) {
+      float ndl4 = max(dot(-grad4 / gLen4, uSubjectRimDir.xy), 0.0);
+      float rimB4 = ndl4 * smoothstep(0.14, 0.65, res4.a) * (1.0 - smoothstep(0.75, 0.97, res4.a));
+      enc4.rgb += uSubjectRimColor * (rimB4 * uSubjectRimDir.z * 0.48 * enc4.a);
+    }
+    outColor = enc4;
     return;
   }
 
@@ -468,7 +507,13 @@ void main() {
   float stairW = smoothstep(0.70, 1.65, gLen) * smoothstep(0.18, 0.55, c.a) * (1.0 - smoothstep(0.75, 0.96, c.a));
   vec4 res = mix(c, iso, stairW * 0.22);
   if (res.a * outerMask <= 0.004) discard;
-  outColor = encodePremulSrgb(res, outerMask, rimGlow, topFactor);
+  vec4 enc = encodePremulSrgb(res, outerMask, rimGlow, topFactor);
+  if (uFullPortalFeather < 0.5 && uSubjectRimDir.z > 0.005 && gLen > 0.14) {
+    float ndl = max(dot(-vec2(gx, gy) / gLen, uSubjectRimDir.xy), 0.0);
+    float rimB = pow(ndl, 1.35) * smoothstep(0.14, 0.68, res.a) * (1.0 - smoothstep(0.76, 0.97, res.a));
+    enc.rgb += uSubjectRimColor * (rimB * uSubjectRimDir.z * 0.52 * enc.a);
+  }
+  outColor = enc;
 }
 `;
 
@@ -528,6 +573,8 @@ export class BulletTime3dgsController {
       uniforms: {
         uAlpha: { value: 0.0 },
         uDaylightMode: { value: 1.0 },
+        uShadowCastVec: { value: new THREE.Vector2(0.0, 0.24) },
+        uShadowScale: { value: 1.0 },
       },
       transparent: true,
       depthTest: true,
@@ -551,6 +598,8 @@ export class BulletTime3dgsController {
       uniforms: {
         uAlpha: { value: 0.0 },
         uDaylightMode: { value: 1.0 },
+        uShadowCastVec: { value: new THREE.Vector2(0.0, 0.24) },
+        uShadowScale: { value: 1.0 },
       },
       transparent: true,
       depthTest: true,
@@ -630,10 +679,13 @@ export class BulletTime3dgsController {
         uPortalFeatherFrac: { value: 0.095 },
         uMacroSharpen: { value: 0.0 },
         uHoleFill: { value: 1.0 },
+        uFadeAlpha: { value: 1.0 },
         uHdrMode: { value: 0.0 },
         uHdrEdrPeak: { value: 1.0 },
         uHdrTuning: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.95) },
         uHdrSceneLuma: { value: new THREE.Vector2(0.88, 0.22) },
+        uSubjectRimDir: { value: new THREE.Vector3(0.0, 1.0, 0.0) },
+        uSubjectRimColor: { value: new THREE.Vector3(1.0, 0.98, 0.94) },
       },
       transparent: true,
       depthTest: false,
@@ -848,6 +900,44 @@ export class BulletTime3dgsController {
         entry.splatMesh.parent.remove(entry.splatMesh);
       }
       try { entry.splatMesh.dispose(); } catch (_) {}
+    }
+  }
+
+  setDirectionalLightAndShadow({
+    shadowCastVec = null,
+    shadowScale = 1.0,
+    rimLightDir2D = null,
+    rimStrength = 0.0,
+    rimLightColor = null,
+  } = {}) {
+    if (this.shadowMat?.uniforms) {
+      if (Array.isArray(shadowCastVec) && shadowCastVec.length >= 2 && this.shadowMat.uniforms.uShadowCastVec?.value) {
+        this.shadowMat.uniforms.uShadowCastVec.value.set(
+          Number(shadowCastVec[0]) || 0.0,
+          Number(shadowCastVec[1]) || 0.0
+        );
+      }
+      if (this.shadowMat.uniforms.uShadowScale) {
+        this.shadowMat.uniforms.uShadowScale.value = Number.isFinite(Number(shadowScale))
+          ? Math.max(0.12, Math.min(1.0, Number(shadowScale)))
+          : 1.0;
+      }
+    }
+    if (this.edgeAaMat?.uniforms) {
+      const rx = Array.isArray(rimLightDir2D) && Number.isFinite(Number(rimLightDir2D[0])) ? Number(rimLightDir2D[0]) : 0.0;
+      const ry = Array.isArray(rimLightDir2D) && Number.isFinite(Number(rimLightDir2D[1])) ? Number(rimLightDir2D[1]) : 1.0;
+      const rl = Math.hypot(rx, ry);
+      const nx = rl > 1e-4 ? rx / rl : 0.0;
+      const ny = rl > 1e-4 ? ry / rl : 1.0;
+      const st = Number.isFinite(Number(rimStrength)) ? Math.max(0.0, Math.min(1.0, Number(rimStrength))) : 0.0;
+      this.edgeAaMat.uniforms.uSubjectRimDir?.value?.set?.(nx, ny, st);
+      if (Array.isArray(rimLightColor) && rimLightColor.length >= 3) {
+        this.edgeAaMat.uniforms.uSubjectRimColor?.value?.set?.(
+          Number(rimLightColor[0]) || 1.0,
+          Number(rimLightColor[1]) || 0.98,
+          Number(rimLightColor[2]) || 0.94
+        );
+      }
     }
   }
 
@@ -1127,6 +1217,14 @@ export class BulletTime3dgsController {
    * moment's SplatMesh into the single-entry LRU cache without activating it.
    * No-op while a moment is loading or active; cancelled safely on clip switch (`clearCache()`).
    */
+  isMomentPrewarmed(moment, placementMode = 'full', urlResolver = null) {
+    if (!moment || typeof moment !== 'object') return false;
+    const { rawUrl } = this._pickMomentAsset(moment, placementMode);
+    if (!rawUrl) return false;
+    const resolvedUrl = typeof urlResolver === 'function' ? urlResolver(rawUrl) : rawUrl;
+    return this._cache.has(resolvedUrl);
+  }
+
   prewarmMoment(moment, { placementMode = 'full', urlResolver = null } = {}) {
     if (!moment || typeof moment !== 'object' || this.loading || this.active) return Promise.resolve(false);
     const { rawUrl } = this._pickMomentAsset(moment, placementMode);
@@ -1297,10 +1395,10 @@ export class BulletTime3dgsController {
         this.pedestalMat.uniforms.uAlpha.value = (isDaylight || hidePedestalTilted) ? 0.0 : this.fade;
         this.pedestalMesh.visible = !isDaylight && !hidePedestalTilted && this.fade > 0.02;
 
-        const shadowScaleX = Math.max(0.85 * this.userScale, (subWidthWorldM * 1.02) / 1.10);
+        const shadowScaleX = Math.max(1.18 * this.userScale, (subWidthWorldM * 1.48) / 1.10);
         this._lastShadowRadiusM = 0.55 * shadowScaleX;
         this.shadowMesh.position.set(targetX, floorY + 0.008, targetZ);
-        this.shadowMesh.scale.set(shadowScaleX, 0.85 * this.userScale, 1.0);
+        this.shadowMesh.scale.set(shadowScaleX, shadowScaleX, 1.0);
         this.shadowMat.uniforms.uDaylightMode.value = isDaylight ? 1.0 : 0.0;
         this.shadowMat.uniforms.uAlpha.value = this.fade;
         this.shadowMesh.visible = this.fade > 0.02;
@@ -1595,8 +1693,10 @@ export class BulletTime3dgsController {
         const ndx = this._neutralCamScratch.x;
         const ndy = this._neutralCamScratch.y;
         const ndz = Math.max(0.45, Math.max(0.03, this._neutralCamScratch.z));
-        headYawDeg -= (Math.atan2(ndx, ndz) * 180.0) / Math.PI;
-        headPitchDeg -= (Math.atan2(ndy, Math.hypot(ndx, ndz)) * 180.0) / Math.PI;
+        const relToOriginYaw = headYawDeg - (Math.atan2(ndx, ndz) * 180.0) / Math.PI;
+        const relToOriginPitch = headPitchDeg - (Math.atan2(ndy, Math.hypot(ndx, ndz)) * 180.0) / Math.PI;
+        if (Math.abs(relToOriginYaw) < Math.abs(headYawDeg)) headYawDeg = relToOriginYaw;
+        if (Math.abs(relToOriginPitch) < Math.abs(headPitchDeg)) headPitchDeg = relToOriginPitch;
       }
       const freeHeadYaw = this.placementMode === 'full' ? 8.0 : 13.0;
       const softHeadSpan = this.placementMode === 'full' ? 4.0 : 6.0;
@@ -1817,6 +1917,10 @@ export class BulletTime3dgsController {
     eu.uUvRect.value.set(uOff, 0.0, uScale, 1.0);
     eu.uUvClamp.value.set(uOff + halfTx, halfTy, uOff + uScale - halfTx, 1.0 - halfTy);
     eu.uFullPortalFeather.value = this.placementMode === 'full' ? 1.0 : 0.0;
+    const rawF = Math.max(0.0, Math.min(1.0, Number.isFinite(this.fade) ? this.fade : 1.0));
+    eu.uFadeAlpha.value = isSbs
+      ? Math.max(0.0, Math.min(1.0, (rawF - 0.5) * 2.0))
+      : (rawF * rawF * (3.0 - 2.0 * rawF));
     const mCl = Math.max(0.0, Math.min(1.0, Number.isFinite(macroFrac) ? macroFrac : 0.0));
     // Full-scene neighbor hole fill runs in BOTH Mono and SBS on HD iOS/Desktop tiers;
     // legacy mobile_perf skips SBS and Android flagship skips heavy multi-tap hole fill in SBS/close-up to keep 60fps.
