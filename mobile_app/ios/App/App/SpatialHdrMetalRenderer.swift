@@ -4866,21 +4866,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 ]
             ]
         }
+        let isCutoutMode: Bool = v2VideoBgRemoved || (renderMode == .splat3dgs && v2BulletMode == "scene")
         let subjSnap = SpatialHdrMetalView.resolveSubjectHarmonizedLight(
             manifestEntry: curManifestEntry,
             daylightMode: curEnvSpec.defaultDaylight,
             spatialMeta: v2SpatialMeta,
             winRightW: SIMD3<Float>(1.0, 0.0, 0.0),
             winUpW: SIMD3<Float>(0.0, 1.0, 0.0),
-            isCutoutInRoom: v2VideoBgRemoved || (activeRenderMode == .splat3dgs && v2BulletMode == "scene"),
+            isCutoutInRoom: isCutoutMode,
             isRealRoom: curEnvSpec.isRoomShellEnv
         )
-        snap["subjectLighting"] = [
-            "castVecXZ": [Double(subjSnap.castVecXZ.x), Double(subjSnap.castVecXZ.y)],
-            "rimVec2D": [Double(subjSnap.rimVec2D.x), Double(subjSnap.rimVec2D.y)],
+        let castVecArr: [Double] = [Double(subjSnap.castVecXZ.x), Double(subjSnap.castVecXZ.y)]
+        let rimVecArr: [Double] = [Double(subjSnap.rimVec2D.x), Double(subjSnap.rimVec2D.y)]
+        let subjLightingDict: [String: Any] = [
+            "castVecXZ": castVecArr,
+            "rimVec2D": rimVecArr,
             "shadowScale": Double(subjSnap.shadowScale),
             "bustBottomFade": subjSnap.bustBottomFade
         ]
+        snap["subjectLighting"] = subjLightingDict
         snap["binauralVoice"] = binauralVoiceProcessor.telemetrySnapshot()
         var awDict: [String: Any] = [
             "clamped": lastAirWallClamped,
