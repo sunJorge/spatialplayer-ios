@@ -2496,6 +2496,18 @@ function clearBulletTransitionTimers() {
   }
 }
 
+function prewarmNativeBulletMomentAsset(moment, mode) {
+  const url = resolveNativeBulletSpzUrl(moment, mode);
+  if (url && !_nativePrewarmedSpzUrls.has(url)) {
+    if (state.usingNativeProxy || /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(url)) {
+      fetch(url, { method: 'GET', cache: 'no-store' })
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then(() => { _nativePrewarmedSpzUrls.add(url); })
+        .catch(() => {});
+    }
+  }
+}
+
 function prewarmBulletMomentTarget(moment) {
   if (!renderer || !moment || captureMode || qs.get('bt_prewarm') === '0') return;
   const mode = state.bulletPlacementMode || 'full';
@@ -2503,18 +2515,14 @@ function prewarmBulletMomentTarget(moment) {
   if (key === _lastPrewarmedBulletKey) return;
   _lastPrewarmedBulletKey = key;
 
-  if (canUseNativeMetal3dgs() || (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false)) {
-    // Never load 250MB SparkJS WASM when Native Metal/GLES 3DGS will handle Bullet Time!
-    // Silently warm iOS/Android ProxyMediaRamCache (or local loopback) and mark SPZ warm for zero-popup entry.
-    const url = resolveNativeBulletSpzUrl(moment, mode);
-    if (url && !_nativePrewarmedSpzUrls.has(url)) {
-      if (state.usingNativeProxy || /^https?:\/\/127\.0\.0\.1(?::\d+)?\//i.test(url)) {
-        fetch(url, { method: 'GET', cache: 'no-store' })
-          .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
-          .then(() => { _nativePrewarmedSpzUrls.add(url); })
-          .catch(() => {});
-      }
-    }
+  if (canUseNativeMetal3dgs()) {
+    // Never load 250MB SparkJS WASM when Native Metal 3DGS EDR will handle Bullet Time!
+    // Instead silently warm iOS ProxyMediaRamCache over 127.0.0.1 and mark SPZ warm for zero-popup entry.
+    prewarmNativeBulletMomentAsset(moment, mode);
+    return;
+  }
+  if (canUseNativePlayerV2() && state.nativeCapabilities?.supportsNative3dgs !== false) {
+    prewarmNativeBulletMomentAsset(moment, mode);
     return;
   }
   renderer.prewarmBulletTime(moment, { placementMode: mode, urlResolver: apiUrl }).catch(() => {});
