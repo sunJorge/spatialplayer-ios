@@ -2215,13 +2215,17 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             return nil
         }
 
+        // Claude branch round 19: the camera position (ARKit world, metres) lets roomScanner.js undo the handheld
+        // parallax (the phone circles ~0.2-0.4 m around the user during the sweep; synthetic bench +3.4 dB).
+        let camPos = cam.transform.columns.3
         var out: [String: Any] = [
             "ok": true,
             "jpegBase64": jpegData.base64EncodedString(),
             "yawDeg": yawDeg,
             "pitchDeg": pitchDeg,
             "rollDeg": rollDeg,
-            "hfovDeg": min(max(hfovDeg, 38.0), 110.0)
+            "hfovDeg": min(max(hfovDeg, 38.0), 110.0),
+            "position": [Double(camPos.x), Double(camPos.y), Double(camPos.z)]
         ]
         if let floorY = lowestFloorDeltaY {
             out["floorY"] = Double(floorY)

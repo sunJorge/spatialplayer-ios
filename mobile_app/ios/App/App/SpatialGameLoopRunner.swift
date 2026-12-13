@@ -1228,12 +1228,44 @@ public final class SpatialGameLoopRunner {
               Number(cabinPs.activeMeshesCount) === 3
             );
 
+            // 9f. cl_snow_cabin Background-Removed Cutout (`videoBgRemoved = true`): verifies dark-room uSubjectRoomGain < 1.0 (~0.8933 at meanLumaLin=0.1404) & warm firelight uSubjectWbRgb[0] > uSubjectWbRgb[2] on Metal (v2.3.45)
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(true); }
+            api.setHeadPose(cabinPose);
+            const rCabinCutout = await sd.setViewConfig({
+              environmentId: 'cl_snow_cabin',
+              viewMode: 'mono',
+              videoBgRemoved: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...cabinPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const cabinCutoutPng = await captureEvalPngDataUrl();
+            const cabinCutoutFile = targetClip + '__snow_cabin_cutout_mono.png';
+            const cabinCutoutUp = await uploadPng(cabinCutoutFile, cabinCutoutPng);
+            const pssAfterSnowCabinCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterSnowCabinCutout = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const rCabinCutSnap = await sd.setViewConfig({ environmentId: 'cl_snow_cabin', viewMode: 'mono', videoBgRemoved: true });
+            const cabinCutPs = (rCabinCutSnap && rCabinCutSnap.poseState) ? rCabinCutSnap.poseState : ((rCabinCutout && rCabinCutout.poseState) ? rCabinCutout.poseState : null);
+            const snowCabinWindowGain = (cabinPs && Number.isFinite(Number(cabinPs.subjectRoomGain))) ? +Number(cabinPs.subjectRoomGain).toFixed(4) : null;
+            const snowCabinCutoutGain = (cabinCutPs && Number.isFinite(Number(cabinCutPs.subjectRoomGain))) ? +Number(cabinCutPs.subjectRoomGain).toFixed(4) : null;
+            const snowCabinCutoutWb = (cabinCutPs && Array.isArray(cabinCutPs.subjectWbRgb) && cabinCutPs.subjectWbRgb.length >= 3)
+              ? cabinCutPs.subjectWbRgb.slice(0, 3).map((v) => +Number(v).toFixed(4))
+              : null;
+            const snowCabinCutoutOk = Boolean(
+              cabinCutoutUp.saved &&
+              snowCabinWindowGain !== null && Math.abs(snowCabinWindowGain - 1.0) < 0.02 &&
+              snowCabinCutoutGain !== null && snowCabinCutoutGain >= 0.45 && snowCabinCutoutGain < 0.95 &&
+              snowCabinCutoutWb && snowCabinCutoutWb[0] > snowCabinCutoutWb[2] + 0.04
+            );
+
             // Restore clean neutral state
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({
               viewMode: 'mono',
               videoBgRemoved: false,
-              environmentId: 'alpine_terrace',
+              environmentId: 'cl_alpine_deck',
               envDim: 1.0,
               showFrustumWalls: false,
               leverArm: [0, 0, 0],
@@ -1241,16 +1273,16 @@ public final class SpatialGameLoopRunner {
               manualOffset: { clear: true }
             });
             await api.setViewMode('mono');
-            api.setEnvironment('alpine_terrace');
+            api.setEnvironment('cl_alpine_deck');
 
             fullRoomRes.skipped = false;
             fullRoomRes.ok = Boolean(
-              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved && deckMonoUp.saved && cabinMonoUp.saved &&
+              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved && deckMonoUp.saved && cabinMonoUp.saved && cabinCutoutUp.saved &&
               (bedPs && bedPs.exactRoomBox === true) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
               (bedPs && bedPs.meshesLoaded !== false) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false) &&
-              pinkDaybedTrueScaleOk && sh9AndSubjectLightOk && snowCabinOk &&
+              pinkDaybedTrueScaleOk && sh9AndSubjectLightOk && snowCabinOk && snowCabinCutoutOk &&
               deckPanoLoaded && deckAliveLoaded && deckSkyLoaded && deckEnvDimApplied &&
               vrHandoffPosRetained && vrHandoffRollDeg < 0.5 &&
               (awState && awState.clamped === true && awState.wall === 'left' && Array.isArray(awState.pos) && awState.pos[0] > -3.90)
@@ -1264,6 +1296,10 @@ public final class SpatialGameLoopRunner {
             fullRoomRes.sh9AndSubjectLightOk = sh9AndSubjectLightOk;
             fullRoomRes.subjectLighting = cutSubjLight;
             fullRoomRes.snowCabinOk = snowCabinOk;
+            fullRoomRes.snowCabinCutoutOk = snowCabinCutoutOk;
+            fullRoomRes.snowCabinWindowGain = snowCabinWindowGain;
+            fullRoomRes.snowCabinCutoutGain = snowCabinCutoutGain;
+            fullRoomRes.snowCabinCutoutWbRgb = snowCabinCutoutWb;
             fullRoomRes.snowCabinSnowAmt = cabinPs ? Number(cabinPs.snowAmt) : null;
             fullRoomRes.snowCabinOutsideInf = Boolean(cabinPs && cabinPs.outsideInf === true);
             fullRoomRes.snowCabinMeshesCount = cabinPs ? Number(cabinPs.activeMeshesCount) : 0;
@@ -1282,7 +1318,8 @@ public final class SpatialGameLoopRunner {
               afterVillaMono: pssAfterVillaMono,
               afterAirWall: pssAfterAirWall,
               afterAlpineDeck: pssAfterAlpineDeck,
-              afterSnowCabin: pssAfterSnowCabin
+              afterSnowCabin: pssAfterSnowCabin,
+              afterSnowCabinCutout: pssAfterSnowCabinCutout
             };
             fullRoomRes.memoryBreakdownByStage = {
               afterBedroomSbs: memAfterBedroomSbs,
@@ -1291,7 +1328,8 @@ public final class SpatialGameLoopRunner {
               afterVillaMono: memAfterVillaMono,
               afterAirWall: memAfterAirWall,
               afterAlpineDeck: memAfterAlpineDeck,
-              afterSnowCabin: memAfterSnowCabin
+              afterSnowCabin: memAfterSnowCabin,
+              afterSnowCabinCutout: memAfterSnowCabinCutout
             };
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
@@ -1302,7 +1340,8 @@ public final class SpatialGameLoopRunner {
               villaCustomSbs: villaSbsUp.saved ? villaSbsFile : null,
               villaAirWall: airWallUp.saved ? airWallFile : null,
               alpineDeckMono: deckMonoUp.saved ? deckMonoFile : null,
-              snowCabinMono: cabinMonoUp.saved ? cabinMonoFile : null
+              snowCabinMono: cabinMonoUp.saved ? cabinMonoFile : null,
+              snowCabinCutoutMono: cabinCutoutUp.saved ? cabinCutoutFile : null
             };
           } catch (frErr) {
             fullRoomRes.skipped = false;
@@ -1502,13 +1541,27 @@ public final class SpatialGameLoopRunner {
               }
             }
 
-            const synthFrames = api.synthesizeTestRoomSweepFrames({ sectorCount: 12, frameWidth: 96, frameHeight: 72 });
+            const synthFrames = api.synthesizeTestRoomSweepFrames({
+              sectorCount: 12,
+              frameWidth: 512,
+              frameHeight: 384,
+              hfovDeg: 66,
+              swingRadiusM: 0.25,
+              boxRoomM: { front: 1.8, back: 2.2, left: 2.1, right: 2.5 }
+            });
+            const scanT0 = performance.now();
             const saved = await scanner.buildAndSaveRoomFromFrames(synthFrames, {
+              hfovTrusted: true,
+              exposureLocked: true,
               label: '真机环扫沙盒房',
               eyeHeightM: 1.55,
               activate: true
             });
+            const scanFinishElapsedMs = +(performance.now() - scanT0).toFixed(1);
             createdScanId = (saved && saved.id) ? String(saved.id) : '';
+            const scanErpWidth = Number(saved && saved.erpWidth) || 0;
+            const scanErpHeight = Number(saved && saved.erpHeight) || 0;
+            const scanAlign = (saved && saved.scanAlign) ? saved.scanAlign : null;
             const saveOk = Boolean(
               saved &&
               saved.ok === true &&
@@ -1520,10 +1573,23 @@ public final class SpatialGameLoopRunner {
             );
 
             const listAfterSave = await sd.roomScanListLocal();
-            const listedInNativeSandbox = Boolean(
-              listAfterSave &&
-              Array.isArray(listAfterSave.rooms) &&
-              listAfterSave.rooms.some((r) => r && r.id === createdScanId)
+            const savedNativeItem = (listAfterSave && Array.isArray(listAfterSave.rooms))
+              ? (listAfterSave.rooms.find((r) => r && r.id === createdScanId) || null)
+              : null;
+            const listedInNativeSandbox = Boolean(savedNativeItem);
+            const measuredRxM = Number((saved && saved.rx) ?? (savedNativeItem && savedNativeItem.rx)) || 0;
+            const measuredRzM = Number((saved && saved.rz) ?? (savedNativeItem && savedNativeItem.rz)) || 0;
+            const parallaxWallMeasureOk = Boolean(
+              scanErpWidth === 2048 &&
+              scanErpHeight === 1024 &&
+              scanAlign &&
+              scanAlign.used === true &&
+              scanAlign.mode === 'parallaxProxy' &&
+              Number(scanAlign.radiusM) > 1.0 &&
+              scanAlign.roomBox &&
+              Number(scanAlign.roomBox.confident) >= 0.25 &&
+              Math.abs(measuredRzM - 1.80) < 0.30 &&
+              Math.abs(measuredRxM - 2.30) < 0.35
             );
 
             // Render local_scan_* 6DoF displaced depth shell on Native Metal & capture real frame
@@ -1574,10 +1640,10 @@ public final class SpatialGameLoopRunner {
               listAfterClear.rooms.some((r) => r && r.id === createdScanId && r.label === '真机改名沙盒房')
             );
 
-            // Switch away & delete cleanly from sandbox
-            api.setEnvironment('alpine_terrace');
+            // Switch back to bundled default cl_alpine_deck (avoids unbundled online room fetch) & delete cleanly from sandbox
+            api.setEnvironment('cl_alpine_deck');
             await sd.setViewConfig({
-              environmentId: 'alpine_terrace',
+              environmentId: 'cl_alpine_deck',
               viewMode: 'mono',
               manualHeadPose: { clear: true },
               manualOffset: { clear: true }
@@ -1593,9 +1659,16 @@ public final class SpatialGameLoopRunner {
 
             roomScanRes = {
               skipped: false,
-              ok: Boolean(saveOk && listedInNativeSandbox && metalRenderedOk && renameOk && survivedClearCache && deletedCleanly),
+              ok: Boolean(saveOk && listedInNativeSandbox && parallaxWallMeasureOk && metalRenderedOk && renameOk && survivedClearCache && deletedCleanly),
               saveOk,
               listedInNativeSandbox,
+              parallaxWallMeasureOk,
+              scanFinishElapsedMs,
+              scanErpWidth,
+              scanErpHeight,
+              scanAlign,
+              measuredRxM,
+              measuredRzM,
               metalRenderedOk,
               roomShellIdxCount: scanPs ? Number(scanPs.roomShellIdxCount) : 0,
               renameOk,
@@ -1608,8 +1681,8 @@ public final class SpatialGameLoopRunner {
               try { await sd.roomScanDeleteLocal({ id: createdScanId }); } catch (_eDel) {}
             }
             try {
-              api.setEnvironment('alpine_terrace');
-              await sd.setViewConfig({ environmentId: 'alpine_terrace', viewMode: 'mono', manualHeadPose: { clear: true } });
+              api.setEnvironment('cl_alpine_deck');
+              await sd.setViewConfig({ environmentId: 'cl_alpine_deck', viewMode: 'mono', manualHeadPose: { clear: true } });
             } catch (_eRestore) {}
             roomScanRes = { skipped: false, ok: false, error: String(rsErr && rsErr.message || rsErr) };
           }

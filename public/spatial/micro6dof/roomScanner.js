@@ -18,7 +18,7 @@
  */
 
 import { registerLocalScannedRooms, removeLocalScannedRoom } from './visionSpatialEnv.js';
-import { refineScanFramesForStitch } from './roomScanAlign.js';
+import { refineScanFramesForStitch, estimateProxyRadius, correctScanGainsWithProxy, estimateScanRoomDepth } from './roomScanAlign.js';
 
 export const ROOM_SCAN_SECTOR_COUNT = 12;
 export const ROOM_SCAN_MIN_SECTORS = 4;
@@ -222,13 +222,32 @@ export function extractLightingAndSh9FromErpRgba(rgba, width, height) {
   };
 }
 
+// Bilinear ERP depth lookup (u, v in 0..1, wraps in u) for the parallax proxy.
+function sampleProxyDepth(dep, u, v) {
+  const w = dep.width | 0, h = dep.height | 0, m = dep.metres;
+  const fx = u * w - 0.5, fy = Math.min(h - 1.001, Math.max(0, v * h - 0.5));
+  const x0 = Math.floor(fx), y0 = fy | 0, tx = fx - x0, ty = fy - y0;
+  const xa = ((x0 % w) + w) % w, xb = (xa + 1) % w;
+  const a = m[y0 * w + xa] * (1 - tx) + m[y0 * w + xb] * tx;
+  const b = m[(y0 + 1) * w + xa] * (1 - tx) + m[(y0 + 1) * w + xb] * tx;
+  return a * (1 - ty) + b * ty;
+}
+
 /**
  * Pose-assisted spherical equirectangular stitcher with raised-cosine feather blending
  * and smooth zenith/nadir + azimuth gap harmonic completion.
+ *
+ * parallax (optional): { centres: [[x, y, z] per frame, metres, same world axes as the poses, relative to the panorama
+ * centre], radiusM: proxy sphere radius, depth: optional { width, height, metres: Float32Array } ERP depth from the
+ * panorama centre }. A handheld sweep turns the body, so the camera sits ~0.2-0.4 m in front of the turning axis and
+ * near walls and furniture land degrees apart in neighbouring frames. Each output direction is placed on the proxy
+ * surface and projected into every frame from that frame's own camera centre, so content near the proxy depth lines
+ * up again (roomScanAlign.estimateProxyRadius picks the radius from the overlaps).
  */
 export function stitchPoseFramesToErp(frames, {
   erpWidth = 1024,
   erpHeight = 512,
+  parallax = null,
 } = {}) {
   const W = Math.max(64, erpWidth | 0);
   const H = Math.max(32, erpHeight | 0);
@@ -236,6 +255,8 @@ export function stitchPoseFramesToErp(frames, {
   const accumG = new Float32Array(W * H);
   const accumB = new Float32Array(W * H);
   const accumW = new Float32Array(W * H);
+  const pRadius = parallax ? Math.max(0.3, Number(parallax.radiusM) || 2.5) : 0;
+  const pDepth = parallax && parallax.depth && parallax.depth.metres ? parallax.depth : null;
 
   const validFrames = Array.isArray(frames) ? frames.filter((f) => f && f.rgba && f.width >= 4 && f.height >= 4) : [];
   if (validFrames.length === 0) {
@@ -263,9 +284,18 @@ export function stitchPoseFramesToErp(frames, {
     const [rx, ry, rz] = basis.right;
     const [ux, uy, uz] = basis.up;
     const [fx, fy, fz] = basis.fwd;
+    const fi = frames.indexOf(frame); // parallax.centres follows the caller's frame order
+    const cen = parallax && Array.isArray(parallax.centres) && Array.isArray(parallax.centres[fi]) ? parallax.centres[fi] : null;
 
-    // Bounding elevation band to avoid scanning irrelevant rows
-    const maxHalfDiag = Math.atan(Math.hypot(tanHalfX, tanHalfY)) + 0.06;
+    // Bounding elevation band to avoid scanning irrelevant rows (seen through the proxy, a frame's rows move by up to
+    // asin(|centre| / nearest proxy depth))
+    let pxMargin = 0;
+    if (cen) {
+      let dMin = pRadius;
+      if (pDepth) { dMin = Infinity; for (let i = 0; i < pDepth.metres.length; i++) dMin = Math.min(dMin, pDepth.metres[i]); }
+      pxMargin = Math.asin(clamp(Math.sqrt(cen[0] * cen[0] + cen[1] * cen[1] + cen[2] * cen[2]) / Math.max(0.3, dMin), 0, 1));
+    }
+    const maxHalfDiag = Math.atan(Math.hypot(tanHalfX, tanHalfY)) + 0.06 + pxMargin;
     const centerEl = Math.asin(clamp(fy, -1, 1));
     const elMin = Math.max(-Math.PI * 0.5, centerEl - maxHalfDiag);
     const elMax = Math.min(Math.PI * 0.5, centerEl + maxHalfDiag);
@@ -280,15 +310,22 @@ export function stitchPoseFramesToErp(frames, {
       const rowOff = y * W;
 
       for (let x = 0; x < W; x++) {
-        const dx = sinAz[x] * sinP;
-        const dz = cosAz[x] * sinP;
+        let dx = sinAz[x] * sinP;
+        let dz = cosAz[x] * sinP;
+        let dyy = dy;
+        if (cen) {
+          const D = pDepth ? sampleProxyDepth(pDepth, (x + 0.5) / W, (y + 0.5) / H) : pRadius;
+          const vx = D * dx - cen[0], vy = D * dy - cen[1], vz = D * dz - cen[2];
+          const iL = 1 / (Math.sqrt(vx * vx + vy * vy + vz * vz) || 1);
+          dx = vx * iL; dyy = vy * iL; dz = vz * iL;
+        }
 
-        const camZ = dx * fx + dy * fy + dz * fz;
+        const camZ = dx * fx + dyy * fy + dz * fz;
         if (camZ <= 0.05) continue;
 
-        const nx = (dx * rx + dy * ry + dz * rz) / (camZ * tanHalfX);
+        const nx = (dx * rx + dyy * ry + dz * rz) / (camZ * tanHalfX);
         if (nx <= -1.0 || nx >= 1.0) continue;
-        const ny = (dx * ux + dy * uy + dz * uz) / (camZ * tanHalfY);
+        const ny = (dx * ux + dyy * uy + dz * uz) / (camZ * tanHalfY);
         if (ny <= -1.0 || ny >= 1.0) continue;
 
         // Raised-cosine 2D feathering weight eliminates exposure/alignment seam edges
@@ -488,9 +525,18 @@ export function buildMetricDepthFromErpAndFloor(erpRgba, erpWidth, erpHeight, {
   dMaxM = 8.50,
   depthWidth = 256,
   depthHeight = 128,
+  wallsM = null,
 } = {}) {
   const dw = Math.max(32, depthWidth | 0);
   const dh = Math.max(16, depthHeight | 0);
+  // Measured walls (Claude branch round 20): horizontal wall distance per azimuth column from the scan's own stereo
+  // (roomScanAlign.estimateScanRoomDepth, native captures with camera positions) replace the assumed ellipse.
+  const walls = (wallsM && wallsM.length >= 16 && Array.prototype.every.call(wallsM, (v) => Number.isFinite(v) && v > 0.3)) ? wallsM : null;
+  const wallAtU = (u) => {
+    const n = walls.length, f = u * n - 0.5, i0 = Math.floor(f), t = f - i0;
+    const a = walls[((i0 % n) + n) % n], b = walls[(((i0 + 1) % n) + n) % n];
+    return Math.exp(Math.log(a) * (1 - t) + Math.log(b) * t);
+  };
   const effFloorY = clamp(floorY, -2.20, -0.65);
   const effCeilY = clamp(ceilY, 0.95, 2.60);
   const logDenom = Math.log(dMaxM / dMinM);
@@ -539,9 +585,11 @@ export function buildMetricDepthFromErpAndFloor(erpRgba, erpWidth, erpHeight, {
       const dx = Math.sin(az) * sinP;
       const dz = -Math.cos(az) * sinP;
 
-      // Ellipsoidal/soft-box horizontal wall intersection distance
+      // Ellipsoidal/soft-box horizontal wall intersection distance (or the measured wall of this column)
       const horizDenom = Math.hypot(dx / Math.max(1.1, roomRadiusXM), dz / Math.max(1.1, roomRadiusZM));
-      const dWall = (horizDenom > 1e-4 ? (1.0 / horizDenom) : dMaxM) * smoothWallScale[x];
+      const dWall = walls
+        ? wallAtU(u) / Math.max(0.05, sinP)
+        : (horizDenom > 1e-4 ? (1.0 / horizDenom) : dMaxM) * smoothWallScale[x];
       const dFloor = dy < -1e-3 ? Math.abs(effFloorY) / (-dy) : dMaxM;
       const dCeil = dy > 1e-3 ? effCeilY / dy : dMaxM;
 
@@ -717,6 +765,13 @@ function resizeRgbaNearestOrBilinear(rgba, srcW, srcH, dstW, dstH) {
 /**
  * Generates 100% synthetic room sweep frames (walls, warm window light, wood floor, ceiling)
  * for deterministic unit/E2E verification without accessing any real camera or user media.
+ *
+ * When `boxRoomM` (e.g. `{ front: 1.8, back: 2.2, left: 2.1, right: 2.5 }`) is provided, ray-casts
+ * each frame from a handheld body-turn arc `posM = [horizFwdX * swingRadiusM, 0, horizFwdZ * swingRadiusM]`
+ * against an exact metric 3D rectangular room (`x in [-left, +right]`, `y in [floorY, ceilY]`,
+ * `z in [-front, +back]`) textured with multi-scale non-periodic spatial detail, architectural window
+ * mullions, wood floor planks, and coffered ceiling panels, attaching `posM` to each returned frame.
+ * When `boxRoomM` is omitted (`null`), 100% preserves the legacy rotation-only synthetic pattern.
  */
 export function synthesizeTestRoomSweepFrames({
   sectorCount = 12,
@@ -725,9 +780,28 @@ export function synthesizeTestRoomSweepFrames({
   hfovDeg = 72,
   floorY = -1.35,
   warmWindowAzimuthDeg = 25,
+  swingRadiusM = 0,
+  boxRoomM = null,
 } = {}) {
   const frames = [];
   const winAz = warmWindowAzimuthDeg * DEG2RAD;
+  const useBoxRoom = Boolean(boxRoomM && typeof boxRoomM === 'object');
+  const swingR = Math.max(0, Number(swingRadiusM) || 0);
+  const x0 = useBoxRoom ? -clamp(Number(boxRoomM.left) || 2.1, 0.8, 12.0) : -2.1;
+  const x1 = useBoxRoom ? clamp(Number(boxRoomM.right) || 2.5, 0.8, 12.0) : 2.5;
+  const z0 = useBoxRoom ? -clamp(Number(boxRoomM.front) || 1.8, 0.8, 12.0) : -1.8;
+  const z1 = useBoxRoom ? clamp(Number(boxRoomM.back) || 2.2, 0.8, 12.0) : 2.2;
+  const y0 = clamp(Number(floorY) || -1.35, -2.20, -0.65);
+  const y1 = useBoxRoom && Number.isFinite(Number(boxRoomM.ceil))
+    ? clamp(Number(boxRoomM.ceil), 0.95, 3.20)
+    : clamp(2.75 + y0, 1.15, 2.35);
+
+  const hash3 = (ix, iy, iz) => {
+    let v = Math.imul((ix * 73856093) ^ (iy * 19349663) ^ (iz * 83492791), 2654435761) >>> 0;
+    v = ((v ^ (v >>> 13)) * 1274126177) >>> 0;
+    return ((v ^ (v >>> 16)) & 0xffff) / 65535.0;
+  };
+
   for (let i = 0; i < sectorCount; i++) {
     const yawDeg = (i / sectorCount) * 360 - 180;
     const pitchDeg = (i % 2 === 0) ? -4 : 4;
@@ -735,6 +809,135 @@ export function synthesizeTestRoomSweepFrames({
     const basis = buildCameraBasisFromEulerDeg(yawDeg, pitchDeg, 0);
     const tanHalfX = Math.tan((hfovDeg * DEG2RAD) * 0.5);
     const tanHalfY = tanHalfX * (frameHeight / frameWidth);
+
+    if (useBoxRoom) {
+      const yawRad = yawDeg * DEG2RAD;
+      const cx = -Math.sin(yawRad) * swingR;
+      const cy = 0;
+      const cz = -Math.cos(yawRad) * swingR;
+      const denomW = Math.max(1, frameWidth - 1);
+      const denomH = Math.max(1, frameHeight - 1);
+      const [fx, fy, fz] = basis.fwd;
+      const [rx, ry, rz] = basis.right;
+      const [ux, uy, uz] = basis.up;
+
+      for (let y = 0; y < frameHeight; y++) {
+        const ny = 1 - (2 * y) / denomH;
+        const rowDx = fx + ny * tanHalfY * ux;
+        const rowDy = fy + ny * tanHalfY * uy;
+        const rowDz = fz + ny * tanHalfY * uz;
+        for (let x = 0; x < frameWidth; x++) {
+          const nx = (2 * x) / denomW - 1;
+          const dx = rowDx + nx * tanHalfX * rx;
+          const dy = rowDy + nx * tanHalfX * ry;
+          const dz = rowDz + nx * tanHalfX * rz;
+
+          let t = 1e9;
+          let hitFace = 0; // 0=wallX, 1=floor/ceil, 2=wallZ
+          if (dx > 1e-9) {
+            const tx = (x1 - cx) / dx;
+            if (tx < t) { t = tx; hitFace = 0; }
+          } else if (dx < -1e-9) {
+            const tx = (x0 - cx) / dx;
+            if (tx < t) { t = tx; hitFace = 0; }
+          }
+          if (dz > 1e-9) {
+            const tz = (z1 - cz) / dz;
+            if (tz < t) { t = tz; hitFace = 2; }
+          } else if (dz < -1e-9) {
+            const tz = (z0 - cz) / dz;
+            if (tz < t) { t = tz; hitFace = 2; }
+          }
+          if (dy > 1e-9) {
+            const ty = (y1 - cy) / dy;
+            if (ty < t) { t = ty; hitFace = 1; }
+          } else if (dy < -1e-9) {
+            const ty = (y0 - cy) / dy;
+            if (ty < t) { t = ty; hitFace = 1; }
+          }
+
+          const hx = cx + t * dx;
+          const hy = cy + t * dy;
+          const hz = cz + t * dz;
+
+          const qx = Math.floor(hx * 3.2), qy = Math.floor(hy * 3.2), qz = Math.floor(hz * 3.2);
+          const mx = Math.floor(hx * 11.5), my = Math.floor(hy * 11.5), mz = Math.floor(hz * 11.5);
+          const hCoarse = hash3(qx, qy, qz);
+          const hFine = hash3(mx, my, mz);
+          const hTint = hash3(mz, qx, my);
+
+          let r = 132, g = 126, b = 118;
+          if (hitFace === 1 && dy < 0) {
+            // Warm larch/oak floor planks + board joints + fine grain (non-saturated [36..218])
+            const boardIdx = Math.floor(hx / 0.14);
+            const boardFrac = (hx / 0.14) - boardIdx;
+            const seam = (boardFrac < 0.045 || boardFrac > 0.955) ? 0.68 : 1.0;
+            const grain = 0.86 + 0.24 * hash3(boardIdx, 0, Math.floor(hz * 4.5)) + 0.10 * hFine;
+            r = (138 + 26 * hCoarse) * grain * seam;
+            g = (102 + 20 * hCoarse) * grain * seam;
+            b = (70 + 14 * hTint) * grain * seam;
+          } else if (hitFace === 1) {
+            // Coffered matte ceiling with subtle acoustic panel texture
+            const panelSeam = (Math.abs((hx - Math.round(hx * 1.25) / 1.25)) < 0.02 || Math.abs((hz - Math.round(hz * 1.25) / 1.25)) < 0.02) ? 0.84 : 1.0;
+            const base = (196 + 22 * hCoarse + 12 * hFine) * panelSeam;
+            r = base;
+            g = base - 3;
+            b = base - 8;
+          } else {
+            // Textured architectural walls: wainscoting below -0.45m, framed panels/window mullions, rich multi-scale blocks
+            const uWall = hitFace === 0 ? hz : hx;
+            const isFrontWindow = (hitFace === 2 && dz < 0 && Math.abs(hx - 0.35) < 0.72 && hy > -0.28 && hy < 0.78);
+            if (isFrontWindow) {
+              const mullion = (Math.abs(hx - 0.35) < 0.028 || Math.abs(hy - 0.25) < 0.028 || Math.abs(Math.abs(hx - 0.35) - 0.70) < 0.032) ? 1 : 0;
+              if (mullion) {
+                r = 78 + 18 * hFine;
+                g = 68 + 16 * hFine;
+                b = 58 + 14 * hFine;
+              } else {
+                r = 198 + 28 * hCoarse + 10 * hFine;
+                g = 188 + 24 * hCoarse + 10 * hFine;
+                b = 166 + 22 * hTint + 8 * hFine;
+              }
+            } else if (hy < -0.48) {
+              // Wood wainscoting + chair rail molding
+              const rail = hy > -0.53 ? 0.76 : 1.0;
+              const stile = Math.abs((uWall - Math.round(uWall * 2.0) / 2.0)) < 0.024 ? 0.80 : 1.0;
+              const base = (92 + 54 * hCoarse + 26 * hFine) * rail * stile;
+              r = base * 1.08;
+              g = base * 0.93;
+              b = base * 0.78;
+            } else {
+              // Textured upper walls with framed artwork / shelving grid + warm directional light gradient
+              const azApprox = Math.atan2(hx, -hz);
+              const winGlow = Math.max(0, Math.cos(azApprox - winAz)) * 22;
+              const gridEdge = (Math.abs((uWall - Math.round(uWall * 1.6) / 1.6)) < 0.022 || Math.abs((hy - Math.round(hy * 1.8) / 1.8)) < 0.020) ? 0.74 : 1.0;
+              const base = (76 + 96 * hCoarse + 36 * hFine + winGlow) * gridEdge;
+              r = base + 12 * hTint;
+              g = base * 0.95 + 8 * hFine;
+              b = base * 0.88 + 10 * (1 - hTint);
+            }
+          }
+
+          const o = (y * frameWidth + x) * 4;
+          rgba[o] = Math.round(clamp(r, 24, 238));
+          rgba[o + 1] = Math.round(clamp(g, 24, 238));
+          rgba[o + 2] = Math.round(clamp(b, 24, 238));
+          rgba[o + 3] = 255;
+        }
+      }
+      frames.push({
+        rgba,
+        width: frameWidth,
+        height: frameHeight,
+        yawDeg,
+        pitchDeg,
+        rollDeg: 0,
+        hfovDeg,
+        floorY: y0,
+        posM: [+cx.toFixed(5), +cy.toFixed(5), +cz.toFixed(5)],
+      });
+      continue;
+    }
 
     for (let y = 0; y < frameHeight; y++) {
       const ny = 1 - 2 * ((y + 0.5) / frameHeight);
@@ -1090,6 +1293,10 @@ export class RealRoomScannerController {
       pitchDeg: Number(frame.pitchDeg) || 0,
       rollDeg: Number(frame.rollDeg) || 0,
       hfovDeg: clamp(Number(frame.hfovDeg) || 68, 35, 115),
+      // camera position in metres (native ARKit world tracking); the stitcher uses it against handheld parallax
+      posM: Array.isArray(frame.posM) && frame.posM.length >= 3 && frame.posM.slice(0, 3).every((v) => Number.isFinite(Number(v)))
+        ? frame.posM.slice(0, 3).map(Number)
+        : null,
       tsMs: Date.now(),
     };
     if (Number.isFinite(Number(frame.floorY)) && Number(frame.floorY) < -0.45) {
@@ -1204,6 +1411,7 @@ export class RealRoomScannerController {
                 pitchDeg: snap.pitchDeg ?? this.getPoseSnapshot().pitchDeg,
                 rollDeg: snap.rollDeg ?? 0,
                 hfovDeg: snap.hfovDeg ?? 66,
+                posM: snap.position,
                 floorY: snap.floorY,
               });
             }
@@ -1294,6 +1502,7 @@ export class RealRoomScannerController {
     erpHeight = null,
     activate = true,
     hfovTrusted = false,
+    exposureLocked = false,
   } = {}) {
     const sourceFrames = Array.isArray(frames) && frames.length > 0
       ? frames
@@ -1314,18 +1523,40 @@ export class RealRoomScannerController {
     // 0. Image-based rotation / field-of-view / exposure refinement of the sweep (roomScanAlign.js, Claude branch):
     //    removes the doubled edges from timer-sampled poses and the assumed 68-degree hfov on the web path, and the
     //    exposure bands when AE could not be locked. Keeps the sensor poses when the overlaps are too weak to trust.
+    //    Native ARKit frames also carry the camera position: a handheld sweep turns the body, so the phone circles
+    //    ~0.2-0.4 m around the user and near walls / furniture land degrees apart in neighbouring frames whatever the
+    //    rotations. Then the stitch looks every direction up from each frame's own centre through a proxy sphere
+    //    (radius from the overlaps) and keeps the ARKit rotations (aligning them on the images under that parallax
+    //    only drifts them); synthetic bench +3.4 dB PSNR at 0.15-0.35 m swing (Claude branch round 19).
     let stitchFrames = sourceFrames;
     let scanAlign = null;
+    let parallax = null;
     try {
-      const refined = refineScanFramesForStitch(sourceFrames, { hfovTrusted: Boolean(hfovTrusted) });
-      scanAlign = { used: refined.ok, reason: refined.report.reason || null, hfovDeg: refined.report.hfovOut, ms: refined.report.ms };
-      if (refined.ok) stitchFrames = refined.frames;
+      if (hfovTrusted && sourceFrames.length >= 6 && sourceFrames.every((f) => Array.isArray(f.posM))) {
+        const m = [0, 1, 2].map((a) => sourceFrames.reduce((acc, f) => acc + f.posM[a], 0) / sourceFrames.length);
+        const centres = sourceFrames.map((f) => f.posM.map((v, a) => v - m[a]));
+        const est = estimateProxyRadius(sourceFrames, centres);
+        if (est) {
+          parallax = { centres, radiusM: est.radiusM };
+          scanAlign = { used: true, mode: 'parallaxProxy', radiusM: est.radiusM, spreadM: est.spreadM, ms: est.ms };
+          if (!exposureLocked) {
+            const g = correctScanGainsWithProxy(sourceFrames, centres, est.radiusM);
+            if (g.ok) stitchFrames = g.frames;
+          }
+        }
+      }
+      if (!parallax) {
+        const refined = refineScanFramesForStitch(sourceFrames, { hfovTrusted: Boolean(hfovTrusted) });
+        scanAlign = { used: refined.ok, reason: refined.report.reason || null, hfovDeg: refined.report.hfovOut, ms: refined.report.ms };
+        if (refined.ok) stitchFrames = refined.frames;
+      }
     } catch (_) {}
 
     // 1. Pose-assisted spherical ERP stitch + raised-cosine feather blend + zenith/nadir completion
     const stitched = stitchPoseFramesToErp(stitchFrames, {
       erpWidth: targetErpW,
       erpHeight: targetErpH,
+      parallax,
     });
 
     // 2. Calibrate metric floorY (prefer ARKit/ARCore plane anchor when detected, else -eyeHeightM)
@@ -1334,10 +1565,37 @@ export class RealRoomScannerController {
       : -clamp(Number(eyeHeightM) || 1.35, 0.75, 2.10);
     const ceilY = clamp(2.75 + calibratedFloorY, 1.15, 2.35);
 
+    // 2b. Native sweeps with camera positions: measure the room itself (one wall distance per azimuth column from
+    //     stereo over the overlaps, closed by the floor / ceiling planes). Synthetic bench at a 0.35 m swing: median
+    //     depth error 6-8% versus 15-29% for the assumed 2.35 x 2.55 m ellipse (Claude branch round 20).
+    let roomBox = null;
+    if (parallax) {
+      try {
+        roomBox = estimateScanRoomDepth(stitchFrames, parallax.centres, { floorY: calibratedFloorY, ceilY });
+      } catch (_) { roomBox = null; }
+    }
+    const wallNear = (deg) => {  // median measured wall distance within +-10 degrees of an azimuth
+      const n = roomBox.walls.length, c = Math.round(((deg / 360 + 0.5) * n) - 0.5), v = [];
+      for (let k = -Math.round(n / 36); k <= Math.round(n / 36); k++) v.push(roomBox.walls[((c + k) % n + n) % n]);
+      v.sort((a, b) => a - b);
+      return v[v.length >> 1];
+    };
+    if (parallax && scanAlign) {
+      scanAlign.roomBox = roomBox ? {
+        confident: roomBox.confident,
+        ms: roomBox.ms,
+        frontM: +wallNear(0).toFixed(3),
+        backM: +wallNear(180).toFixed(3),
+        leftM: +wallNear(-90).toFixed(3),
+        rightM: +wallNear(90).toFixed(3),
+      } : null;
+    }
+
     // 3. Lightweight metric 8-bit log-depth shell (`256x128`)
     const depthPack = buildMetricDepthFromErpAndFloor(stitched.rgba, stitched.width, stitched.height, {
       floorY: calibratedFloorY,
       ceilY,
+      wallsM: roomBox ? roomBox.walls : null,
     });
 
     // 4. Extract Order-2 Spherical Harmonics (`sh9`) + room ambient/key light direction
@@ -1371,8 +1629,9 @@ export class RealRoomScannerController {
       ceilY: depthPack.ceilY,
       dMinM: depthPack.dMinM,
       dMaxM: depthPack.dMaxM,
-      rx: 2.35,
-      rz: 2.55,
+      // measured on native sweeps (front wall for the screen placement, mean of the side walls), else the defaults
+      rx: roomBox ? +clamp((wallNear(-90) + wallNear(90)) / 2, 1.2, 6.0).toFixed(3) : 2.35,
+      rz: roomBox ? +clamp(wallNear(0), 1.2, 6.0).toFixed(3) : 2.55,
       coveredSectors,
       createdAtMs: nowMs,
       updatedAtMs: nowMs,
@@ -1432,6 +1691,8 @@ export class RealRoomScannerController {
       label: record.label,
       floorY: record.floorY,
       ceilY: record.ceilY,
+      rx: record.rx,
+      rz: record.rz,
       coveredSectors,
       lighting: record.lighting,
       sh9: record.sh9,
@@ -1450,8 +1711,9 @@ export class RealRoomScannerController {
     const list = frames.length >= ROOM_SCAN_MIN_SECTORS ? frames : [...this.capturedFrames];
     // Native ARKit frames carry hfov from the camera intrinsics; the web path assumes 68 deg (estimated from the loop).
     const hfovTrusted = String(this.lockMode || '').startsWith('native');
+    const exposureLocked = Boolean(this.aeAwbLocked);
     await this.stopScan();
-    return this.buildAndSaveRoomFromFrames(list, { hfovTrusted, ...opts });
+    return this.buildAndSaveRoomFromFrames(list, { hfovTrusted, exposureLocked, ...opts });
   }
 
   async renameRoom(roomId, newLabel) {
