@@ -805,6 +805,7 @@
     },
     {
       "id": "cl_home_cinema",
+      "version": "20261213-c22",
       "label": "私人影院",
       "shortLabel": "私人影院",
       "erp": "cl_home_cinema_erp.jpg",

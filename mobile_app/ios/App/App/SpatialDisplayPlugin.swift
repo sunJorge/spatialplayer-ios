@@ -1798,6 +1798,23 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             if !sh9.isEmpty {
                 lightingWithSh["sh9"] = sh9
             }
+            let clampedRx = min(max(rx.isFinite && rx > 0 ? rx : 2.35, 1.20), 6.00)
+            let clampedRz = min(max(rz.isFinite && rz > 0 ? rz : 2.55, 1.20), 6.00)
+            let clampedFloorY = min(max(floorY.isFinite ? floorY : -1.35, -2.20), -0.65)
+            let clampedCeilY = min(max(ceilY.isFinite ? ceilY : 1.40, 0.95), 2.60)
+            let roomMetricsDict: [String: Any] = [
+                "floorY": clampedFloorY,
+                "ceilY": clampedCeilY,
+                "roomHeightM": ((clampedCeilY - clampedFloorY) * 1000.0).rounded() / 1000.0,
+                "frontWallDistM": clampedRz,
+                "leftWallDistM": clampedRx,
+                "rightWallDistM": clampedRx,
+                "backWallDistM": clampedRz,
+                "minWallDistM": min(clampedRx, clampedRz),
+                "safeStageDistM": (min(1.65, clampedRz * 0.72) * 1000.0).rounded() / 1000.0,
+                "safeWalkRadiusM": (min(0.85, min(clampedRx, clampedRz) * 0.36) * 1000.0).rounded() / 1000.0,
+                "isOutdoor": false
+            ]
             var entry: [String: Any] = [
                 "id": rawId,
                 "version": "\(nowMs)",
@@ -1807,10 +1824,11 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "thumb": thumbFile,
                 "dMinM": dMinM,
                 "dMaxM": dMaxM,
-                "floorY": floorY,
-                "ceilY": ceilY,
-                "rx": rx,
-                "rz": rz,
+                "floorY": clampedFloorY,
+                "ceilY": clampedCeilY,
+                "rx": clampedRx,
+                "rz": clampedRz,
+                "roomMetrics": roomMetricsDict,
                 "swatches": swatches,
                 "lighting": lightingWithSh,
                 "createdAtMs": nowMs,

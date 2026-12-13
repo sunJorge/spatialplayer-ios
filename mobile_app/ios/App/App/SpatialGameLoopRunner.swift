@@ -1613,13 +1613,23 @@ public final class SpatialGameLoopRunner {
             const scanPng = await captureEvalPngDataUrl();
             const scanFile = targetClip + '__local_scan_room.png';
             const scanUp = await uploadPng(scanFile, scanPng);
+            const nativeFrontWallM = (scanPs && Number.isFinite(Number(scanPs.activeRoomFrontWallDistM)))
+              ? +Number(scanPs.activeRoomFrontWallDistM).toFixed(3)
+              : null;
+            const nativeRoomWidthM = (scanPs && Number.isFinite(Number(scanPs.activeRoomWidthM)))
+              ? +Number(scanPs.activeRoomWidthM).toFixed(3)
+              : null;
             const metalRenderedOk = Boolean(
               scanUp.saved &&
               scanPs &&
               scanPs.panoLoaded === true &&
               scanPs.activePanoKey === createdScanId &&
               scanPs.activeRoomHasDepthMesh === true &&
-              Number(scanPs.roomShellIdxCount) > 0
+              Number(scanPs.roomShellIdxCount) > 0 &&
+              nativeFrontWallM !== null &&
+              Math.abs(nativeFrontWallM - measuredRzM) < 0.05 &&
+              nativeRoomWidthM !== null &&
+              Math.abs(nativeRoomWidthM - measuredRxM * 2) < 0.08
             );
 
             // Rename in sandbox
@@ -1669,6 +1679,8 @@ public final class SpatialGameLoopRunner {
               scanAlign,
               measuredRxM,
               measuredRzM,
+              nativeFrontWallM,
+              nativeRoomWidthM,
               metalRenderedOk,
               roomShellIdxCount: scanPs ? Number(scanPs.roomShellIdxCount) : 0,
               renameOk,

@@ -4866,6 +4866,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         snap["hasSh9"] = ((curManifestEntry?.sh9?.count ?? 0) >= 9)
         snap["activeRoomHasDepthMesh"] = activeRoomHasDepthMesh
         snap["roomShellIdxCount"] = roomShellIdxCount
+        if let me = curManifestEntry {
+            snap["activeRoomFrontWallDistM"] = Double(me.frontWallDistM)
+            if let rw = me.roomWidthM {
+                snap["activeRoomWidthM"] = Double(rw)
+            }
+            if let rd = me.roomDepthM {
+                snap["activeRoomDepthM"] = Double(rd)
+            }
+        }
         snap["loadedMeshes"] = activeRoomMeshes.map { m -> [String: Any] in
             let sc = max(0.001, m.spec.scale)
             let dx = Double(max(0.0, m.bboxMax.x - m.bboxMin.x) * sc)
@@ -9063,6 +9072,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 if let rb = manifestEntry?.roomBox {
                     return max(1.5, abs(rb.left) + abs(rb.right))
                 }
+                if let rw = manifestEntry?.roomWidthM {
+                    return max(1.5, rw)
+                }
                 if let me = manifestEntry {
                     return max(1.5, me.safeWalkRadiusM * 2.4)
                 }
@@ -9071,6 +9083,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomDepthM: {
                 if let rb = manifestEntry?.roomBox {
                     return max(1.5, abs(rb.front) + abs(rb.back))
+                }
+                if let rd = manifestEntry?.roomDepthM {
+                    return max(1.5, rd)
                 }
                 if let me = manifestEntry {
                     return max(1.5, me.frontWallDistM * 2.0)
@@ -13246,6 +13261,8 @@ private struct RoomManifestEntry: Sendable {
     var ceilY: Float = 1.65
     var safeWalkRadiusM: Float = 1.35
     var frontWallDistM: Float = 3.0
+    var roomWidthM: Float? = nil
+    var roomDepthM: Float? = nil
     var isOutdoor: Bool = false
     var ambientRgb: SIMD3<Float>? = nil
     var keyDir: SIMD3<Float>? = nil
@@ -14818,9 +14835,28 @@ private enum SpzCodec {
             let rmDict = rd["roomMetrics"] as? [String: Any] ?? [:]
             let isDefaultOutdoor = (roomId == "alpine_terrace" || roomId == "sky_lounge")
             let isOutdoor = manifestBool(rmDict, ["isOutdoor", "is_outdoor"]) ?? isDefaultOutdoor
-            let ceilY = manifestFloat(rmDict, ["ceilY", "ceil_y"], isOutdoor ? 3.50 : 1.36)
-            let safeWalkRadiusM = manifestFloat(rmDict, ["safeWalkRadiusM", "safe_walk_radius_m"], isOutdoor ? 1.35 : 0.68)
-            let frontWallDistM = manifestFloat(rmDict, ["frontWallDistM", "front_wall_dist_m"], isOutdoor ? 30.0 : 2.20)
+            let topRx = manifestFloat(rd, ["rx", "roomRadiusXM"], -1.0)
+            let topRz = manifestFloat(rd, ["rz", "roomRadiusZM"], -1.0)
+            let validTopRx: Float? = (topRx.isFinite && topRx >= 0.8) ? min(max(topRx, 1.2), 6.0) : nil
+            let validTopRz: Float? = (topRz.isFinite && topRz >= 0.8) ? min(max(topRz, 1.2), 6.0) : nil
+            let topCeilY = manifestFloat(rd, ["ceilY", "ceil_y"], Float.nan)
+            let fallbackCeilY: Float = (topCeilY.isFinite && topCeilY > floorY + 0.8) ? topCeilY : (isOutdoor ? 3.50 : 1.36)
+            let ceilY = manifestFloat(rmDict, ["ceilY", "ceil_y"], fallbackCeilY)
+            let fallbackSafeWalkM: Float = (validTopRx != nil && validTopRz != nil)
+                ? min(0.85, min(validTopRx!, validTopRz!) * 0.36)
+                : (isOutdoor ? 1.35 : 0.68)
+            let safeWalkRadiusM = manifestFloat(rmDict, ["safeWalkRadiusM", "safe_walk_radius_m"], fallbackSafeWalkM)
+            let fallbackFrontWallM: Float = validTopRz ?? (isOutdoor ? 30.0 : 2.20)
+            let frontWallDistM = manifestFloat(rmDict, ["frontWallDistM", "front_wall_dist_m"], fallbackFrontWallM)
+            let rmLeftW = manifestFloat(rmDict, ["leftWallDistM", "left_wall_dist_m"], -1.0)
+            let rmRightW = manifestFloat(rmDict, ["rightWallDistM", "right_wall_dist_m"], -1.0)
+            let rmBackW = manifestFloat(rmDict, ["backWallDistM", "back_wall_dist_m"], -1.0)
+            let roomWidthM: Float? = (rmLeftW > 0.3 && rmRightW > 0.3)
+                ? (rmLeftW + rmRightW)
+                : (validTopRx != nil ? (validTopRx! * 2.0) : nil)
+            let roomDepthM: Float? = (frontWallDistM > 0.3 && rmBackW > 0.3)
+                ? (frontWallDistM + rmBackW)
+                : (validTopRz != nil ? (validTopRz! * 2.0) : nil)
             let ltDict = rd["lighting"] as? [String: Any] ?? [:]
             let ambientRgb = manifestVec3(ltDict["ambientRgb"] ?? ltDict["ambient_rgb"])
             let keyDir = manifestVec3(ltDict["keyDir"] ?? ltDict["key_dir"])
@@ -14899,6 +14935,8 @@ private enum SpzCodec {
                 ceilY: ceilY,
                 safeWalkRadiusM: safeWalkRadiusM,
                 frontWallDistM: frontWallDistM,
+                roomWidthM: roomWidthM,
+                roomDepthM: roomDepthM,
                 isOutdoor: isOutdoor,
                 ambientRgb: ambientRgb,
                 keyDir: keyDir,

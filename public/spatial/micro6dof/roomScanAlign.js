@@ -548,9 +548,9 @@ function sweepPrep(frames, centres) {
     const c = Array.isArray(centres) ? centres[k] : null;
     if (f && f.rgba && f.width >= 32 && f.height >= 24 && Array.isArray(c) && c.length >= 3 && c.slice(0, 3).every(Number.isFinite)) list.push({ f, k, c: c.slice(0, 3) });
   });
-  if (list.length < 6 || list.length !== frames.length) return null;
+  if (list.length < 6) return null;
   const w0 = list[0].f.width | 0, h0 = list[0].f.height | 0;
-  if (list.some((e) => (e.f.width | 0) !== w0 || (e.f.height | 0) !== h0)) return null;
+  if (frames.some((f) => !f || (f.width | 0) !== w0 || (f.height | 0) !== h0)) return null;
   const m = [0, 1, 2].map((a) => list.reduce((acc, e) => acc + e.c[a], 0) / list.length);
   const spreadM = Math.sqrt(list.reduce((acc, e) => acc + (e.c[0] - m[0]) ** 2 + (e.c[1] - m[1]) ** 2 + (e.c[2] - m[2]) ** 2, 0) / list.length);
   list.sort((a, b) => ((Number(a.f.yawDeg) || 0) % 360 + 360) % 360 - ((Number(b.f.yawDeg) || 0) % 360 + 360) % 360);
@@ -621,7 +621,7 @@ export function correctScanGainsWithProxy(frames, centres, radiusM) {
   for (let k = 0; k < n; k++) if (gaps[k] <= S.hfov - 8) pairs.push({ i: k, j: (k + 1) % n });
   const gains = estimateGains(list.map((e) => e.f), R, cam, pairs, (i, j) => ({ ci: list[i].c, cj: list[j].c, Dm: radiusM }));
   if (!gains) return { ok: false, frames, gains: null };
-  const out = frames.slice(), inOrder = new Array(n);
+  const out = frames.slice(), inOrder = new Array(frames.length).fill(null);
   list.forEach((e, idx) => { out[e.k] = { ...e.f, rgba: applyGains(e.f, gains[idx]) }; inOrder[e.k] = gains[idx].map((v) => +v.toFixed(3)); });
   return { ok: true, frames: out, gains: inOrder };
 }
@@ -645,6 +645,7 @@ export function estimateScanRoomDepth(frames, centres, { floorY = -1.35, ceilY =
   const { w: lw, h: lh, s } = L[0];
   const kxs = (cam.w0 - 1) * 0.5, kys = (cam.h0 - 1) * 0.5, off = (s - 1) * 0.5;
   const W = width | 0, H = height | 0;
+  if (W < 16 || H < 8) return null;
   const fy = Math.min(-0.5, Number(floorY) || -1.35);
   const cy = Number.isFinite(Number(ceilY)) && Number(ceilY) > 0.3 ? Number(ceilY) : Math.min(2.35, Math.max(1.15, 2.75 + fy));
   const planeDepth = (D, el) => {

@@ -1532,9 +1532,12 @@ export class RealRoomScannerController {
     let scanAlign = null;
     let parallax = null;
     try {
-      if (hfovTrusted && sourceFrames.length >= 6 && sourceFrames.every((f) => Array.isArray(f.posM))) {
-        const m = [0, 1, 2].map((a) => sourceFrames.reduce((acc, f) => acc + f.posM[a], 0) / sourceFrames.length);
-        const centres = sourceFrames.map((f) => f.posM.map((v, a) => v - m[a]));
+      const isValidPos3 = (p) => Array.isArray(p) && p.length >= 3
+        && Number.isFinite(Number(p[0])) && Number.isFinite(Number(p[1])) && Number.isFinite(Number(p[2]));
+      const posFrames = sourceFrames.filter((f) => isValidPos3(f?.posM));
+      if (hfovTrusted && posFrames.length >= 6) {
+        const m = [0, 1, 2].map((a) => posFrames.reduce((acc, f) => acc + Number(f.posM[a]), 0) / posFrames.length);
+        const centres = sourceFrames.map((f) => (isValidPos3(f?.posM) ? [0, 1, 2].map((a) => Number(f.posM[a]) - m[a]) : null));
         const est = estimateProxyRadius(sourceFrames, centres);
         if (est) {
           parallax = { centres, radiusM: est.radiusM };
