@@ -320,13 +320,26 @@ public final class SpatialGameLoopRunner {
                     }
                     scDict["zero_headlock_pose_fusion"] = fusionSnap
 
-                    // 11. Merge live render-loop binaural voice linkage with Swift MTAudioProcessingTap CoreAudio PCM self-test
-                    let hwBinaural = SpatialHdrMetalView.runNativeBinauralVoiceSelfTest()
+                    // 11. Merge live render-loop binaural voice linkage with Swift MTAudioProcessingTap + CoreAudio PCM DSP self-test (bounded 3s timeout)
+                    var hwBinaural: [String: Any] = ["skipped": false, "ok": false, "error": "binaural_selftest_timeout"]
+                    let bLock = NSLock()
+                    let bSem = DispatchSemaphore(value: 0)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let res = SpatialHdrMetalView.runNativeBinauralVoiceSelfTest()
+                        bLock.lock()
+                        hwBinaural = res
+                        bLock.unlock()
+                        bSem.signal()
+                    }
+                    _ = bSem.wait(timeout: .now() + 3.0)
+                    bLock.lock()
+                    let hwBinauralSnap = hwBinaural
+                    bLock.unlock()
                     var binauralCombined: [String: Any] = (scDict["ios_binaural_spatial_voice"] as? [String: Any]) ?? [:]
                     let jsBinauralSkipped = (binauralCombined["skipped"] as? Bool) == true
                     let jsLiveOk = jsBinauralSkipped ? true : ((binauralCombined["liveRenderLoopOk"] as? Bool) ?? true)
-                    let hwOk = (hwBinaural["ok"] as? Bool) == true
-                    for (bk, bv) in hwBinaural {
+                    let hwOk = (hwBinauralSnap["ok"] as? Bool) == true
+                    for (bk, bv) in hwBinauralSnap {
                         binauralCombined[bk] = bv
                     }
                     binauralCombined["skipped"] = false

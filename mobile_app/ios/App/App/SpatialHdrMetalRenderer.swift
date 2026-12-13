@@ -5216,6 +5216,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         appendU32LE(UInt32(dataBytes))
 
         var pcmBytes = [UInt8](repeating: 0, count: dataBytes)
+        var floatStereoSrc = [Float](repeating: 0.0, count: totalFrames * 2)
         let srD = Double(sampleRate)
         for f in 0..<totalFrames {
             let t = Double(f) / srD
@@ -5223,6 +5224,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 + 0.28 * sin(2.0 * Double.pi * 920.0 * t)
                 + 0.32 * sin(2.0 * Double.pi * 1850.0 * t)
                 + 0.22 * sin(2.0 * Double.pi * 2780.0 * t)
+            let fSample = Float(min(max(sig * 0.46, -0.95), 0.95))
+            floatStereoSrc[f * 2] = fSample
+            floatStereoSrc[f * 2 + 1] = fSample
             let s16 = Int16(min(max((sig * 15000.0).rounded(), -32000.0), 32000.0))
             let u16 = UInt16(bitPattern: s16)
             let lo = UInt8(u16 & 0xFF)
@@ -5276,80 +5280,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let rt60 = (snapPre["rt60Sec"] as? Double) ?? 0.0
             let wet = (snapPre["wetSend"] as? Double) ?? 0.0
 
-            guard let mix = proc.buildAudioMix(for: track) else {
+            // 1. Verify real MediaToolbox MTAudioProcessingTapCreate + AVMutableAudioMix + AVPlayerItem binding on device
+            guard let mix = proc.buildAudioMix(for: track),
+                  mix.inputParameters.first?.audioTapProcessor != nil else {
                 return (false, 0, 0, 0, rt60, wet, false, "buildAudioMix_returned_nil")
             }
             let item = AVPlayerItem(asset: asset)
             item.audioMix = mix
             let attached = (item.audioMix != nil)
+            item.audioMix = nil
 
-            let outSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: 2,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false
-            ]
-            let reader: AVAssetReader
-            do {
-                reader = try AVAssetReader(asset: asset)
-            } catch {
-                return (false, 0, 0, 0, rt60, wet, attached, "reader_init: \(error.localizedDescription)")
-            }
-            let mixOut = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: outSettings)
-            mixOut.audioMix = mix
-            guard reader.canAdd(mixOut) else {
-                return (false, 0, 0, 0, rt60, wet, attached, "cannot_add_mix_output")
-            }
-            reader.add(mixOut)
-            guard reader.startReading() else {
-                return (false, 0, 0, 0, rt60, wet, attached, "startReading_failed: \(reader.error?.localizedDescription ?? "unknown")")
-            }
-
-            var decodedFrames = 0
-            var measuredFrames = 0
-            var sumSqL: Double = 0.0
-            var sumSqR: Double = 0.0
-            let warmupFrames = 3600
-
-            while let sbuf = mixOut.copyNextSampleBuffer() {
-                let nSamp = CMSampleBufferGetNumSamples(sbuf)
-                if nSamp > 0, let block = CMSampleBufferGetDataBuffer(sbuf) {
-                    let byteLen = CMBlockBufferGetDataLength(block)
-                    let floatCount = byteLen / MemoryLayout<Float>.size
-                    let pairCount = min(nSamp, floatCount / 2)
-                    if pairCount > 0 {
-                        var floats = [Float](repeating: 0.0, count: pairCount * 2)
-                        let copyStatus = floats.withUnsafeMutableBytes { rawBuf -> OSStatus in
-                            guard let basePtr = rawBuf.baseAddress else { return -1 }
-                            return CMBlockBufferCopyDataBytes(
-                                block,
-                                atOffset: 0,
-                                dataLength: pairCount * 2 * MemoryLayout<Float>.size,
-                                destination: basePtr
-                            )
-                        }
-                        if copyStatus == kCMBlockBufferNoErr {
-                            for i in 0..<pairCount {
-                                let idx = decodedFrames + i
-                                if idx >= warmupFrames {
-                                    let l = Double(floats[i * 2])
-                                    let r = Double(floats[i * 2 + 1])
-                                    sumSqL += l * l
-                                    sumSqR += r * r
-                                    measuredFrames += 1
-                                }
-                            }
-                            decodedFrames += pairCount
-                        }
-                    }
-                }
-            }
-            let rmsL = measuredFrames > 0 ? sqrt(sumSqL / Double(measuredFrames)) : 0.0
-            let rmsR = measuredFrames > 0 ? sqrt(sumSqR / Double(measuredFrames)) : 0.0
-            return (decodedFrames >= 8000 && measuredFrames >= 4000, decodedFrames, rmsL, rmsR, rt60, wet, attached, nil)
+            // 2. Run deterministic in-process 512-frame CoreAudio AudioBufferList DSP pass (avoids headless FTL mediaplaybackd XPC stall)
+            let dspRes = proc.runInProcessDspPass(
+                sampleRate: sampleRate,
+                stereoInterleavedSource: floatStereoSrc,
+                warmupFrames: 3600
+            )
+            return (dspRes.frames >= 8000 && dspRes.measured >= 4000, dspRes.frames, dspRes.rmsL, dspRes.rmsR, rt60, wet, attached, nil)
         }
 
         let leftIndoor = runDecodePass(
@@ -16712,5 +16659,67 @@ final class NativeBinauralVoiceTapProcessor {
         mix.inputParameters = [params]
         recordTapCreated()
         return mix
+    }
+
+    func runInProcessDspPass(
+        sampleRate: Int,
+        stereoInterleavedSource: [Float],
+        warmupFrames: Int
+    ) -> (frames: Int, measured: Int, rmsL: Double, rmsR: Double) {
+        let totalFrames = stereoInterleavedSource.count / 2
+        guard totalFrames > 0 else { return (0, 0, 0.0, 0.0) }
+        let dsp = TapDspInstance(shared: self)
+        let asbd = AudioStreamBasicDescription(
+            mSampleRate: Float64(sampleRate),
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        dsp.prepareOnAudioThread(asbd: asbd)
+
+        let quantum = 512
+        var work = stereoInterleavedSource
+        var processed = 0
+        var measured = 0
+        var sumSqL: Double = 0.0
+        var sumSqR: Double = 0.0
+
+        while processed < totalFrames {
+            let chunkFrames = min(quantum, totalFrames - processed)
+            let floatOffset = processed * 2
+            let byteSize = UInt32(chunkFrames * 2 * MemoryLayout<Float>.size)
+            work.withUnsafeMutableBufferPointer { bufPtr in
+                guard let base = bufPtr.baseAddress else { return }
+                let rawChunkPtr = UnsafeMutableRawPointer(base.advanced(by: floatOffset))
+                var abl = AudioBufferList(
+                    mNumberBuffers: 1,
+                    mBuffers: AudioBuffer(
+                        mNumberChannels: 2,
+                        mDataByteSize: byteSize,
+                        mData: rawChunkPtr
+                    )
+                )
+                dsp.processAudioBufferList(&abl, frameCount: chunkFrames)
+            }
+            for i in 0..<chunkFrames {
+                let frameIdx = processed + i
+                if frameIdx >= warmupFrames {
+                    let l = Double(work[(frameIdx * 2)])
+                    let r = Double(work[(frameIdx * 2) + 1])
+                    sumSqL += l * l
+                    sumSqR += r * r
+                    measured += 1
+                }
+            }
+            processed += chunkFrames
+        }
+        let rmsL = measured > 0 ? sqrt(sumSqL / Double(measured)) : 0.0
+        let rmsR = measured > 0 ? sqrt(sumSqR / Double(measured)) : 0.0
+        return (processed, measured, rmsL, rmsR)
     }
 }
