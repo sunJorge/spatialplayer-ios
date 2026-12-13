@@ -33,6 +33,7 @@ import { VrStatusNotices } from './vrStatusNotices.js';
 import { ScreenWakeLock } from './screenWakeLock.js';
 import { VrRemoteInput } from './vrRemoteInput.js';
 import { MonoToast } from './monoToast.js';
+import { SpatialAudioEngine } from './spatialAudio.js';
 import { initUpdaterAtBoot } from '../v2/appUpdater.js';
 
 const SERVER_STORAGE_KEY = 'micro6dof_server_url';
@@ -514,9 +515,14 @@ const initialEnvRawParam = qs.get('env');
 const savedLastEnvRaw = (!initialEnvRawParam && !captureMode && !evalMode && qs.get('simSmoke') !== '1')
   ? readSavedLastEnvId()
   : '';
+// Claude branch: a first launch (no URL env, nothing remembered) opens in a photoreal scene instead of the old
+// low-poly-prop terrace. Automation (navigator.webdriver), capture and eval runs keep the historical default.
+const PHOTOREAL_DEFAULT_ENV = 'cl_alpine_deck';
+const usePhotorealDefault = !initialEnvRawParam && !savedLastEnvRaw && !captureMode && !evalMode
+  && qs.get('simSmoke') !== '1' && !(typeof navigator !== 'undefined' && navigator.webdriver);
 let pendingInitialEnvParam = (initialEnvRawParam || savedLastEnvRaw)
   ? String(initialEnvRawParam || savedLastEnvRaw).trim().toLowerCase()
-  : '';
+  : (usePhotorealDefault ? PHOTOREAL_DEFAULT_ENV : '');
 const initialEnvId = normalizeSpatialEnvId(
   initialEnvRawParam || savedLastEnvRaw || (captureMode && initialMode !== 'sbs' ? 'vision_void' : 'alpine_terrace')
 );
@@ -1325,6 +1331,79 @@ const vrStatusNotices = new VrStatusNotices({
 });
 // Non-VR bottom pill toast so notices (posture switches, loading, tracking loss) are visible outside VR too.
 const monoToast = new MonoToast();
+// Claude branch: spatial audio (scene ambience + clip audio anchored at the window), see spatialAudio.js.
+const spatialAudio = new SpatialAudioEngine({ video });
+const btnAmbience = document.getElementById('btn-ambience');
+function updateAmbienceButtonHud() {
+  if (!btnAmbience) return;
+  const on = spatialAudio.isEnabled();
+  btnAmbience.textContent = on ? '环境声: 开' : '环境声: 关';
+  btnAmbience.classList.toggle('is-active', on);
+  btnAmbience.setAttribute('aria-pressed', on ? 'true' : 'false');
+}
+if (!captureMode) {
+  const unlockSpatialAudio = () => { spatialAudio.unlock(); };
+  ['pointerdown', 'touchend', 'keydown'].forEach((ev) => window.addEventListener(ev, unlockSpatialAudio, { passive: true }));
+}
+btnAmbience?.addEventListener('click', () => {
+  spatialAudio.unlock();
+  spatialAudio.setEnabled(!spatialAudio.isEnabled());
+  updateAmbienceButtonHud();
+});
+updateAmbienceButtonHud();
+// Claude branch: Apple-style theater dim. While the clip plays in window/immersive mode the photoreal room's exposure
+// eases down (video bounce light is added after the dim, so the screen visibly lights the darker room) and eases back on
+// pause, background removal or bullet time. Levels: off / light / standard (persisted).
+const THEATER_DIM_KEY = 'micro6dof.theaterDim.v1';
+const THEATER_DIM_LEVELS = ['off', 'light', 'standard'];
+const THEATER_DIM_LABELS = { off: '调暗: 关', light: '调暗: 轻', standard: '调暗: 标准' };
+let theaterDimLevel = (() => {
+  try { const v = localStorage.getItem(THEATER_DIM_KEY); return THEATER_DIM_LEVELS.includes(v) ? v : 'light'; } catch (_) { return 'light'; }
+})();
+let theaterDimValue = 1.0;
+let theaterDimPushed = 1.0;
+let theaterDimForce = null; // test hook: force playing=true
+const btnTheaterDim = document.getElementById('btn-theater-dim');
+function updateTheaterDimButtonHud() {
+  if (!btnTheaterDim) return;
+  btnTheaterDim.textContent = THEATER_DIM_LABELS[theaterDimLevel] || '调暗';
+  btnTheaterDim.classList.toggle('is-active', theaterDimLevel !== 'off');
+  btnTheaterDim.setAttribute('aria-pressed', theaterDimLevel !== 'off' ? 'true' : 'false');
+}
+function setTheaterDimLevel(level) {
+  theaterDimLevel = THEATER_DIM_LEVELS.includes(level) ? level : 'light';
+  try { localStorage.setItem(THEATER_DIM_KEY, theaterDimLevel); } catch (_) {}
+  updateTheaterDimButtonHud();
+  return theaterDimLevel;
+}
+function computeTheaterDimTarget() {
+  if (theaterDimLevel === 'off') return 1.0;
+  const nativeMedia = Boolean(state.nativePlayerV2Active || state.nativeHdrMetalActive);
+  const playing = theaterDimForce ?? (nativeMedia ? Boolean(state.nativeHdrPlaying) : !video.paused);
+  if (!state.ready || !playing || state.videoBgRemoved || state.bulletActive) return 1.0;
+  const meanLuma = Number(getRoomMetadata(state.envId || 'alpine_terrace')?.lighting?.meanLumaLin);
+  // Bright daylight rooms dim the most; an already-dark cinema barely changes.
+  const std = Number.isFinite(meanLuma) ? Math.min(0.85, Math.max(0.4, 0.4 + (0.12 - meanLuma) * 2.5)) : 0.55;
+  return theaterDimLevel === 'standard' ? std : 1 - (1 - std) * 0.5;
+}
+function updateTheaterDim(dtSec) {
+  const target = computeTheaterDimTarget();
+  const tau = target < theaterDimValue ? 0.45 : 0.3;
+  const k = 1 - Math.exp(-Math.max(0, Math.min(0.1, Number(dtSec) || 0.016)) / tau);
+  theaterDimValue += (target - theaterDimValue) * k;
+  if (Math.abs(target - theaterDimValue) < 0.002) theaterDimValue = target;
+  const clampedEnvDim = +Math.max(0.2, Math.min(1.0, Number(theaterDimValue) || 1.0)).toFixed(3);
+  renderer?.spatialEnv?.setEnvDim?.(clampedEnvDim);
+  if (state.nativePlayerV2Active && (Math.abs(clampedEnvDim - theaterDimPushed) > 0.02 || (theaterDimValue === target && Math.abs(theaterDimPushed - clampedEnvDim) > 1e-4))) {
+    theaterDimPushed = clampedEnvDim;
+    try { window.Capacitor?.Plugins?.SpatialDisplay?.setViewConfig?.({ envDim: clampedEnvDim })?.catch?.(() => {}); } catch (_) {}
+  }
+}
+btnTheaterDim?.addEventListener('click', () => {
+  const i = THEATER_DIM_LEVELS.indexOf(theaterDimLevel);
+  setTheaterDimLevel(THEATER_DIM_LEVELS[(i + 1) % THEATER_DIM_LEVELS.length]);
+});
+updateTheaterDimButtonHud();
 vrBoxUi.onToast = (text, ms) => {
   if (!captureMode && state.viewMode !== 'sbs') monoToast.show(text, ms);
 };
@@ -1601,6 +1680,7 @@ try {
   renderer = new VisionWindowRenderer(canvas, {
     featherOverride,
     captureMode,
+    showFrustumWalls: qs.get('walls') === '1',
     overrideTier: qs.get('tier') || null,
     viewMode: state.viewMode,
     vrCalib: vrBoxUi.getCalib(),
@@ -1616,6 +1696,7 @@ try {
     });
   }
   renderer.setEnvironment(state.envId);
+  spatialAudio.setScene(state.envId, getRoomMetadata(state.envId));
   renderer.setQualityPreference(state.qualityPreference);
   renderer.setPlacementPose(state.placementPose);
   applyWideAngleMode(readWideAngleMode());
@@ -1711,8 +1792,15 @@ function formatEnvSelectOptionText(entry) {
   return lbl;
 }
 
+// Claude branch: photoreal manifest scenes first in the scene list (window select + VR panel), older ones after.
+const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_home_cinema'];
+function orderEnvCatalog(list) {
+  const rank = (id) => { const i = PHOTOREAL_ENV_ORDER.indexOf(id); return i < 0 ? PHOTOREAL_ENV_ORDER.length : i; };
+  return list.map((e, i) => ({ e, i })).sort((a, b) => (rank(a.e.id) - rank(b.e.id)) || (a.i - b.i)).map((x) => x.e);
+}
+
 function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
-  const list = Array.isArray(catalog) && catalog.length > 0 ? catalog : getSpatialEnvCatalog();
+  const list = orderEnvCatalog(Array.isArray(catalog) && catalog.length > 0 ? catalog : getSpatialEnvCatalog());
   state.envCatalog = list;
   if (envSelect) {
     const prevSig = Array.from(envSelect.options).map((o) => `${o.value}\t${o.textContent}`).join('\n');
@@ -3181,10 +3269,12 @@ function buildNativeV2ViewConfigPayload() {
   let effWindowDistM = userCustomDist
     ? calib.windowDistM
     : (cooptOptics.recommendedWindowDistM ?? calib.windowDistM);
-  if (isIndoorArchRoom && !userCustomDist && !state.immersiveTheater && Number.isFinite(smartMatch?.smartDistM)) {
+  // Same rule as the Web renderer: a bg-removed subject is never 'immersive', so it must stay inside indoor rooms (R5).
+  const nativeEffImmersive = Boolean(state.immersiveTheater && !state.videoBgRemoved);
+  if (isIndoorArchRoom && !userCustomDist && !nativeEffImmersive && Number.isFinite(smartMatch?.smartDistM)) {
     const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
     const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
-    if (effWindowDistM > maxInsideM) {
+    if (effWindowDistM > maxInsideM || (state.videoBgRemoved && effWindowDistM > smartMatch.smartDistM)) {
       effWindowDistM = smartMatch.smartDistM;
     }
   }
@@ -3205,7 +3295,10 @@ function buildNativeV2ViewConfigPayload() {
     hdrTuning: { ...state.hdrTuning },
     environmentId: state.envId || 'alpine_terrace',
     immersiveTheater: Boolean(state.immersiveTheater),
+    envDim: +Math.max(0.2, Math.min(1.0, Number(theaterDimValue) || 1.0)).toFixed(3),
     videoBgRemoved: Boolean(state.videoBgRemoved),
+    // Claude R1: Web hides the content-frustum wall mesh by default (black ring); native can follow this flag.
+    showFrustumWalls: Boolean(renderer?.frustumWallsVisible),
     placementPose: { ...state.placementPose },
     postureMode: getActivePostureMode(),
     bulletTransform,
@@ -4499,6 +4592,8 @@ function buildVrGazeMetaState(sampled) {
     poseSource: sampled.source,
     poseLabel,
     trackingMode: poseController.source === 'native' ? poseController.nativeMode : state.trackingPreference,
+    ambienceOn: spatialAudio.isEnabled(),
+    theaterDimLevel,
     fps: state.fps,
     qualityPreference: state.qualityPreference,
     usingMobileStream: Boolean(state.usingMobileStream),
@@ -4959,6 +5054,7 @@ function setEnvironment(rawEnvId) {
   }
   syncPoseTranslationGain(vrBoxUi.getCalib());
   if (renderer) renderer.setEnvironment(next);
+  spatialAudio.setScene(next, getRoomMetadata(next));
   syncRoom6DofUi(true);
   if (changed && state.clipId && !captureMode && !evalMode) {
     applyClipSceneTuningForPair(state.clipId, next, { preserveExplicitPose: false, resetToSmartOnMiss: true });
@@ -6025,6 +6121,16 @@ function handleVrAction(actionId, payload = null) {
         vrBoxUi.showToast(`已切换场景: ${getEnvLabel(state.envId)}`);
       }
       break;
+    case 'toggleAmbience':
+      spatialAudio.unlock();
+      spatialAudio.setEnabled(!spatialAudio.isEnabled());
+      updateAmbienceButtonHud();
+      break;
+    case 'cycleTheaterDim': {
+      const i = THEATER_DIM_LEVELS.indexOf(theaterDimLevel);
+      setTheaterDimLevel(THEATER_DIM_LEVELS[(i + 1) % THEATER_DIM_LEVELS.length]);
+      break;
+    }
     case 'toggleVideoBgRemoved':
       toggleVideoBgRemoved({ toast: true });
       break;
@@ -6950,6 +7056,31 @@ async function runRealtimeBench(durationSec = 2.0) {
   };
 }
 
+// Feeds the spatial audio listener with the head pose and the window position (cheap; no-op until unlocked).
+function updateSpatialAudioFrame() {
+  if (!spatialAudio.ctx) return;
+  if (renderer?.deviceTier && spatialAudio.lowPower !== Boolean(renderer.deviceTier.isMobilePerf)) {
+    spatialAudio.setLowPower(Boolean(renderer.deviceTier.isMobilePerf));
+  }
+  const nativeMedia = Boolean(state.nativePlayerV2Active || state.nativeHdrMetalActive);
+  let headPos = null;
+  let headQuat = null;
+  const tel = state.nativePoseTelemetry;
+  if (state.nativePlayerV2Active && tel?.headPos && tel?.headQuat) {
+    headPos = [tel.headPos[0], tel.headPos[1], tel.headPos[2]];
+    headQuat = [tel.headQuat[0], tel.headQuat[1], tel.headQuat[2], tel.headQuat[3]];
+  } else if (renderer?.worldCamera) {
+    const cam = renderer.worldCamera;
+    headPos = [cam.position.x, cam.position.y, cam.position.z];
+    headQuat = [cam.quaternion.x, cam.quaternion.y, cam.quaternion.z, cam.quaternion.w];
+  }
+  const c = renderer?._winCenterWScratch;
+  const windowPos = c ? [c.x, c.y, c.z] : null;
+  const playing = nativeMedia ? Boolean(state.nativeHdrPlaying) : !video.paused;
+  const clipAudible = Boolean(state.meta?.has_audio) && !video.muted && playing && !state.bulletActive;
+  spatialAudio.update({ headPos, headQuat, windowPos, clipAudible, useClipRouting: !nativeMedia });
+}
+
 function rafLoop(now) {
   try {
     const dtSec = recordFrameDelta(now);
@@ -6958,6 +7089,9 @@ function rafLoop(now) {
       if (state.ready || bulletStandbyReady) {
         renderCurrentFrame(false, dtSec);
         updatePoseHud(false);
+        updateSpatialAudioFrame();
+        updateTheaterDim(dtSec);
+        renderer?.spatialEnv?.tickAlive?.(now / 1000);
       } else if (state.viewMode === 'sbs' && !captureMode) {
         // Deadlock-free 60fps SBS standby rendering while connecting, switching clips, or offline!
         renderStandbyFrame(dtSec);
@@ -7040,6 +7174,12 @@ window.__MICRO6DOF_TEST__ = {
   }),
   setHudHidden: (hidden) => setHudHidden(hidden),
   setEnvironment,
+  getSpatialAudioState: () => spatialAudio.getDebugState(),
+  getSpatialAudioEngine: () => spatialAudio,
+  getTheaterDim: () => ({ level: theaterDimLevel, value: theaterDimValue, target: computeTheaterDimTarget() }),
+  setTheaterDimLevel: (lv) => setTheaterDimLevel(lv),
+  forceTheaterDimPlaying: (on) => { theaterDimForce = on === null || on === undefined ? null : Boolean(on); return theaterDimForce; },
+  setSpatialAudioEnabled: (on) => { spatialAudio.unlock(); const r = spatialAudio.setEnabled(on); updateAmbienceButtonHud(); return r; },
   getEnvironment: () => state.envId,
   setVrCalib: (partial) => {
     const clean = (partial && typeof partial === 'object') ? { ...partial } : partial;

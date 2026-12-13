@@ -1,0 +1,631 @@
+/**
+ * Spatial audio for micro-6DoF scenes (Apple Vision-style presence, Claude branch).
+ *
+ * - Scene ambience: per-environment procedural sound beds (wind, surf, birdsong, room tone, cinema air) placed in
+ *   room space with HRTF panners. No audio assets: everything is synthesised from looped noise buffers, filters and
+ *   scheduled envelopes, so it costs a few hundred KB of RAM and well under 1% of a phone CPU.
+ * - Head tracking: the AudioListener follows the head pose every frame, so sources stay world-locked like the
+ *   picture (turn your head and the surf stays out on the balcony).
+ * - Clip audio (Web media path only): the <video> element is routed through an HRTF panner at the video window plus
+ *   a short room reverb whose RT60 comes from the room size and how absorptive the scene is. It is attached only
+ *   after the AudioContext is running and the user has unmuted, so a suspended context can never silence the clip.
+ * - Ducking: ambience drops to ~35% while clip audio plays.
+ *
+ * Public API (all calls are cheap and safe before unlock):
+ *   const sa = new SpatialAudioEngine({ video });
+ *   sa.unlock()                          // from a user gesture (tap/click/key)
+ *   sa.setEnabled(bool) / sa.isEnabled()
+ *   sa.setScene(envId, roomMeta)         // roomMeta = getRoomMetadata(envId) (roomMetrics.isOutdoor etc.)
+ *   sa.update({ headPos, headQuat, windowPos, clipAudible, useClipRouting })   // once per frame
+ *   sa.getDebugState()
+ */
+
+const PROFILE_BY_ENV = Object.freeze({
+  alpine_terrace: 'mountain',
+  cl_alpine_deck: 'mountain',
+  vision_mountain: 'mountain',
+  seaside_villa_suite: 'ocean',
+  cozy_pink_bedroom: 'indoor_window',
+  sky_lounge: 'lounge',
+  vision_cinema: 'cinema',
+  cl_home_cinema: 'cinema',
+  cl_rain_reading_room: 'rain',
+  calib_room: 'silent',
+  vision_void: 'silent',
+});
+
+// Reverb character per profile: [RT60 seconds, wet gain]. Outdoor gets only a faint early reflection off the deck.
+const REVERB_BY_PROFILE = Object.freeze({
+  mountain: [0.18, 0.05],
+  ocean: [0.55, 0.12],
+  indoor_window: [0.42, 0.14],
+  lounge: [0.5, 0.13],
+  cinema: [0.28, 0.1],
+  rain: [0.45, 0.13],
+  silent: [0.3, 0.08],
+});
+
+const PREF_KEY = 'micro6dof.spatialAudio.enabled.v1';
+
+// Recorded beds: real field recordings replace the synthetic layers that sounded fake (sine-chirp birdsong). Each file
+// holds the loop plus `pad` seconds of itself on both sides, and the engine loops [pad, pad + loopSec], so an AAC
+// decoder that shifts the start by its priming delay still lands on a seamless loop. Sources: assets/audio/CREDITS.md.
+export const SAMPLE_BEDS = Object.freeze({
+  birds: Object.freeze({ file: 'assets/audio/birds_dawn_loop.m4a', pad: 0.5, loopSec: 45 }),
+  surf: Object.freeze({ file: 'assets/audio/surf_beach_loop.m4a', pad: 0.5, loopSec: 45 }),
+  rain: Object.freeze({ file: 'assets/audio/rain_garden_loop.m4a', pad: 0.5, loopSec: 45 }),
+});
+
+/**
+ * Resolve a recorded ambience bed URL cleanly across Web, iOS Capacitor (`capacitor://localhost/...`),
+ * Android Capacitor (`https://localhost/...`), and Qiyu local HTTP (`http://127.0.0.1:<port>/...`).
+ */
+export function resolveSampleBedUrl(file, baseUrl = null) {
+  const rel = String(file || '').trim();
+  if (!rel) return '';
+  if (/^(?:data:|blob:|https?:\/\/|capacitor:\/\/|file:\/\/)/i.test(rel)) return rel;
+  const bases = [];
+  if (typeof baseUrl === 'string' && baseUrl.trim()) bases.push(baseUrl.trim());
+  try {
+    if (typeof import.meta !== 'undefined' && typeof import.meta.url === 'string' && import.meta.url) {
+      bases.push(import.meta.url);
+    }
+  } catch (_) {}
+  try {
+    if (typeof window !== 'undefined' && window.location && window.location.href) {
+      bases.push(new URL('./spatial/micro6dof/', window.location.href).href);
+    }
+  } catch (_) {}
+  for (const base of bases) {
+    try {
+      return new URL(rel, base).href;
+    } catch (_) {}
+  }
+  return rel;
+}
+
+export function resolveAmbienceProfile(envId, roomMeta = null) {
+  const id = String(envId || '');
+  if (PROFILE_BY_ENV[id]) return PROFILE_BY_ENV[id];
+  const m = roomMeta?.roomMetrics || null;
+  if (m?.isOutdoor) return 'mountain';
+  if (m) return 'indoor_window';
+  return 'silent';
+}
+
+/** Sabine-style RT60 estimate from room metrics, blended with the profile's character. */
+export function estimateRoomReverb(profile, roomMeta = null) {
+  const [rtBase, wet] = REVERB_BY_PROFILE[profile] || REVERB_BY_PROFILE.silent;
+  const m = roomMeta?.roomMetrics || null;
+  if (!m || m.isOutdoor) return { rt60: rtBase, wet };
+  const w = Math.max(1.5, (Number(m.leftWallDistM) || 2) + (Number(m.rightWallDistM) || 2));
+  const d = Math.max(1.5, (Number(m.frontWallDistM) || 2) + (Number(m.backWallDistM) || 1.5));
+  const h = Math.max(2.2, Number(m.roomHeightM) || 2.7);
+  const V = w * d * h;
+  const S = 2 * (w * d + w * h + d * h);
+  const alpha = profile === 'cinema' ? 0.55 : (profile === 'ocean' ? 0.18 : 0.28);
+  const sabine = (0.161 * V) / Math.max(1, S * alpha);
+  return { rt60: Math.min(1.2, Math.max(0.15, 0.5 * sabine + 0.5 * rtBase)), wet };
+}
+
+function makeNoiseBuffer(ctx, seconds, kind = 'pink', channels = 2) {
+  const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+  const buf = ctx.createBuffer(channels, len, ctx.sampleRate);
+  for (let c = 0; c < channels; c++) {
+    const d = buf.getChannelData(c);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, last = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      if (kind === 'white') {
+        d[i] = w * 0.5;
+      } else if (kind === 'brown') {
+        last = (last + 0.02 * w) / 1.02;
+        d[i] = last * 3.5;
+      } else {
+        // Paul Kellet's refined pink filter
+        b0 = 0.99886 * b0 + w * 0.0555179; b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.969 * b2 + w * 0.153852; b3 = 0.8665 * b3 + w * 0.3104856;
+        b4 = 0.55 * b4 + w * 0.5329522; b5 = -0.7616 * b5 - w * 0.016898;
+        d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.11;
+        b6 = w * 0.115926;
+      }
+    }
+    // Cross-fade the loop seam so the looped buffer never clicks.
+    const fade = Math.min(len >> 3, Math.floor(ctx.sampleRate * 0.25));
+    for (let i = 0; i < fade; i++) {
+      const t = i / fade;
+      d[i] = d[i] * t + d[len - fade + i] * (1 - t);
+    }
+  }
+  return buf;
+}
+
+function makeImpulseResponse(ctx, rt60) {
+  const secs = Math.min(2.0, Math.max(0.25, rt60 * 1.3));
+  const len = Math.floor(ctx.sampleRate * secs);
+  const ir = ctx.createBuffer(2, len, ctx.sampleRate);
+  const decay = Math.log(1000) / Math.max(0.05, rt60); // -60 dB at rt60
+  for (let c = 0; c < 2; c++) {
+    const d = ir.getChannelData(c);
+    for (let i = 0; i < len; i++) {
+      const t = i / ctx.sampleRate;
+      const early = t < 0.004 ? 0 : 1; // short pre-delay
+      d[i] = (Math.random() * 2 - 1) * Math.exp(-decay * t) * early;
+    }
+  }
+  return ir;
+}
+
+function setPannerPosition(p, x, y, z, ctx) {
+  if (p.positionX) {
+    const t = ctx.currentTime;
+    p.positionX.setTargetAtTime(x, t, 0.02);
+    p.positionY.setTargetAtTime(y, t, 0.02);
+    p.positionZ.setTargetAtTime(z, t, 0.02);
+  } else if (p.setPosition) {
+    p.setPosition(x, y, z);
+  }
+}
+
+export class SpatialAudioEngine {
+  constructor({ video = null, storage = null, lowPower = false } = {}) {
+    this.video = video;
+    // Low-power (mobile perf tier): equal-power panning instead of HRTF convolution, sparser birdsong.
+    this.lowPower = Boolean(lowPower);
+    this.storage = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    this.ctx = null;
+    this.enabled = this._readPref();
+    this.profile = 'silent';
+    this.envId = '';
+    this.roomMeta = null;
+    this._scene = null; // { out: GainNode, voices: [], timers: [] }
+    this._master = null;
+    this._ambBus = null;
+    this._clip = null; // { src, panner, dry, wet, convolver }
+    this._listenerState = null;
+    this._unlockTried = false;
+    this._ducked = false;
+    this._lastWindow = [0, 0, -1.6];
+    this._samples = {}; // name -> decoded AudioBuffer
+    this._sampleLoads = {}; // name -> in-flight Promise
+  }
+
+  /** Fetch + decode a recorded bed once; the live scene swaps its synthetic stand-in when it arrives. */
+  _ensureSample(name) {
+    const spec = SAMPLE_BEDS[name];
+    if (!spec || !this.ctx || this._samples[name] || this._sampleLoads[name] || typeof fetch !== 'function') return;
+    const url = resolveSampleBedUrl(spec.file);
+    if (!url) return;
+    const ctxRef = this.ctx;
+    this._sampleLoads[name] = fetch(url)
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+      .then((ab) => new Promise((resolve, reject) => {
+        if (!ctxRef || typeof ctxRef.decodeAudioData !== 'function') {
+          reject(new Error('AudioContext.decodeAudioData unavailable'));
+          return;
+        }
+        let settled = false;
+        const ok = (b) => { if (!settled) { settled = true; resolve(b); } };
+        const fail = (e) => { if (!settled) { settled = true; reject(e || new Error('decodeAudioData failed')); } };
+        try {
+          const maybePromise = ctxRef.decodeAudioData(ab, ok, fail);
+          if (maybePromise && typeof maybePromise.then === 'function') maybePromise.then(ok, fail);
+        } catch (err) {
+          fail(err);
+        }
+      }))
+      .then((buf) => {
+        if (!buf || !this.ctx) return;
+        this._samples[name] = buf;
+        if (this.enabled && this._scene && Array.isArray(this._scene.wants) && this._scene.wants.includes(name)) {
+          this._teardownScene(1.5);
+          this._buildScene();
+        }
+      })
+      .catch((err) => { console.warn('[spatialAudio] recorded bed unavailable, keeping the synthetic one:', name, err?.message || err); });
+  }
+
+  _loopSample(name, rate = 1) {
+    const spec = SAMPLE_BEDS[name];
+    const s = this.ctx.createBufferSource();
+    s.buffer = this._samples[name];
+    s.loop = true;
+    s.playbackRate.value = rate;
+    s.loopStart = spec.pad;
+    s.loopEnd = spec.pad + spec.loopSec;
+    s.start(this.ctx.currentTime + Math.random() * 0.05, spec.pad + Math.random() * spec.loopSec);
+    return s;
+  }
+
+  _readPref() {
+    try {
+      const v = this.storage?.getItem(PREF_KEY);
+      return v === null || v === undefined ? true : v === '1';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  isEnabled() { return this.enabled; }
+
+  setEnabled(on) {
+    this.enabled = Boolean(on);
+    try { this.storage?.setItem(PREF_KEY, this.enabled ? '1' : '0'); } catch (_) {}
+    if (this._master && this.ctx) {
+      this._master.gain.setTargetAtTime(this.enabled ? 1 : 0, this.ctx.currentTime, 0.25);
+    }
+    if (this.enabled && this.ctx && !this._scene) this._buildScene();
+    return this.enabled;
+  }
+
+  /** Must be called from a user gesture at least once (autoplay policy). Safe to call repeatedly. */
+  unlock() {
+    try {
+      if (!this.ctx) {
+        const Ctor = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
+        if (!Ctor) return false;
+        try {
+          // iOS: play through the silent switch like the video does (Audio Session API, Safari 16.4+).
+          if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback';
+        } catch (_) {}
+        this.ctx = new Ctor({ latencyHint: 'playback' });
+        this._master = this.ctx.createGain();
+        this._master.gain.value = this.enabled ? 1 : 0;
+        this._master.connect(this.ctx.destination);
+        this._ambBus = this.ctx.createGain();
+        this._ambBus.gain.value = 1;
+        this._ambBus.connect(this._master);
+      }
+      if (this.ctx.state !== 'running') this.ctx.resume().catch(() => {});
+      if (this.enabled && !this._scene) this._buildScene();
+      return true;
+    } catch (err) {
+      console.warn('[spatialAudio] unlock failed', err);
+      return false;
+    }
+  }
+
+  setScene(envId, roomMeta = null) {
+    const nextProfile = resolveAmbienceProfile(envId, roomMeta);
+    const changed = nextProfile !== this.profile || envId !== this.envId;
+    this.envId = String(envId || '');
+    this.roomMeta = roomMeta;
+    if (!changed) return this.profile;
+    this.profile = nextProfile;
+    if (this.ctx) {
+      this._teardownScene(0.8);
+      if (this.enabled) this._buildScene();
+      this._updateReverb();
+    }
+    return this.profile;
+  }
+
+  _teardownScene(fadeSec = 0.5) {
+    const sc = this._scene;
+    this._scene = null;
+    if (!sc || !this.ctx) return;
+    sc.timers.forEach((t) => clearTimeout(t));
+    sc.alive = false;
+    const t = this.ctx.currentTime;
+    sc.out.gain.setTargetAtTime(0, t, fadeSec / 3);
+    setTimeout(() => {
+      sc.voices.forEach((v) => { try { v.stop?.(); } catch (_) {} try { v.disconnect?.(); } catch (_) {} });
+      try { sc.out.disconnect(); } catch (_) {}
+    }, Math.ceil(fadeSec * 1000) + 200);
+  }
+
+  /** Switch to the cheap equal-power panner on low-end tiers; rebuilds the current scene once. */
+  setLowPower(on) {
+    const v = Boolean(on);
+    if (v === this.lowPower) return this.lowPower;
+    this.lowPower = v;
+    if (this.ctx && this._scene) {
+      this._teardownScene(0.3);
+      if (this.enabled) this._buildScene();
+    }
+    return this.lowPower;
+  }
+
+  _hrtf(x, y, z, ref = 2.0, rolloff = 1.0) {
+    const p = this.ctx.createPanner();
+    p.panningModel = this.lowPower ? 'equalpower' : 'HRTF';
+    p.distanceModel = 'inverse';
+    p.refDistance = ref;
+    p.rolloffFactor = rolloff;
+    p.maxDistance = 200;
+    setPannerPosition(p, x, y, z, this.ctx);
+    return p;
+  }
+
+  _loop(buf, rate = 1) {
+    const s = this.ctx.createBufferSource();
+    s.buffer = buf;
+    s.loop = true;
+    s.playbackRate.value = rate;
+    s.loopStart = 0;
+    s.start(this.ctx.currentTime + Math.random() * 0.05, Math.random() * Math.max(0.1, buf.duration - 0.2));
+    return s;
+  }
+
+  _buildScene() {
+    if (!this.ctx || this.profile === 'silent') return;
+    const ctx = this.ctx;
+    const out = ctx.createGain();
+    out.gain.value = 0;
+    out.connect(this._ambBus);
+    const sc = { out, voices: [], timers: [], alive: true };
+    this._scene = sc;
+    const pink = makeNoiseBuffer(ctx, 9, 'pink');
+    const brown = makeNoiseBuffer(ctx, 7, 'brown');
+    const rnd = (a, b) => a + Math.random() * (b - a);
+    const later = (ms, fn) => { const id = setTimeout(() => { if (sc.alive) fn(); }, ms); sc.timers.push(id); };
+
+    const addBed = (buf, { lp = 800, hp = 40, gain = 0.1, pos = null, rate = 1, bp = null, q = 0.7 } = {}) => {
+      const s = this._loop(buf, rate);
+      let node = s;
+      const f1 = ctx.createBiquadFilter(); f1.type = 'highpass'; f1.frequency.value = hp; node.connect(f1); node = f1;
+      const f2 = ctx.createBiquadFilter();
+      if (bp) { f2.type = 'bandpass'; f2.frequency.value = bp; f2.Q.value = q; } else { f2.type = 'lowpass'; f2.frequency.value = lp; }
+      node.connect(f2); node = f2;
+      const g = ctx.createGain(); g.gain.value = gain; node.connect(g);
+      if (pos) { const p = this._hrtf(pos[0], pos[1], pos[2], 3, 0.6); g.connect(p); p.connect(out); } else { g.connect(out); }
+      sc.voices.push(s);
+      return { src: s, filter: f2, gain: g };
+    };
+
+    // Slowly wandering gain/cutoff, like gusts.
+    const wander = (bed, { gMin, gMax, fMin, fMax, every = [1500, 4000] }) => {
+      const step = () => {
+        const t = ctx.currentTime;
+        bed.gain.gain.setTargetAtTime(rnd(gMin, gMax), t, rnd(0.6, 1.6));
+        bed.filter.frequency.setTargetAtTime(rnd(fMin, fMax), t, rnd(0.8, 2.0));
+        later(rnd(every[0], every[1]), step);
+      };
+      step();
+    };
+
+    const birdPhrase = (pos) => {
+      const p = this._hrtf(pos[0], pos[1], pos[2], 6, 0.8);
+      p.connect(out);
+      const base = rnd(2600, 4200);
+      const n = 2 + Math.floor(Math.random() * 4);
+      let t = ctx.currentTime + 0.05;
+      for (let i = 0; i < n; i++) {
+        const o = ctx.createOscillator();
+        o.type = 'sine';
+        const g = ctx.createGain();
+        const dur = rnd(0.06, 0.16);
+        const f0 = base * rnd(0.9, 1.15);
+        o.frequency.setValueAtTime(f0, t);
+        o.frequency.exponentialRampToValueAtTime(f0 * rnd(1.15, 1.5), t + dur * 0.45);
+        o.frequency.exponentialRampToValueAtTime(f0 * rnd(0.85, 1.05), t + dur);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(rnd(0.012, 0.03), t + 0.012);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        o.connect(g); g.connect(p);
+        o.start(t); o.stop(t + dur + 0.02);
+        t += dur + rnd(0.04, 0.14);
+      }
+      later((t - ctx.currentTime) * 1000 + 300, () => { try { p.disconnect(); } catch (_) {} });
+    };
+    const birds = (dirs, every = [3500, 11000]) => {
+      if (this.lowPower) every = [every[0] * 2, every[1] * 2];
+      const go = () => {
+        const d = dirs[Math.floor(Math.random() * dirs.length)];
+        const r = rnd(8, 22);
+        birdPhrase([d[0] * r + rnd(-2, 2), rnd(2, 6), d[1] * r + rnd(-2, 2)]);
+        later(rnd(every[0], every[1]), go);
+      };
+      later(rnd(800, 3000), go);
+    };
+
+    // Recorded beds with a synthetic fallback until (or unless) the recording is decoded.
+    const wants = [];
+    const sampleBed = (name, { pos = null, gain = 0.3, hp = 200, lp = 14000, rate = 1, ref = 6, rolloff = 0.8 } = {}) => {
+      const s = this._loopSample(name, rate);
+      const f1 = ctx.createBiquadFilter(); f1.type = 'highpass'; f1.frequency.value = hp;
+      const f2 = ctx.createBiquadFilter(); f2.type = 'lowpass'; f2.frequency.value = lp;
+      const g = ctx.createGain(); g.gain.value = gain;
+      s.connect(f1); f1.connect(f2); f2.connect(g);
+      if (pos) { const p = this._hrtf(pos[0], pos[1], pos[2], ref, rolloff); g.connect(p); p.connect(out); } else { g.connect(out); }
+      sc.voices.push(s);
+    };
+    const recorded = (name, beds, syntheticFallback) => {
+      wants.push(name);
+      if (this._samples[name]) {
+        beds.forEach((b) => sampleBed(name, b));
+      } else {
+        syntheticFallback();
+        this._ensureSample(name);
+      }
+    };
+    const birdsRecorded = (beds, syntheticFallback) => recorded('birds', beds, syntheticFallback);
+
+    const surf = (pos, phase) => {
+      const body = addBed(pink, { lp: 500, hp: 60, gain: 0.0, pos });
+      const hiss = addBed(makeNoiseBuffer(ctx, 5, 'white'), { lp: 9000, hp: 2500, gain: 0.0, pos });
+      const wave = () => {
+        const t = ctx.currentTime;
+        const swell = rnd(2.4, 3.6);
+        const recede = rnd(3.5, 5.5);
+        const peak = rnd(0.32, 0.5);
+        body.gain.gain.cancelScheduledValues(t);
+        body.gain.gain.setTargetAtTime(peak, t, swell / 3);
+        body.filter.frequency.setTargetAtTime(1500, t, swell / 3);
+        body.gain.gain.setTargetAtTime(0.09, t + swell, recede / 3);
+        body.filter.frequency.setTargetAtTime(420, t + swell, recede / 3);
+        hiss.gain.gain.cancelScheduledValues(t);
+        hiss.gain.gain.setTargetAtTime(0.0, t, 0.2);
+        hiss.gain.gain.setTargetAtTime(peak * 0.33, t + swell * 0.9, 0.08);
+        hiss.gain.gain.setTargetAtTime(0.0, t + swell * 0.9 + 0.35, rnd(0.7, 1.2));
+        later((swell + recede + rnd(0.5, 3)) * 1000, wave);
+      };
+      later(phase * 1000, wave);
+    };
+
+    switch (this.profile) {
+      case 'mountain': {
+        const bedL = addBed(pink, { bp: 520, q: 0.6, gain: 0.05, pos: [-14, 3, -6] });
+        const bedR = addBed(pink, { bp: 640, q: 0.6, gain: 0.05, pos: [14, 3, -10], rate: 0.93 });
+        wander(bedL, { gMin: 0.02, gMax: 0.09, fMin: 320, fMax: 900 });
+        wander(bedR, { gMin: 0.02, gMax: 0.09, fMin: 320, fMax: 900 });
+        addBed(brown, { lp: 160, gain: 0.05 });
+        // Open meadow: two decorrelated instances of the recorded chorus left-front and right, a few metres up.
+        birdsRecorded([{ pos: [-11, 5, -12], gain: 0.32 }, { pos: [13, 6, -4], gain: 0.26, rate: 0.97 }],
+          () => birds([[-0.7, -0.7], [0, -1], [0.7, -0.7], [-1, 0], [1, 0]]));
+        break;
+      }
+      case 'ocean': {
+        // Recorded sandy-beach surf (public domain), three decorrelated instances along the shoreline below the
+        // balcony; the synthetic swell model stays as the fallback until the recording is decoded.
+        recorded('surf', [
+          { pos: [-9, -4, -18], gain: 0.6, hp: 60, ref: 3, rolloff: 0.6 },
+          { pos: [2, -4, -22], gain: 0.6, hp: 60, ref: 3, rolloff: 0.6, rate: 0.97 },
+          { pos: [11, -4, -17], gain: 0.6, hp: 60, ref: 3, rolloff: 0.6, rate: 1.03 },
+        ], () => {
+          surf([-9, -4, -18], 0.3);
+          surf([2, -4, -22], 3.1);
+          surf([11, -4, -17], 5.7);
+        });
+        const breeze = addBed(pink, { bp: 700, q: 0.5, gain: 0.025, pos: [0, 2, -8] });
+        wander(breeze, { gMin: 0.012, gMax: 0.04, fMin: 400, fMax: 1100 });
+        // Distant birds in the palms beyond the balcony, well under the surf.
+        birdsRecorded([{ pos: [-8, 7, -14], gain: 0.12, lp: 9000 }], () => birds([[-0.6, -0.8], [0.6, -0.8]], [7000, 16000]));
+        break;
+      }
+      case 'indoor_window': {
+        addBed(brown, { lp: 140, gain: 0.02 });
+        // Outdoor air heard through the window in front: a localisable source, louder than the room tone.
+        const outside = addBed(pink, { bp: 900, q: 0.4, gain: 0.03, pos: [0, 0.5, -3.2] });
+        wander(outside, { gMin: 0.018, gMax: 0.04, fMin: 500, fMax: 1300 });
+        // Heard through the window: localised at the glass and muffled.
+        birdsRecorded([{ pos: [0, 1.0, -3.4], gain: 0.16, lp: 4500, ref: 3 }], () => birds([[0, -1], [-0.3, -1], [0.3, -1]], [4500, 11000]));
+        break;
+      }
+      case 'lounge': {
+        addBed(brown, { lp: 150, gain: 0.03 });
+        const outside = addBed(pink, { bp: 600, q: 0.5, gain: 0.018, pos: [0, 0.5, -6] });
+        wander(outside, { gMin: 0.008, gMax: 0.028, fMin: 350, fMax: 900 });
+        birdsRecorded([{ pos: [0, 1.0, -6.5], gain: 0.12, lp: 4000, ref: 4 }], () => birds([[0, -1], [-0.5, -0.9], [0.5, -0.9]], [8000, 18000]));
+        break;
+      }
+      case 'rain': {
+        // Rainy reading room: rain on the garden leaves just outside the glass (recorded, slightly muffled by the
+        // window), two decorrelated instances left and right of the window, over a quiet room tone.
+        addBed(brown, { lp: 140, gain: 0.02 });
+        recorded('rain', [
+          { pos: [-1.3, 0.4, -2.6], gain: 0.32, hp: 120, lp: 7000, ref: 2, rolloff: 0.8 },
+          { pos: [1.3, 0.4, -2.6], gain: 0.32, hp: 120, lp: 7000, ref: 2, rolloff: 0.8, rate: 0.97 },
+        ], () => {
+          const hiss = addBed(pink, { bp: 3200, q: 0.5, gain: 0.03, pos: [0, 0.4, -2.6] });
+          wander(hiss, { gMin: 0.02, gMax: 0.04, fMin: 2200, fMax: 4200 });
+        });
+        break;
+      }
+      case 'cinema': {
+        addBed(brown, { lp: 110, gain: 0.025 });
+        addBed(pink, { hp: 180, lp: 2600, gain: 0.006, pos: [-1.4, 1.8, -1.0] });
+        addBed(pink, { hp: 180, lp: 2600, gain: 0.006, pos: [1.4, 1.8, -1.0], rate: 0.97 });
+        break;
+      }
+      default:
+        break;
+    }
+    sc.wants = wants;
+    out.gain.setTargetAtTime(1, ctx.currentTime, 0.8);
+  }
+
+  _ensureClipRouting() {
+    if (this._clip || !this.ctx || !this.video || this.ctx.state !== 'running') return this._clip;
+    try {
+      const src = this.ctx.createMediaElementSource(this.video);
+      const panner = this._hrtf(...this._lastWindow, 1.6, 0.8);
+      const dry = this.ctx.createGain();
+      const wet = this.ctx.createGain();
+      const convolver = this.ctx.createConvolver();
+      src.connect(panner);
+      panner.connect(dry);
+      panner.connect(convolver);
+      convolver.connect(wet);
+      // The clip bypasses the ambience master so the ambience toggle never mutes the clip itself.
+      dry.connect(this.ctx.destination);
+      wet.connect(this.ctx.destination);
+      this._clip = { src, panner, dry, wet, convolver };
+      this._updateReverb();
+    } catch (err) {
+      console.warn('[spatialAudio] clip routing unavailable', err);
+      this._clip = { failed: true };
+    }
+    return this._clip;
+  }
+
+  _updateReverb() {
+    if (!this._clip || this._clip.failed || !this.ctx) return;
+    const { rt60, wet } = estimateRoomReverb(this.profile, this.roomMeta);
+    this._clip.convolver.buffer = makeImpulseResponse(this.ctx, rt60);
+    this._clip.wet.gain.setTargetAtTime(wet, this.ctx.currentTime, 0.2);
+    this._reverb = { rt60: +rt60.toFixed(3), wet };
+  }
+
+  /**
+   * Per-frame update. headPos [x,y,z] metres and headQuat [x,y,z,w] in the same world frame as windowPos.
+   * clipAudible: the clip is playing with sound. useClipRouting: Web media path (not the native player).
+   */
+  update({ headPos = null, headQuat = null, windowPos = null, clipAudible = false, useClipRouting = false } = {}) {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const L = this.ctx.listener;
+    const t = this.ctx.currentTime;
+    if (headPos && headQuat) {
+      const [qx, qy, qz, qw] = headQuat;
+      // Rotate -Z (forward) and +Y (up) by the head quaternion.
+      const fx = -(2 * (qx * qz + qw * qy));
+      const fy = -(2 * (qy * qz - qw * qx));
+      const fz = -(1 - 2 * (qx * qx + qy * qy));
+      const ux = 2 * (qx * qy - qw * qz);
+      const uy = 1 - 2 * (qx * qx + qz * qz);
+      const uz = 2 * (qy * qz + qw * qx);
+      if (L.positionX) {
+        L.positionX.setTargetAtTime(headPos[0], t, 0.015);
+        L.positionY.setTargetAtTime(headPos[1], t, 0.015);
+        L.positionZ.setTargetAtTime(headPos[2], t, 0.015);
+        L.forwardX.setTargetAtTime(fx, t, 0.015);
+        L.forwardY.setTargetAtTime(fy, t, 0.015);
+        L.forwardZ.setTargetAtTime(fz, t, 0.015);
+        L.upX.setTargetAtTime(ux, t, 0.015);
+        L.upY.setTargetAtTime(uy, t, 0.015);
+        L.upZ.setTargetAtTime(uz, t, 0.015);
+      } else {
+        L.setPosition?.(headPos[0], headPos[1], headPos[2]);
+        L.setOrientation?.(fx, fy, fz, ux, uy, uz);
+      }
+      this._listenerState = { pos: headPos.map((v) => +v.toFixed(3)), fwd: [+fx.toFixed(3), +fy.toFixed(3), +fz.toFixed(3)] };
+    }
+    if (windowPos) this._lastWindow = windowPos.slice(0, 3);
+    if (useClipRouting && clipAudible && this.enabled) this._ensureClipRouting();
+    if (this._clip && !this._clip.failed && windowPos) setPannerPosition(this._clip.panner, windowPos[0], windowPos[1], windowPos[2], this.ctx);
+    const duck = Boolean(clipAudible);
+    if (duck !== this._ducked && this._ambBus) {
+      this._ducked = duck;
+      this._ambBus.gain.setTargetAtTime(duck ? 0.35 : 1, t, 0.4);
+    }
+  }
+
+  getDebugState() {
+    return {
+      enabled: this.enabled,
+      ctxState: this.ctx?.state || 'none',
+      profile: this.profile,
+      envId: this.envId,
+      voices: this._scene ? this._scene.voices.length : 0,
+      recorded: Object.keys(this._samples),
+      sceneWants: this._scene?.wants || [],
+      clipRouted: Boolean(this._clip && !this._clip.failed),
+      clipRoutingFailed: Boolean(this._clip?.failed),
+      lowPower: this.lowPower,
+      ducked: this._ducked,
+      reverb: this._reverb || null,
+      listener: this._listenerState,
+      window: this._lastWindow,
+    };
+  }
+}

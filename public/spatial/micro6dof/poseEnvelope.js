@@ -876,8 +876,11 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     rso?.recommended_depth_m ?? rso?.recommended_window_dist_m,
     positiveFiniteOr(clipMeta?.vision_window?.window_dist_m, 1.48)
   );
+  // Claude branch (R5): a bg-removed subject is a ~20-30 cm deep relief, not a flat window, so keep its back clear of
+  // the front wall (otherwise the wall plane hides hair/shoulders and only the nose and hands poke through).
+  const frontWallMarginM = videoBgRemoved ? 0.45 : 0.20;
   const indoorMaxDist = (!isOutdoor && isRealRoom)
-    ? clampNum(frontWallDistM - 0.20, 0.96, 2.25)
+    ? clampNum(frontWallDistM - frontWallMarginM, videoBgRemoved ? 0.9 : 0.96, 2.25)
     : 2.20;
   const targetStageDist = isRealRoom
     ? Math.min(safeStageDistM, indoorMaxDist)
@@ -885,7 +888,7 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
   // Blend clip preference with room stage depth while staying strictly inside the room
   const smartDistM = clampNum(
     isRealRoom ? Math.min(indoorMaxDist, 0.45 * clipPrefDist + 0.55 * targetStageDist) : clipPrefDist,
-    0.92,
+    videoBgRemoved ? 0.9 : 0.92,
     2.25
   );
 

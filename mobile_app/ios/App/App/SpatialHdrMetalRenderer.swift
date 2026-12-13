@@ -1407,6 +1407,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var hdrHarmony1: SIMD4<Float>      // (videoTint.x, videoTint.y, videoTint.z, 0)
         var winCenterAndBounce: SIMD4<Float> // (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
         var airWallPos: SIMD4<Float>       // (headX, headY, headZ, airWallIntensity)
+        var aliveParams: SIMD4<Float>      // (hasAlive, timeSecMod3600, hasSky, skyPhase)
+        var aliveExtra: SIMD4<Float>       // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
     }
 
     private struct RoomMeshUniforms {
@@ -1444,6 +1446,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var hdrHarmony0: SIMD4<Float>    // (roomHdrPeak, hdrActive, videoLuma, userBright)
         var hdrHarmony1: SIMD4<Float>    // (videoTint.x, videoTint.y, videoTint.z, 0)
         var winCenterAndBounce: SIMD4<Float> // (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
+        var aliveParams: SIMD4<Float>    // (hasAlive, timeSecMod3600, hasSky, skyPhase)
+        var aliveExtra: SIMD4<Float>     // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
     }
 
     private struct GazeHudUniforms {
@@ -1512,6 +1516,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var portalBounds: SIMD4<Float>   // (portalCenterX, portalCenterY, portalHalfW, portalHalfH) in anchor local space
         var extraFlags: SIMD4<Float>     // (externalBackdrop, 0, 0, 0)
         var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
+        var aliveParams: SIMD4<Float>    // (hasAlive, timeSecMod3600, hasSky, skyPhase)
+        var aliveExtra: SIMD4<Float>     // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
     }
 
     private struct FrustumWallUniforms {
@@ -1573,6 +1579,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 hdrHarmony1;
         float4 winCenterAndBounce;
         float4 airWallPos;
+        float4 aliveParams;
+        float4 aliveExtra;
     };
 
     struct WorldQuadUniforms {
@@ -1637,6 +1645,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 hdrHarmony0;
         float4 hdrHarmony1;
         float4 winCenterAndBounce;
+        float4 aliveParams;
+        float4 aliveExtra;
     };
 
     struct GazeHudUniforms {
@@ -2751,12 +2761,71 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return float4(outCol, 1.0f);
     }
 
+    // Living Environment (Water / Sky / Rain) shared helpers (Metal vErp = 0 at top row, WebGL vErp = 1 - Metal vErp)
+    inline float2 aliveWaterUvMtl(float2 uv, float w, float t, thread float& glint) {
+        glint = 0.0f;
+        if (w <= 0.02f) { return uv; }
+        float vW = 1.0f - uv.y;
+        float r1 = sin(t * 1.30f + vW * 1700.0f + sin(uv.x * 820.0f + t * 0.70f) * 2.2f);
+        float r2 = cos(t * 1.65f + uv.x * 2400.0f + vW * 380.0f);
+        glint = w * r1 * r2;
+        return uv + w * float2(0.00018f * r2, -0.00050f * r1);
+    }
+
+    inline float3 aliveSkyMixMtl(
+        float3 base,
+        float2 uv,
+        float skyW,
+        float4 aliveParams,
+        float4 aliveExtra,
+        texture2d<float> skyTex,
+        sampler skySamp,
+        float2 ddxUv,
+        float2 ddyUv,
+        bool useGrad
+    ) {
+        if (aliveParams.z <= 0.5f || skyW <= 0.01f) { return base; }
+        float span = max(aliveExtra.y - aliveExtra.x, 1e-4f);
+        float pv = (uv.y - aliveExtra.x) / span;
+        if (pv <= 0.0f || pv >= 1.0f) { return base; }
+        float2 suv = float2(fract(uv.x - aliveParams.w), pv);
+        float3 sky = useGrad
+            ? clamp(skyTex.sample(skySamp, suv, gradient2d(float2(ddxUv.x, ddxUv.y / span), float2(ddyUv.x, ddyUv.y / span))).rgb, 0.0f, 1.0f)
+            : clamp(skyTex.sample(skySamp, suv, level(0.0f)).rgb, 0.0f, 1.0f);
+        return mix(base, sky, skyW);
+    }
+
+    inline float aliveRainLayerMtl(float2 uv, float cols, float period, float speed, float t, float seed, float halfW) {
+        float x = uv.x * cols + uv.y * cols * 0.012f;
+        float ci = floor(x);
+        float2 h = fract(float2(ci * 0.1031f, ci * 0.1030f + seed * 0.0973f));
+        h += dot(h, h.yx + 33.33f);
+        float r1 = fract((h.x + h.y) * h.x);
+        float r2 = fract((h.x + h.y) * h.y);
+        float seg = fract(uv.y / period - t * speed * (0.75f + 0.5f * r2) - r1 * 9.0f);
+        float streak = smoothstep(0.0f, 0.06f, seg) * (1.0f - smoothstep(0.06f, 0.5f, seg));
+        float line = 1.0f - smoothstep(halfW * 0.4f, halfW, abs(fract(x) - 0.5f));
+        return streak * line * step(0.5f, r2);
+    }
+
+    inline float3 aliveRainMixMtl(float3 base, float2 uv, float rw, float rainAmt, float t) {
+        if (rainAmt <= 0.005f || rw <= 0.02f) { return base; }
+        float farL = aliveRainLayerMtl(uv, 1400.0f, 0.045f, 7.0f, t, 1.0f, 0.2f);
+        float nearL = aliveRainLayerMtl(uv, 700.0f, 0.08f, 9.5f, t, 2.0f, 0.26f);
+        float k = rw * rainAmt * (0.10f * farL + 0.20f * nearL);
+        return base + (float3(0.93f, 0.96f, 1.0f) - base) * k;
+    }
+
     fragment float4 spatialRoomBackdropFragmentMain(
         QuadVsOut in [[stage_in]],
         constant RoomBackdropUniforms& u [[buffer(0)]],
-        texture2d<float> panoTex [[texture(0)]]
+        texture2d<float> panoTex [[texture(0)]],
+        texture2d<float> aliveTex [[texture(1)]],
+        texture2d<float> skyTex [[texture(2)]]
     ) {
         constexpr sampler panoSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        constexpr sampler aliveSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        constexpr sampler skySamp(mag_filter::linear, min_filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
         float2 ndc = float2(in.uv.x * 2.0f - 1.0f, 1.0f - in.uv.y * 2.0f);
         float4 nearH = u.invViewProj * float4(ndc, -1.0f, 1.0f);
         float4 farH  = u.invViewProj * float4(ndc,  1.0f, 1.0f);
@@ -2790,8 +2859,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             if (hasPanoTex) {
                 float panoU = fract(atan2(rayDirW.z, rayDirW.x) / (2.0f * M_PI_F) + 0.25f + u.panoParams.x);
                 float panoV = clamp(acos(clamp(rayDirW.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
-                float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb, 0.0f, 1.0f);
-                lin = srgbToLinear(panoSrgb);
+                float2 uvBase = float2(panoU, panoV);
+                float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase, level(0.0f)).rgb : float3(0.0f);
+                float glint = 0.0f;
+                float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                float3 panoSrgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
+                panoSrgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(panoSrgb, float3(0.333f)));
+                panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
+                panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                lin = srgbToLinear(clamp(panoSrgb, 0.0f, 1.0f));
             } else {
                 float h = clamp(rayDirW.y, -1.0f, 1.0f);
                 float3 zenith  = (envKind == 4) ? float3(0.86f, 0.72f, 0.78f) : ((envKind == 5) ? float3(0.26f, 0.56f, 0.86f) : ((envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f)));
@@ -2973,6 +3049,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 portalBounds;       // (portalCenterX, portalCenterY, portalHalfW, portalHalfH)
         float4 extraFlags;         // (externalBackdrop, 0, 0, 0)
         float4 roomAmbientTint;    // (tintR, tintG, tintB, strength)
+        float4 aliveParams;        // (hasAlive, timeSecMod3600, hasSky, skyPhase)
+        float4 aliveExtra;         // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
     };
 
     struct SplatVsOut {
@@ -3182,10 +3260,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         QuadVsOut in [[stage_in]],
         constant SplatResolveUniforms& u [[buffer(0)]],
         texture2d<float> splatTex [[texture(0)]],
-        texture2d<float> panoTex [[texture(1)]]
+        texture2d<float> panoTex [[texture(1)]],
+        texture2d<float> aliveTex [[texture(2)]],
+        texture2d<float> skyTex [[texture(3)]]
     ) {
         constexpr sampler linSamp(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         constexpr sampler panoSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        constexpr sampler aliveSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        constexpr sampler skySamp(mag_filter::linear, min_filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
 
         float2 uv = clamp(u.uvRect.xy + in.uv * u.uvRect.zw, u.uvClamp.xy, u.uvClamp.zw);
         float2 texel = u.texelAndSharp.xy;
@@ -3212,8 +3294,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 if (hasPanoTex) {
                     float panoU = fract(atan2(rayDirW.z, rayDirW.x) / (2.0f * M_PI_F) + 0.25f + u.panoParams.x);
                     float panoV = clamp(acos(clamp(rayDirW.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
-                    float3 panoSrgb = clamp(panoTex.sample(panoSamp, float2(panoU, panoV), level(0.0f)).rgb * u.panoParams.y, 0.0f, 1.0f);
-                    backdropP3 = linearRec709ToDisplayP3(srgbToLinear(panoSrgb));
+                    float2 uvBase = float2(panoU, panoV);
+                    float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase, level(0.0f)).rgb : float3(0.0f);
+                    float glint = 0.0f;
+                    float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                    float3 panoSrgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
+                    panoSrgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(panoSrgb, float3(0.333f)));
+                    panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
+                    panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                    backdropP3 = linearRec709ToDisplayP3(srgbToLinear(clamp(panoSrgb, 0.0f, 1.0f)) * max(u.panoParams.y, 0.1f));
                 } else {
                     float h = clamp(rayDirW.y, -1.0f, 1.0f);
                     float3 zenith  = (envKind == 4) ? float3(0.86f, 0.72f, 0.78f) : ((envKind == 5) ? float3(0.26f, 0.56f, 0.86f) : ((envKind == 0) ? float3(0.24f, 0.46f, 0.78f) : float3(0.28f, 0.48f, 0.76f)));
@@ -3455,9 +3544,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     fragment float4 roomShellFragmentMain(
         RoomShellVsOut in [[stage_in]],
         constant RoomShellUniforms& u [[buffer(0)]],
-        texture2d<float> panoTex [[texture(0)]]
+        texture2d<float> panoTex [[texture(0)]],
+        texture2d<float> aliveTex [[texture(1)]],
+        texture2d<float> skyTex [[texture(2)]]
     ) {
         constexpr sampler panoSamp(mag_filter::linear, min_filter::linear, mip_filter::linear, s_address::repeat, t_address::clamp_to_edge);
+        constexpr sampler aliveSamp(mag_filter::linear, min_filter::linear, s_address::repeat, t_address::clamp_to_edge);
         float daylight = clamp(u.modeFlags.x, 0.0f, 1.0f);
         int envKind = int(u.modeFlags.y + 0.5f);
         bool hasPanoTex = u.modeFlags.z > 0.5f;
@@ -3488,12 +3580,46 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 duDy -= round(duDy);
                 float2 ddxUv = float2(duDx, dfdx(vErp));
                 float2 ddyUv = float2(duDy, dfdy(vErp));
-                srgb = clamp(panoTex.sample(panoSamp, float2(uErp, vErp), gradient2d(ddxUv, ddyUv)).rgb, 0.0f, 1.0f);
+                if (u.aliveExtra.w > 0.5f && u.aliveParams.x > 0.5f) {
+                    // Window view at infinity (alive B): sample by eye view direction (zero head parallax & stereo disparity)
+                    float3 toFragI = in.worldPos - u.eyeWorldAndFloor.xyz;
+                    float3 rdI = toFragI * rsqrt(max(dot(toFragI, toFragI), 1e-10f));
+                    float uRawI = atan2(rdI.x, -rdI.z) / (2.0f * M_PI_F) + u.panoParams.w;
+                    float u1I = fract(uRawI);
+                    float u2I = fract(uRawI + 0.5f);
+                    float vI = clamp(acos(clamp(rdI.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
+                    float2 dx1I = float2(dfdx(u1I), dfdx(vI));
+                    float2 dx2I = float2(dfdx(u2I), dfdx(vI));
+                    float2 dy1I = float2(dfdy(u1I), dfdy(vI));
+                    float2 dy2I = float2(dfdy(u2I), dfdy(vI));
+                    if (aliveTex.sample(aliveSamp, float2(uErp, vErp)).b > 0.5f) {
+                        uErp = u1I;
+                        vErp = vI;
+                        ddxUv = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
+                        ddyUv = (abs(dy1I.x) < abs(dy2I.x)) ? dy1I : dy2I;
+                    }
+                }
+                float2 uvBase = float2(uErp, vErp);
+                float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase).rgb : float3(0.0f);
+                float glint = 0.0f;
+                float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                srgb = clamp(panoTex.sample(panoSamp, uvE, gradient2d(ddxUv, ddyUv)).rgb, 0.0f, 1.0f);
+                srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
+                srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, ddxUv, ddyUv, true);
+                srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
             } else {
-                float2 uvSample = float2(in.uv.x, clamp(in.uv.y, 0.001f, 0.999f));
-                srgb = clamp(panoTex.sample(panoSamp, uvSample, level(0.0f)).rgb, 0.0f, 1.0f);
+                float2 uvBase = float2(in.uv.x, clamp(in.uv.y, 0.001f, 0.999f));
+                float2 shellDx = dfdx(uvBase);
+                float2 shellDy = dfdy(uvBase);
+                float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase).rgb : float3(0.0f);
+                float glint = 0.0f;
+                float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                srgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
+                srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
+                srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, shellDx, shellDy, true);
+                srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
             }
-            lin = srgbToLinear(srgb);
+            lin = srgbToLinear(clamp(srgb, 0.0f, 1.0f));
         } else {
             float3 dirN = normalize(in.worldPos);
             float h = clamp(dirN.y, -1.0f, 1.0f);
@@ -4032,6 +4158,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private let resourceBudget: SpatialResourceBudget = SpatialResourceBudget.current()
     private var dummyPanoTex: MTLTexture?
     private var dummyWhiteTex: MTLTexture?
+    private var dummyAliveTex: MTLTexture?
+    private var dummySkyTex: MTLTexture?
 
     private var evalCaptureTex: MTLTexture?
     private var evalCaptureW: Int = 0
@@ -4068,10 +4196,26 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatRtDepthTex: MTLTexture?
     private var splatRtW: Int = 0
     private var splatRtH: Int = 0
+    private struct RoomPanoCacheEntry {
+        let tex: MTLTexture
+        let rev: String
+        let aliveTex: MTLTexture?
+        let skyTex: MTLTexture?
+        let skyBand: SIMD2<Float>
+        let skyTurnsPerHour: Float
+        let rainAmt: Float
+        let outsideInf: Bool
+    }
     private var activePanoTex: MTLTexture?
     private var activePanoKey: String = ""
     private var loadingPanoKey: String = ""
-    private var roomPanoCache: [String: (tex: MTLTexture, rev: String)] = [:]
+    private var activeAliveTex: MTLTexture?
+    private var activeSkyTex: MTLTexture?
+    private var activeSkyBand: SIMD2<Float> = .zero
+    private var activeSkyTurnsPerHour: Float = 2.0
+    private var activeRainAmt: Float = 0.0
+    private var activeOutsideInf: Bool = false
+    private var roomPanoCache: [String: RoomPanoCacheEntry] = [:]
     private var roomPanoCacheOrder: [String] = []
     private var memoryWarningObserver: NSObjectProtocol?
     private var resignActiveObserver: NSObjectProtocol?
@@ -4364,6 +4508,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2ReliefScale: Float = 1.0
     private var v2FrameLock: Bool = false
     private var v2ShowBoxFrame: Bool = false
+    private var v2ShowFrustumWalls: Bool = false
+    private var v2EnvDim: Float = 1.0
     private var v2NativeGazeHudEnabled: Bool = false
     private var v2PostureMode: String = "upright"
     private var v2WindowDistM: Float = 1.40
@@ -4412,6 +4558,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     public func currentPoseStateSnapshot() -> [String: Any] {
         var snap = poseFusion.currentStateSnapshot()
         snap["showBoxFrame"] = v2ShowBoxFrame
+        snap["showFrustumWalls"] = v2ShowFrustumWalls
+        snap["envDim"] = Double(v2EnvDim)
         snap["frameLock"] = v2FrameLock
         snap["nativeGazeHud"] = v2NativeGazeHudEnabled
         snap["immersiveTheater"] = v2ImmersiveTheater
@@ -4424,8 +4572,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomAssetLock.unlock()
         let curEnvSpec = SpzCodec.normalizeEnvSpec(v2EnvId, manifest: snapManifest)
         snap["panoLoaded"] = (activePanoKey == curEnvSpec.canonicalId) && (activePanoTex != nil)
+        snap["aliveLoaded"] = (activePanoKey == curEnvSpec.canonicalId) && (activeAliveTex != nil)
+        snap["skyLoaded"] = (activePanoKey == curEnvSpec.canonicalId) && (activeSkyTex != nil)
         snap["activePanoKey"] = activePanoKey
-        let curManifestEntry = snapManifest[curEnvSpec.canonicalId] ?? SpzCodec.defaultRoomManifestEntries()[curEnvSpec.canonicalId]
+        let curManifestEntry = snapManifest[curEnvSpec.canonicalId]
+            ?? SpzCodec.bundledRoomEntry(curEnvSpec.canonicalId)
+            ?? SpzCodec.defaultRoomManifestEntries()[curEnvSpec.canonicalId]
         let expectedMeshCount = curManifestEntry?.meshes.count ?? 0
         snap["meshesLoaded"] = (expectedMeshCount == 0) || (activeRoomMeshesEnvId == curEnvSpec.canonicalId && activeRoomMeshesAllLoaded)
         snap["activeMeshesCount"] = activeRoomMeshes.count
@@ -4914,6 +5066,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 var warmWhitePx: [UInt8] = [235, 230, 224, 255]
                 wTex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &warmWhitePx, bytesPerRow: 4)
                 self.dummyWhiteTex = wTex
+            }
+            if let aTex = dev.makeTexture(descriptor: dummyDesc) {
+                var zeroAlivePx: [UInt8] = [0, 0, 0, 255]
+                aTex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroAlivePx, bytesPerRow: 4)
+                self.dummyAliveTex = aTex
+            }
+            if let skTex = dev.makeTexture(descriptor: dummyDesc) {
+                var zeroSkyPx: [UInt8] = [0, 0, 0, 255]
+                skTex.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroSkyPx, bytesPerRow: 4)
+                self.dummySkyTex = skTex
             }
 
             let dsWrite = MTLDepthStencilDescriptor()
@@ -5470,6 +5632,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     public func clearRoomCaches() {
         roomAssetLock.lock()
         roomMeshCache.removeAll()
+        roomMeshCacheRoomOrder.removeAll()
+        roomPanoCache.removeAll()
+        roomPanoCacheOrder.removeAll()
         parsedRoomManifest.removeAll()
         activeRoomManifestRev = ""
         activeRoomManifestHash = ""
@@ -5488,6 +5653,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             self.activeRoomLoadSettledEnvId = ""
             self.activePanoKey = ""
             self.loadingPanoKey = ""
+            self.activeAliveTex = nil
+            self.activeSkyTex = nil
+            self.activeSkyBand = .zero
+            self.activeSkyTurnsPerHour = 2.0
+            self.activeRainAmt = 0.0
+            self.activeOutsideInf = false
         }
         if Thread.isMainThread {
             clearMainState()
@@ -5805,6 +5976,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             activePanoTex = nil
             activePanoKey = ""
             loadingPanoKey = ""
+            activeAliveTex = nil
+            activeSkyTex = nil
+            activeSkyBand = .zero
+            activeSkyTurnsPerHour = 2.0
+            activeRainAmt = 0.0
+            activeOutsideInf = false
             roomAssetLock.lock()
             roomPanoCache.removeAll()
             roomPanoCacheOrder.removeAll()
@@ -6287,7 +6464,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         bulletOrbitActive: Bool? = nil,
         videoBgRemoved: Bool? = nil,
         leverArm: [NSNumber]? = nil,
-        roomBox: [String: Any]? = nil
+        roomBox: [String: Any]? = nil,
+        envDim: Float? = nil,
+        showFrustumWalls: Bool? = nil
     ) {
         if let vm = viewMode {
             let nextVm = (vm == "sbs") ? "sbs" : "mono"
@@ -6396,6 +6575,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let sbf = showBoxFrame {
             v2ShowBoxFrame = sbf
+        }
+        if let sfw = showFrustumWalls {
+            v2ShowFrustumWalls = sfw
+        }
+        if let ed = envDim, ed.isFinite {
+            v2EnvDim = min(max(ed, 0.2), 1.0)
         }
         if let ngh = nativeGazeHud {
             v2NativeGazeHudEnabled = ngh
@@ -7425,13 +7610,55 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let entry = parsedRoomManifest[canonicalEnvId]
         let rbOverride = v2RoomBoxOverrides[canonicalEnvId]
         roomAssetLock.unlock()
-        guard var base = entry ?? SpzCodec.defaultRoomManifestEntries()[canonicalEnvId] else {
+        guard var base = entry ?? SpzCodec.bundledRoomEntry(canonicalEnvId) ?? SpzCodec.defaultRoomManifestEntries()[canonicalEnvId] else {
             return nil
         }
         if let ov = rbOverride {
             base.roomBox = ov
         }
         return base
+    }
+
+    private func currentRoomAliveUniforms(
+        forCanonicalEnvId canonicalId: String,
+        hasPano: Bool,
+        fallbackTex: MTLTexture
+    ) -> (
+        aliveTex: MTLTexture,
+        skyTex: MTLTexture,
+        aliveParams: SIMD4<Float>,
+        aliveExtra: SIMD4<Float>
+    ) {
+        let fallbackAlive = dummyAliveTex ?? fallbackTex
+        let fallbackSky = dummySkyTex ?? fallbackTex
+        let matched = hasPano && (activePanoKey == canonicalId)
+        let hasAlive = matched && (activeAliveTex != nil)
+        let hasSky = hasAlive && (activeSkyTex != nil) && (activeSkyBand.y > activeSkyBand.x)
+        let nowSec = CACurrentMediaTime()
+        let rawT = Float(nowSec.truncatingRemainder(dividingBy: 3600.0))
+        let timeMod = rawT < 0.0 ? (rawT + 3600.0) : rawT
+        let rawPh = (hasSky && activeSkyTurnsPerHour > 0.0)
+            ? Float((nowSec * Double(activeSkyTurnsPerHour) / 3600.0).truncatingRemainder(dividingBy: 1.0))
+            : 0.0
+        let skyPhase = rawPh < 0.0 ? (rawPh + 1.0) : rawPh
+        let aliveParams = SIMD4<Float>(
+            hasAlive ? 1.0 : 0.0,
+            timeMod,
+            hasSky ? 1.0 : 0.0,
+            skyPhase
+        )
+        let aliveExtra = SIMD4<Float>(
+            hasSky ? activeSkyBand.x : 0.0,
+            hasSky ? activeSkyBand.y : 0.0,
+            hasAlive ? activeRainAmt : 0.0,
+            (hasAlive && activeOutsideInf) ? 1.0 : 0.0
+        )
+        return (
+            aliveTex: hasAlive ? (activeAliveTex ?? fallbackAlive) : fallbackAlive,
+            skyTex: hasSky ? (activeSkyTex ?? fallbackSky) : fallbackSky,
+            aliveParams: aliveParams,
+            aliveExtra: aliveExtra
+        )
     }
 
     private static func smartClipSceneHarmonyTint(
@@ -8315,7 +8542,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta),
             tanBoundedInternal
         )
-        let jambsActive = (!videoBgRemovedEff) && showBoxFrameEff && (absCosTheta < 0.94)
+        let jambsActive = (!videoBgRemovedEff) && usePortalStencil && (showBoxFrameEff || v2ShowFrustumWalls) && (absCosTheta < 0.94)
 
         var out: [String: Any] = [
             "mode": is3dgs ? "splat3dgs" : "videoPortal",
@@ -8920,7 +9147,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let videoBgRemoved = boolParam(state, "videoBgRemoved", v2VideoBgRemoved)
         let usePortalStencilEff = usePortalStencil && !videoBgRemoved
         let boxFrameBoostEff: Float = (usePortalStencilEff && showBoxFrame) ? 1.0 : 0.0
-        let jambsActiveEff = (!videoBgRemoved) && jambsActive
+        let jambsActiveEff = (!videoBgRemoved) && jambsActive && (!nativeV2Configured || (usePortalStencilEff && (showBoxFrame || v2ShowFrustumWalls)))
 
         // Fallback oblique cosine calculation if state came from legacy JS without absCosTheta
         let headWorldMid = parseVec3(state["headWorld"]) ?? (0.5 * (leftEyeW + rightEyeW))
@@ -8983,7 +9210,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPanoTex) : dummyPanoTex
         let use3dRoomShell = renderRoomBackdrop && envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
-        let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
+        let roomExposure = ((activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure) * v2EnvDim
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && activeRoomUsesAnalyticalErp) ? roomUCenterOffset : -1.0
         let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallWallPoint
@@ -9030,6 +9257,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             // 1. True 6DoF Depth-Displaced 3D Room Shell (depthWrite = true) OR non-room Cinema/Void backdrop
             if use3dRoomShell, let sPipe = activeShellPipe, let pTex = boundPanoTex,
                let sVb = roomShellVertBuf, let sIb = roomShellIdxBuf {
+                let aliveState = currentRoomAliveUniforms(forCanonicalEnvId: envSpec.canonicalId, hasPano: hasPano, fallbackTex: pTex)
                 var rsu = RoomShellUniforms(
                     viewProj: vpShell,
                     winInvMat: winInvShell,
@@ -9040,7 +9268,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
                     winCenterAndBounce: roomWinCenterAndBounceShell,
-                    airWallPos: frameAirWallPos
+                    airWallPos: frameAirWallPos,
+                    aliveParams: aliveState.aliveParams,
+                    aliveExtra: aliveState.aliveExtra
                 )
                 enc.setRenderPipelineState(sPipe)
                 enc.setDepthStencilState(dsWrite)
@@ -9049,8 +9279,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setVertexBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 0)
                 enc.setFragmentTexture(pTex, index: 0)
+                enc.setFragmentTexture(aliveState.aliveTex, index: 1)
+                enc.setFragmentTexture(aliveState.skyTex, index: 2)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: roomShellIdxCount, indexType: .uint32, indexBuffer: sIb, indexBufferOffset: 0)
             } else if renderRoomBackdrop, let rPipe = activeRoomPipe, let pTex = boundPanoTex {
+                let aliveState = currentRoomAliveUniforms(forCanonicalEnvId: envSpec.canonicalId, hasPano: hasPano, fallbackTex: pTex)
                 var ru = RoomBackdropUniforms(
                     invViewProj: simd_inverse(vp),
                     winInvMat: winInv,
@@ -9060,12 +9293,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     panoParams: SIMD4<Float>(roomUCenterOffset, roomExposure, usePortalStencilEff ? 1.0 : 0.0, boxFrameBoostEff),
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
-                    winCenterAndBounce: roomWinCenterAndBounce
+                    winCenterAndBounce: roomWinCenterAndBounce,
+                    aliveParams: aliveState.aliveParams,
+                    aliveExtra: aliveState.aliveExtra
                 )
                 enc.setRenderPipelineState(rPipe)
                 enc.setDepthStencilState(dsRead)
                 enc.setFragmentBytes(&ru, length: MemoryLayout<RoomBackdropUniforms>.stride, index: 0)
                 enc.setFragmentTexture(pTex, index: 0)
+                enc.setFragmentTexture(aliveState.aliveTex, index: 1)
+                enc.setFragmentTexture(aliveState.skyTex, index: 2)
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
 
@@ -9152,7 +9389,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     panoParams: SIMD4<Float>(portalEdgePolish, v2TightPortalFlag, usePortalStencilEff ? 1.0 : 0.0, 0.0),
                     hdrHarmony0: .zero,
                     hdrHarmony1: .zero,
-                    winCenterAndBounce: .zero
+                    winCenterAndBounce: .zero,
+                    aliveParams: .zero,
+                    aliveExtra: .zero
                 )
                 enc.setRenderPipelineState(pdcPipe)
                 enc.setDepthStencilState(dsAlwaysW)
@@ -9489,12 +9728,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         roomAssetLock.unlock()
 
         let spec = SpzCodec.normalizeEnvSpec(envId, manifest: manifestSnap)
-        let hasManifestEntry = !rawLower.isEmpty && (manifestSnap[rawLower] != nil)
+        let hasManifestEntry = !rawLower.isEmpty && (manifestSnap[rawLower] != nil || SpzCodec.bundledRoomEntry(rawLower) != nil)
         let pendingCustomLookup = !isBuiltin && !rawLower.isEmpty && !hasManifestEntry && (!alreadyUnknownCustom || forceReload)
 
         guard spec.isRoomShellEnv || pendingCustomLookup else {
             if activeRoomShellEnvId != spec.canonicalId {
                 activeRoomShellEnvId = spec.canonicalId
+                activeAliveTex = nil
+                activeSkyTex = nil
+                activeSkyBand = .zero
+                activeSkyTurnsPerHour = 2.0
+                activeRainAmt = 0.0
+                activeOutsideInf = false
                 activeRoomProps.removeAll()
                 activeRoomMeshes.removeAll()
                 activeRoomMeshesEnvId = ""
@@ -9511,7 +9756,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let envChanged = (activeRoomShellEnvId != targetKey)
         if envChanged || roomShellVertBuf == nil || roomShellIdxBuf == nil || roomShellIdxCount == 0 {
             roomAssetLock.lock()
-            let instantEntry = parsedRoomManifest[targetKey] ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
+            let instantEntry = parsedRoomManifest[targetKey]
+                ?? SpzCodec.bundledRoomEntry(targetKey)
+                ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
             let instantRbOverride = v2RoomBoxOverrides[targetKey]
             roomAssetLock.unlock()
             if let rb = instantRbOverride ?? instantEntry?.roomBox,
@@ -9545,14 +9792,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 activeRoomMeshesAllLoaded = false
                 activeRoomLoadSettledEnvId = ""
 
-                // Instant zero-latency room switch from 2-slot 4K ERP GPU cache + per-(envId, meshId) GPU cache
+                // Instant zero-latency room switch from RAM-adaptive ERP/Alive/Sky GPU cache + per-(envId, meshId) GPU cache
                 roomAssetLock.lock()
-                let cachedEntry = parsedRoomManifest[targetKey] ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
+                let cachedEntry = parsedRoomManifest[targetKey]
+                    ?? SpzCodec.bundledRoomEntry(targetKey)
+                    ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
                 let expectedMeshes = cachedEntry?.meshes ?? []
                 let expectedRev = (cachedEntry?.version.isEmpty == false) ? cachedEntry!.version : revSnap
-                let cachedPanoHit: MTLTexture? = {
+                let cachedPanoHit: RoomPanoCacheEntry? = {
                     if let hit = roomPanoCache[targetKey], hit.rev == expectedRev || expectedRev.isEmpty {
-                        return hit.tex
+                        return hit
                     }
                     return nil
                 }()
@@ -9583,9 +9832,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     }
                 }
                 roomAssetLock.unlock()
-                if let cachedPano = cachedPanoHit {
-                    activePanoTex = cachedPano
+                if let cachedHit = cachedPanoHit {
+                    activePanoTex = cachedHit.tex
                     activePanoKey = targetKey
+                    activeAliveTex = cachedHit.aliveTex
+                    activeSkyTex = cachedHit.skyTex
+                    activeSkyBand = cachedHit.skyBand
+                    activeSkyTurnsPerHour = cachedHit.skyTurnsPerHour
+                    activeRainAmt = cachedHit.rainAmt
+                    activeOutsideInf = cachedHit.outsideInf
+                } else {
+                    activeAliveTex = nil
+                    activeSkyTex = nil
+                    activeSkyBand = instantEntry?.skyBand ?? .zero
+                    activeSkyTurnsPerHour = instantEntry?.skyTurnsPerHour ?? 2.0
+                    activeRainAmt = instantEntry?.rainAmt ?? 0.0
+                    activeOutsideInf = false
                 }
                 if !instantMeshes.isEmpty {
                     activeRoomMeshes = instantMeshes
@@ -9714,9 +9976,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             let resolvedSpec = SpzCodec.normalizeEnvSpec(envId, manifest: cachedManifest)
             let canonicalId = resolvedSpec.canonicalId
-            let entry = cachedManifest[canonicalId] ?? SpzCodec.defaultRoomManifestEntries()[canonicalId]
+            let entry = cachedManifest[canonicalId]
+                ?? SpzCodec.bundledRoomEntry(canonicalId)
+                ?? SpzCodec.defaultRoomManifestEntries()[canonicalId]
             let erpFile = entry?.erpFile.isEmpty == false ? entry!.erpFile : (resolvedSpec.panoName ?? "")
             let depthFile = entry?.depthFile ?? resolvedSpec.depthName
+            let aliveFile = entry?.aliveFile ?? ""
+            let skyFile = entry?.skyFile ?? ""
+            let skyBand = entry?.skyBand ?? .zero
+            let skyTurnsPerHour = entry?.skyTurnsPerHour ?? 2.0
+            let rainAmt = entry?.rainAmt ?? 0.0
+            let outsideInf = entry?.outsideInf ?? false
             let dMinM = entry?.dMinM ?? resolvedSpec.dMinM
             let dMaxM = entry?.dMaxM ?? resolvedSpec.dMaxM
             let floorY = entry?.floorY ?? resolvedSpec.defaultFloorY
@@ -9726,41 +9996,77 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let propSpecs = entry?.props ?? []
             let roomCacheRev = (entry?.version.isEmpty == false) ? entry!.version : manifestRev
 
-            // 2. Concurrent prefetch of 4K ERP JPG + 8-bit Depth PNG (2-way parallel when both present)
+            self.roomAssetLock.lock()
+            let asyncRbOverride = self.v2RoomBoxOverrides[canonicalId]
+            let cachedPanoRec = (!forceReload) ? self.roomPanoCache[canonicalId] : nil
+            self.roomAssetLock.unlock()
+            let reuseCachedPano = (cachedPanoRec != nil && (cachedPanoRec!.rev == roomCacheRev || roomCacheRev.isEmpty))
+            let hasAnalyticalRoomBox = ((asyncRbOverride ?? entry?.roomBox) != nil)
+
+            // 2. Concurrent prefetch of 4K ERP JPG + 8-bit Depth PNG + Living Alive PNG + Sky Plate JPG (up to 4-way parallel)
             let erpDepthAssets = PrefetchedRoomAssets()
             let hasErp = !erpFile.isEmpty
             let dFileStr = depthFile ?? ""
             let hasDepthFile = !dFileStr.isEmpty
-            if hasErp && hasDepthFile {
+            let hasAliveFile = !aliveFile.isEmpty
+            let hasSkyFile = !skyFile.isEmpty && hasAliveFile && (skyBand.y > skyBand.x)
+
+            var coreFetchJobs: [(key: String, relPath: String, defaultExt: String)] = []
+            if hasErp && !reuseCachedPano {
+                coreFetchJobs.append((key: "erp", relPath: erpFile, defaultExt: "jpg"))
+            }
+            if hasDepthFile && !hasAnalyticalRoomBox {
+                coreFetchJobs.append((key: "depth", relPath: dFileStr, defaultExt: "png"))
+            }
+            if hasAliveFile && !reuseCachedPano {
+                coreFetchJobs.append((key: "alive", relPath: aliveFile, defaultExt: "png"))
+            }
+            if hasSkyFile && !reuseCachedPano {
+                coreFetchJobs.append((key: "sky", relPath: skyFile, defaultExt: "jpg"))
+            }
+
+            if coreFetchJobs.count >= 2 {
                 let edQueue = OperationQueue()
                 edQueue.name = "com.antigravity.spatialplayer.room.erpdepth"
-                edQueue.maxConcurrentOperationCount = 2
+                edQueue.maxConcurrentOperationCount = min(4, coreFetchJobs.count)
                 edQueue.qualityOfService = .userInitiated
-                edQueue.addOperation {
-                    let data = SpzCodec.loadAssetDataSync(
-                        relativePath: erpFile,
-                        defaultExt: "jpg",
-                        remoteBaseUrls: remoteBases,
-                        session: assetSession,
-                        cacheRev: roomCacheRev
-                    )
-                    erpDepthAssets.set("erp", data: data)
-                }
-                edQueue.addOperation {
-                    let data = SpzCodec.loadAssetDataSync(
-                        relativePath: dFileStr,
-                        defaultExt: "png",
-                        remoteBaseUrls: remoteBases,
-                        session: assetSession,
-                        cacheRev: roomCacheRev
-                    )
-                    erpDepthAssets.set("depth", data: data)
+                for job in coreFetchJobs {
+                    edQueue.addOperation {
+                        let data = SpzCodec.loadAssetDataSync(
+                            relativePath: job.relPath,
+                            defaultExt: job.defaultExt,
+                            remoteBaseUrls: remoteBases,
+                            session: assetSession,
+                            cacheRev: roomCacheRev
+                        )
+                        erpDepthAssets.set(job.key, data: data)
+                    }
                 }
                 edQueue.waitUntilAllOperationsAreFinished()
             }
 
-            // Upload mipmapped 4K ERP JPG texture (used for 6DoF room shell AND Cook-Torrance PBR IBL reflections!)
-            if hasErp {
+            // Upload mipmapped 4K ERP JPG + linear Alive PNG + mipmapped Sky Plate JPG (or instant-restore from RAM cache)
+            if let hit = cachedPanoRec, reuseCachedPano {
+                DispatchQueue.main.async {
+                    guard self.roomLoadGeneration == myGen else { return }
+                    self.activePanoTex = hit.tex
+                    self.activePanoKey = canonicalId
+                    self.activeAliveTex = hit.aliveTex
+                    self.activeSkyTex = hit.skyTex
+                    self.activeSkyBand = hit.skyBand
+                    self.activeSkyTurnsPerHour = hit.skyTurnsPerHour
+                    self.activeRainAmt = hit.rainAmt
+                    self.activeOutsideInf = hit.outsideInf
+                    self.activeRoomShellEnvId = canonicalId
+                    self.activeRoomFloorY = floorY
+                    self.activeRoomExposure = exposure
+                    self.activeRoomUCenterOffset = uCenterOffset
+                    self.roomAssetLock.lock()
+                    self.roomPanoCacheOrder.removeAll(where: { $0 == canonicalId })
+                    self.roomPanoCacheOrder.append(canonicalId)
+                    self.roomAssetLock.unlock()
+                }
+            } else if hasErp {
                 let erpLookup = erpDepthAssets.lookup("erp")
                 let erpDataOpt = erpLookup.found
                     ? erpLookup.data
@@ -9771,6 +10077,52 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         session: assetSession,
                         cacheRev: roomCacheRev
                     )
+                var loadedAlive: MTLTexture? = nil
+                if hasAliveFile {
+                    let aliveLookup = erpDepthAssets.lookup("alive")
+                    let aliveDataOpt = aliveLookup.found
+                        ? aliveLookup.data
+                        : SpzCodec.loadAssetDataSync(
+                            relativePath: aliveFile,
+                            defaultExt: "png",
+                            remoteBaseUrls: remoteBases,
+                            session: assetSession,
+                            cacheRev: roomCacheRev
+                        )
+                    if let aliveData = aliveDataOpt {
+                        loadedAlive = SpzCodec.loadTextureFromDataSync(
+                            device: dev,
+                            data: aliveData,
+                            maxWidth: 2048,
+                            maxHeight: 1024,
+                            generateMipmaps: false,
+                            commandQueue: uploadQueue
+                        )
+                    }
+                }
+                var loadedSky: MTLTexture? = nil
+                if hasSkyFile && loadedAlive != nil {
+                    let skyLookup = erpDepthAssets.lookup("sky")
+                    let skyDataOpt = skyLookup.found
+                        ? skyLookup.data
+                        : SpzCodec.loadAssetDataSync(
+                            relativePath: skyFile,
+                            defaultExt: "jpg",
+                            remoteBaseUrls: remoteBases,
+                            session: assetSession,
+                            cacheRev: roomCacheRev
+                        )
+                    if let skyData = skyDataOpt {
+                        loadedSky = SpzCodec.loadTextureFromDataSync(
+                            device: dev,
+                            data: skyData,
+                            maxWidth: budget.maxRoomPanoLongSide,
+                            maxHeight: budget.maxRoomPanoLongSide / 2,
+                            generateMipmaps: true,
+                            commandQueue: uploadQueue
+                        )
+                    }
+                }
                 if let erpData = erpDataOpt,
                    let loadedErp = SpzCodec.loadTextureFromDataSync(
                        device: dev,
@@ -9780,16 +10132,34 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                        generateMipmaps: true,
                        commandQueue: uploadQueue
                    ) {
+                    let finalAliveTex = loadedAlive
+                    let finalSkyTex = (loadedAlive != nil && skyBand.y > skyBand.x) ? loadedSky : nil
+                    let finalOutsideInf = outsideInf && (loadedAlive != nil)
                     DispatchQueue.main.async {
                         guard self.roomLoadGeneration == myGen else { return }
                         self.activePanoTex = loadedErp
                         self.activePanoKey = canonicalId
+                        self.activeAliveTex = finalAliveTex
+                        self.activeSkyTex = finalSkyTex
+                        self.activeSkyBand = skyBand
+                        self.activeSkyTurnsPerHour = skyTurnsPerHour
+                        self.activeRainAmt = rainAmt
+                        self.activeOutsideInf = finalOutsideInf
                         self.activeRoomShellEnvId = canonicalId
                         self.activeRoomFloorY = floorY
                         self.activeRoomExposure = exposure
                         self.activeRoomUCenterOffset = uCenterOffset
                         self.roomAssetLock.lock()
-                        self.roomPanoCache[canonicalId] = (tex: loadedErp, rev: roomCacheRev)
+                        self.roomPanoCache[canonicalId] = RoomPanoCacheEntry(
+                            tex: loadedErp,
+                            rev: roomCacheRev,
+                            aliveTex: finalAliveTex,
+                            skyTex: finalSkyTex,
+                            skyBand: skyBand,
+                            skyTurnsPerHour: skyTurnsPerHour,
+                            rainAmt: rainAmt,
+                            outsideInf: finalOutsideInf
+                        )
                         self.roomPanoCacheOrder.removeAll(where: { $0 == canonicalId })
                         self.roomPanoCacheOrder.append(canonicalId)
                         let panoCacheLimit = max(1, budget.maxCachedRoomPanos)
@@ -9804,9 +10174,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             // 3. Build exact 6-plane analytical Manhattan room box (0 ripple, 0 corner warp) when `roomBox` is present,
             //    or fall back to the 160x80 8-bit grayscale depth PNG mesh for open/outdoor environments.
-            self.roomAssetLock.lock()
-            let asyncRbOverride = self.v2RoomBoxOverrides[canonicalId]
-            self.roomAssetLock.unlock()
             if let rb = asyncRbOverride ?? entry?.roomBox,
                let boxShell = SpzCodec.buildAnalyticalRoomBoxGeometry(device: dev, roomBox: rb) {
                 DispatchQueue.main.async {
@@ -10226,7 +10593,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         // Manifest-driven physical PBR key lighting (R1 generic — no hardcoded room switches!)
         roomAssetLock.lock()
-        let mEntry = parsedRoomManifest[envCanonicalId]
+        let mEntry = parsedRoomManifest[envCanonicalId] ?? SpzCodec.bundledRoomEntry(envCanonicalId)
         roomAssetLock.unlock()
         let rawKd = mEntry?.keyDir ?? SIMD3<Float>(0.20, 0.65, -0.73)
         let elevatedKd = SIMD3<Float>(rawKd.x, max(0.48, rawKd.y), rawKd.z)
@@ -10958,9 +11325,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPano) : dummyPano
         let use3dRoomShell = envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
-        let roomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
+        let roomExposure = ((activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure) * v2EnvDim
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && activeRoomUsesAnalyticalErp) ? roomUCenterOffset : -1.0
+        let aliveState3d = currentRoomAliveUniforms(forCanonicalEnvId: envSpec.canonicalId, hasPano: hasPano, fallbackTex: dummyPano)
         let frameAirWallPos: SIMD4<Float> = parseVec4(state["airWallPos"]) ?? lastAirWallWallPoint
 
         let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(state, "daylightMode", envSpec.defaultDaylight)
@@ -11148,7 +11516,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         hdrHarmony0: roomHdrHarmony0,
                         hdrHarmony1: roomHdrHarmony1,
                         winCenterAndBounce: roomWinCenterAndBounce3d,
-                        airWallPos: frameAirWallPos
+                        airWallPos: frameAirWallPos,
+                        aliveParams: aliveState3d.aliveParams,
+                        aliveExtra: aliveState3d.aliveExtra
                     )
                     enc2.setRenderPipelineState(shPipe)
                     enc2.setDepthStencilState(dsWrite)
@@ -11156,6 +11526,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     enc2.setVertexBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 1)
                     enc2.setFragmentBytes(&rsu, length: MemoryLayout<RoomShellUniforms>.stride, index: 0)
                     enc2.setFragmentTexture(boundPanoTex, index: 0)
+                    enc2.setFragmentTexture(aliveState3d.aliveTex, index: 1)
+                    enc2.setFragmentTexture(aliveState3d.skyTex, index: 2)
                     enc2.drawIndexedPrimitives(type: .triangle, indexCount: roomShellIdxCount, indexType: .uint32, indexBuffer: sIb, indexBufferOffset: 0)
 
                     // 2b. Grounded contact shadows for 3D volumetric room furniture, legacy props & 3DGS scene-mode subject
@@ -11242,6 +11614,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc2.setDepthStencilState(dsAlways)
                 enc2.setFragmentTexture(rtTex, index: 0)
                 enc2.setFragmentTexture(boundPanoTex, index: 1)
+                enc2.setFragmentTexture(aliveState3d.aliveTex, index: 2)
+                enc2.setFragmentTexture(aliveState3d.skyTex, index: 3)
                 var ru = SplatResolveUniforms(
                     invViewProj: invVp,
                     clipToAnchor: worldToAnchor * invVp,
@@ -11256,7 +11630,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     panoParams: panoParams,
                     portalBounds: portalBoundsVec,
                     extraFlags: SIMD4<Float>(externalBackdropFlag, 0.0, 0.0, 0.0),
-                    roomAmbientTint: roomAmbientTintVec
+                    roomAmbientTint: roomAmbientTintVec,
+                    aliveParams: aliveState3d.aliveParams,
+                    aliveExtra: aliveState3d.aliveExtra
                 )
                 enc2.setFragmentBytes(&ru, length: MemoryLayout<SplatResolveUniforms>.stride, index: 0)
                 enc2.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -12082,6 +12458,12 @@ private struct RoomManifestEntry: Sendable {
     var keyDir: SIMD3<Float>? = nil
     var keyRgb: SIMD3<Float>? = nil
     var roomBox: RoomBoxSpec? = nil
+    var aliveFile: String? = nil
+    var skyFile: String? = nil
+    var skyBand: SIMD2<Float> = .zero
+    var skyTurnsPerHour: Float = 2.0
+    var rainAmt: Float = 0.0
+    var outsideInf: Bool = false
 }
 
 private struct ParsedRoomManifest: Sendable {
@@ -12200,7 +12582,11 @@ private enum SpzCodec {
         return nil
     }
 
-    static func normalizeEnvSpec(_ rawId: String, manifest: [String: RoomManifestEntry]? = nil) -> SplatEnvSpec {
+    static func normalizeEnvSpec(
+        _ rawId: String,
+        manifest: [String: RoomManifestEntry]? = nil,
+        useBundledFallback: Bool = true
+    ) -> SplatEnvSpec {
         let s = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let builtinId = canonicalBuiltinEnvId(s) {
             switch builtinId {
@@ -12285,8 +12671,8 @@ private enum SpzCodec {
             default:
                 break
             }
-        } else if !s.isEmpty, let customEntry = manifest?[s] {
-            // Preserve arbitrary online custom room IDs defined in rooms_manifest.json as real 6DoF rooms (envKind = 4)
+        } else if !s.isEmpty, let customEntry = manifest?[s] ?? (useBundledFallback ? cachedBundledManifestInfo.rooms[s] : nil) {
+            // Preserve arbitrary bundled & online custom room IDs defined in rooms_manifest.json as real 6DoF rooms (envKind = 4)
             return SplatEnvSpec(
                 canonicalId: s,
                 envKind: 4,
@@ -12978,6 +13364,10 @@ private enum SpzCodec {
         return (cachedBundledManifestInfo.rev, cachedBundledManifestInfo.roomVersions)
     }
 
+    static func bundledRoomEntry(_ id: String) -> RoomManifestEntry? {
+        return cachedBundledManifestInfo.rooms[id]
+    }
+
     static func loadAssetDataSync(
         relativePath: String,
         defaultExt: String? = nil,
@@ -13311,7 +13701,8 @@ private enum SpzCodec {
                         SIMD2<Float>(1.314, 1.97),
                         SIMD2<Float>(-3.93, 1.97)
                     ]
-                )
+                ),
+                aliveFile: "seaside_villa_suite_alive.png"
             ),
             "alpine_terrace": RoomManifestEntry(
                 id: "alpine_terrace",
@@ -13504,7 +13895,7 @@ private enum SpzCodec {
             let builtinId = canonicalBuiltinEnvId(trimmedKey)
             let isCustomRoom = (builtinId == nil)
             let roomId = builtinId ?? trimmedKey
-            let norm = normalizeEnvSpec(roomId)
+            let norm = normalizeEnvSpec(roomId, manifest: nil, useBundledFallback: false)
 
             let defaultErp = isCustomRoom ? "" : (norm.panoName ?? "")
             let defaultDepth: String? = isCustomRoom ? nil : norm.depthName
@@ -13642,6 +14033,23 @@ private enum SpzCodec {
                 }
             }
 
+            let aliveFile = manifestString(rd, ["alive", "aliveMask", "alive_mask"])
+            let rawSkyFile = manifestString(rd, ["sky", "skyPlate", "sky_plate"])
+            var skyBand = SIMD2<Float>(0.0, 0.0)
+            if let rawBand = rd["skyBand"] as? [Any], rawBand.count == 2,
+               let n0 = rawBand[0] as? NSNumber, CFGetTypeID(n0) != CFBooleanGetTypeID(),
+               let n1 = rawBand[1] as? NSNumber, CFGetTypeID(n1) != CFBooleanGetTypeID() {
+                let b0 = n0.floatValue
+                let b1 = n1.floatValue
+                if b0.isFinite && b1.isFinite && b1 > b0 {
+                    skyBand = SIMD2<Float>(min(max(b0, 0.0), 1.0), min(max(b1, 0.0), 1.0))
+                }
+            }
+            let skyFile: String? = (aliveFile != nil && skyBand.y > skyBand.x) ? rawSkyFile : nil
+            let skyTurnsPerHour = min(max(manifestFloat(rd, ["skyTurnsPerHour", "sky_turns_per_hour"], 2.0), 0.0), 12.0)
+            let rainAmt = min(max(manifestFloat(rd, ["rain", "rainAmt", "rain_amt"], 0.0), 0.0), 1.5)
+            let outsideInf = (manifestBool(rd, ["outsideInf", "outside_inf"]) ?? false) && (aliveFile != nil)
+
             result[roomId] = RoomManifestEntry(
                 id: roomId,
                 version: roomVersion,
@@ -13661,7 +14069,13 @@ private enum SpzCodec {
                 ambientRgb: ambientRgb,
                 keyDir: keyDir,
                 keyRgb: keyRgb,
-                roomBox: parsedRoomBox
+                roomBox: parsedRoomBox,
+                aliveFile: aliveFile,
+                skyFile: skyFile,
+                skyBand: skyBand,
+                skyTurnsPerHour: skyTurnsPerHour,
+                rainAmt: rainAmt,
+                outsideInf: outsideInf
             )
         }
         return ParsedRoomManifest(rev: effectiveRootRev, contentHash: contentHash, rooms: result)

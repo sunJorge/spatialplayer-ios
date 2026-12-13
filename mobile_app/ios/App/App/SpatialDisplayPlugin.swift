@@ -1162,6 +1162,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let rawLeverArm = call.getArray("leverArm")
         let leverArmNums: [NSNumber]? = rawLeverArm?.compactMap { $0 as? NSNumber }
         let roomBoxObj = call.getObject("roomBox")
+        let envDim = call.getFloat("envDim")
+        let showFrustumWalls = call.getBool("showFrustumWalls")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1204,7 +1206,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 bulletOrbitActive: bulletOrbitActive,
                 videoBgRemoved: videoBgRemoved,
                 leverArm: (leverArmNums != nil && leverArmNums!.count >= 3) ? leverArmNums : nil,
-                roomBox: roomBoxObj
+                roomBox: roomBoxObj,
+                envDim: envDim,
+                showFrustumWalls: showFrustumWalls
             )
             call.resolve([
                 "ok": true,
@@ -1780,7 +1784,7 @@ private final class ProxyMediaRamCache: @unchecked Sendable {
     static let maxSpzEntryBytes: Int = 64 * 1024 * 1024
     static let maxSpzTotalBytes: Int64 = 512 * 1024 * 1024
     private static let cacheableExts: Set<String> = [
-        "mp4", "m4v", "spz", "ply", "splat", "jpg", "jpeg", "png", "webp", "sm3d"
+        "mp4", "m4v", "m4a", "spz", "ply", "splat", "jpg", "jpeg", "png", "webp", "sm3d"
     ]
 
     private let lock = NSLock()

@@ -1,6 +1,6 @@
 {
   "schema": "spatial_rooms_manifest/2",
-  "rev": "20261212-v2330",
+  "rev": "20261213-v2339",
   "rooms": [
     {
       "id": "cozy_pink_bedroom",
@@ -193,13 +193,13 @@
           "normal": "meshes/villa_white_bed_normal.jpg",
           "orm": "meshes/villa_white_bed_orm.jpg",
           "pos": [
-            -2.653,
+            -2.75,
             -1.35,
-            0.447
+            0.45
           ],
           "yawDeg": 86,
-          "scale": 0.78,
-          "shadowRadiusM": 1.09
+          "scale": 0.93,
+          "shadowRadiusM": 1.3
         },
         {
           "id": "rattan_lounge_chair",
@@ -208,13 +208,13 @@
           "normal": "meshes/rattan_lounge_chair_normal.jpg",
           "orm": "meshes/rattan_lounge_chair_orm.jpg",
           "pos": [
-            -1.3,
+            -1.1,
             -1.35,
-            0.12
+            0.3
           ],
           "yawDeg": 78,
-          "scale": 0.62,
-          "shadowRadiusM": 0.47
+          "scale": 0.78,
+          "shadowRadiusM": 0.591
         },
         {
           "id": "palm_planter_lantern",
@@ -223,13 +223,13 @@
           "normal": "meshes/palm_planter_lantern_normal.jpg",
           "orm": "meshes/palm_planter_lantern_orm.jpg",
           "pos": [
-            0.77,
+            1.55,
             -1.35,
-            -0.507
+            -0.55
           ],
           "yawDeg": -45,
-          "scale": 0.62,
-          "shadowRadiusM": 0.38
+          "scale": 0.85,
+          "shadowRadiusM": 0.521
         },
         {
           "id": "teak_coffee_table",
@@ -238,13 +238,13 @@
           "normal": "meshes/teak_coffee_table_normal.jpg",
           "orm": "meshes/teak_coffee_table_orm.jpg",
           "pos": [
-            -0.64,
+            -0.66,
             -1.35,
-            -0.74
+            -0.78
           ],
-          "yawDeg": 22,
-          "scale": 0.54,
-          "shadowRadiusM": 0.39
+          "yawDeg": 0,
+          "scale": 0.82,
+          "shadowRadiusM": 0.592
         }
       ],
       "roomMetrics": {
@@ -333,7 +333,8 @@
             1.97
           ]
         ]
-      }
+      },
+      "alive": "seaside_villa_suite_alive.png"
     },
     {
       "id": "alpine_terrace",
@@ -448,6 +449,552 @@
         "offsetY": 0.0,
         "offsetZ": 0.0
       }
+    },
+    {
+      "id": "cl_alpine_deck",
+      "label": "雪山木平台（照片级）",
+      "shortLabel": "雪山平台",
+      "erp": "cl_alpine_deck_erp.jpg",
+      "depth": "cl_alpine_deck_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "deck_teak_lounge_chair",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            -1.3,
+            -1.35,
+            -0.55
+          ],
+          "yawDeg": 152,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        },
+        {
+          "id": "deck_side_table_lantern",
+          "mesh": "meshes/deck_side_table_lantern.sm3d",
+          "texture": "meshes/deck_side_table_lantern_albedo.jpg",
+          "normal": "meshes/deck_side_table_lantern_normal.jpg",
+          "orm": "meshes/deck_side_table_lantern_orm.jpg",
+          "pos": [
+            -0.4,
+            -1.35,
+            -1.32
+          ],
+          "yawDeg": 18,
+          "scale": 0.78,
+          "shadowRadiusM": 0.3
+        },
+        {
+          "id": "deck_teak_lounge_chair_r",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            1.3,
+            -1.35,
+            -0.3
+          ],
+          "yawDeg": 206,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        },
+        {
+          "id": "fiddle_plant_basket",
+          "mesh": "meshes/fiddle_plant_basket.sm3d",
+          "texture": "meshes/fiddle_plant_basket_albedo.jpg",
+          "normal": "meshes/fiddle_plant_basket_normal.jpg",
+          "orm": "meshes/fiddle_plant_basket_orm.jpg",
+          "pos": [
+            2.02,
+            -1.35,
+            0.7
+          ],
+          "yawDeg": -35,
+          "scale": 1.0,
+          "shadowRadiusM": 0.36
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 3.5,
+        "roomHeightM": 4.85,
+        "frontWallDistM": 27.932,
+        "leftWallDistM": 15.107,
+        "rightWallDistM": 33.779,
+        "backWallDistM": 2.143,
+        "minWallDistM": 1.784,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.981,
+        "isOutdoor": true
+      },
+      "lighting": {
+        "ambientRgb": [
+          0.867,
+          0.9587,
+          1.1743
+        ],
+        "keyRgb": [
+          0.8175,
+          0.9894,
+          1.193
+        ],
+        "keyDir": [
+          0.623,
+          0.324,
+          -0.712
+        ],
+        "colorTempK": 8108,
+        "meanLumaLin": 0.2772,
+        "contrast": 8.451,
+        "saturation": 0.3098,
+        "daylight": true
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "alive": "cl_alpine_deck_alive.png",
+      "sky": "cl_alpine_deck_sky.jpg",
+      "skyBand": [
+        0.2153,
+        0.4863
+      ],
+      "skyTurnsPerHour": 2,
+      "swatches": [
+        "#60a5fa",
+        "#e0f2fe",
+        "#3f6212"
+      ]
+    },
+    {
+      "id": "cl_home_cinema",
+      "label": "私人影院（照片级）",
+      "shortLabel": "私人影院",
+      "erp": "cl_home_cinema_erp.jpg",
+      "depth": "cl_home_cinema_depth.png",
+      "dMinM": 1.1,
+      "dMaxM": 10.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "cinema_recliner_l",
+          "mesh": "meshes/cinema_recliner.sm3d",
+          "texture": "meshes/cinema_recliner_albedo.jpg",
+          "normal": "meshes/cinema_recliner_normal.jpg",
+          "orm": "meshes/cinema_recliner_orm.jpg",
+          "pos": [
+            -0.98,
+            -1.35,
+            0.1
+          ],
+          "yawDeg": 180,
+          "scale": 1.05,
+          "shadowRadiusM": 0.55
+        },
+        {
+          "id": "cinema_recliner_r",
+          "mesh": "meshes/cinema_recliner.sm3d",
+          "texture": "meshes/cinema_recliner_albedo.jpg",
+          "normal": "meshes/cinema_recliner_normal.jpg",
+          "orm": "meshes/cinema_recliner_orm.jpg",
+          "pos": [
+            0.98,
+            -1.35,
+            0.1
+          ],
+          "yawDeg": 180,
+          "scale": 1.05,
+          "shadowRadiusM": 0.55
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 1.949,
+        "roomHeightM": 3.299,
+        "frontWallDistM": 2.41,
+        "leftWallDistM": 2.084,
+        "rightWallDistM": 2.084,
+        "backWallDistM": 1.097,
+        "minWallDistM": 1.094,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.602,
+        "isOutdoor": false
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.25,
+          0.9129,
+          0.78
+        ],
+        "keyRgb": [
+          1.25,
+          0.9406,
+          0.8
+        ],
+        "keyDir": [
+          0.002,
+          0.957,
+          0.289
+        ],
+        "colorTempK": 3953,
+        "meanLumaLin": 0.0316,
+        "contrast": 2.984,
+        "saturation": 0.3333,
+        "daylight": false
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "roomBox": {
+        "front": 2.35,
+        "back": 1.013,
+        "left": 2.07,
+        "right": 2.07,
+        "floorY": -1.35,
+        "ceilY": 1.95,
+        "yawDeg": 0.0,
+        "polygon": [
+          [
+            -2.07,
+            -2.35
+          ],
+          [
+            2.07,
+            -2.35
+          ],
+          [
+            2.07,
+            0.45
+          ],
+          [
+            0.95,
+            1.013
+          ],
+          [
+            -0.95,
+            1.013
+          ],
+          [
+            -2.07,
+            0.45
+          ]
+        ]
+      },
+      "swatches": [
+        "#d97706",
+        "#3f2a1d",
+        "#0c0a09"
+      ]
+    },
+    {
+      "id": "cl_lake_lounge",
+      "label": "湖景客厅（照片级）",
+      "shortLabel": "湖景客厅",
+      "erp": "cl_lake_lounge_erp.jpg",
+      "depth": "cl_lake_lounge_depth.png",
+      "dMinM": 1.1,
+      "dMaxM": 40.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "lounge_linen_sofa",
+          "mesh": "meshes/lounge_linen_sofa.sm3d",
+          "texture": "meshes/lounge_linen_sofa_albedo.jpg",
+          "normal": "meshes/lounge_linen_sofa_normal.jpg",
+          "orm": "meshes/lounge_linen_sofa_orm.jpg",
+          "pos": [
+            -1.95,
+            -1.35,
+            -0.3
+          ],
+          "yawDeg": 90,
+          "scale": 0.78,
+          "shadowRadiusM": 0.9
+        },
+        {
+          "id": "lounge_walnut_coffee_table",
+          "mesh": "meshes/lounge_walnut_coffee_table.sm3d",
+          "texture": "meshes/lounge_walnut_coffee_table_albedo.jpg",
+          "normal": "meshes/lounge_walnut_coffee_table_normal.jpg",
+          "orm": "meshes/lounge_walnut_coffee_table_orm.jpg",
+          "pos": [
+            -0.78,
+            -1.35,
+            -0.3
+          ],
+          "yawDeg": 0,
+          "scale": 0.42,
+          "shadowRadiusM": 0.5
+        },
+        {
+          "id": "lounge_side_table_lamp",
+          "mesh": "meshes/lounge_side_table_lamp.sm3d",
+          "texture": "meshes/lounge_side_table_lamp_albedo.jpg",
+          "normal": "meshes/lounge_side_table_lamp_normal.jpg",
+          "orm": "meshes/lounge_side_table_lamp_orm.jpg",
+          "pos": [
+            -1.95,
+            -1.35,
+            -1.92
+          ],
+          "yawDeg": 30,
+          "scale": 1.05,
+          "shadowRadiusM": 0.3
+        },
+        {
+          "id": "palm_planter_lantern",
+          "mesh": "meshes/palm_planter_lantern.sm3d",
+          "texture": "meshes/palm_planter_lantern_albedo.jpg",
+          "normal": "meshes/palm_planter_lantern_normal.jpg",
+          "orm": "meshes/palm_planter_lantern_orm.jpg",
+          "pos": [
+            1.85,
+            -1.35,
+            -1.55
+          ],
+          "yawDeg": -40,
+          "scale": 1.0,
+          "shadowRadiusM": 0.5
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 1.952,
+        "roomHeightM": 3.302,
+        "frontWallDistM": 2.522,
+        "leftWallDistM": 4.688,
+        "rightWallDistM": 4.565,
+        "backWallDistM": 3.324,
+        "minWallDistM": 2.491,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 1.35,
+        "isOutdoor": false
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.25,
+          0.9907,
+          0.78
+        ],
+        "keyRgb": [
+          1.25,
+          1.0069,
+          0.8
+        ],
+        "keyDir": [
+          0.167,
+          0.812,
+          -0.559
+        ],
+        "colorTempK": 4622,
+        "meanLumaLin": 0.3339,
+        "contrast": 4.697,
+        "saturation": 0.2745,
+        "daylight": true
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "roomBox": {
+        "front": 2.46,
+        "back": 3.24,
+        "left": 4.57,
+        "right": 4.457,
+        "floorY": -1.35,
+        "ceilY": 1.95,
+        "yawDeg": 0.0
+      },
+      "alive": "cl_lake_lounge_alive.png",
+      "swatches": [
+        "#fbbf24",
+        "#fef3c7",
+        "#0f766e"
+      ]
+    },
+    {
+      "id": "cl_rain_reading_room",
+      "label": "雨天阅读室（照片级）",
+      "shortLabel": "雨天阅读室",
+      "erp": "cl_rain_reading_room_erp.jpg",
+      "depth": "cl_rain_reading_room_depth.png",
+      "dMinM": 1.1,
+      "dMaxM": 14.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "reading_recliner",
+          "mesh": "meshes/cinema_recliner.sm3d",
+          "texture": "meshes/cinema_recliner_albedo.jpg",
+          "normal": "meshes/cinema_recliner_normal.jpg",
+          "orm": "meshes/cinema_recliner_orm.jpg",
+          "pos": [
+            -1.15,
+            -1.35,
+            -1.15
+          ],
+          "yawDeg": 45,
+          "scale": 1.0,
+          "shadowRadiusM": 0.55
+        },
+        {
+          "id": "lounge_side_table_lamp",
+          "mesh": "meshes/lounge_side_table_lamp.sm3d",
+          "texture": "meshes/lounge_side_table_lamp_albedo.jpg",
+          "normal": "meshes/lounge_side_table_lamp_normal.jpg",
+          "orm": "meshes/lounge_side_table_lamp_orm.jpg",
+          "pos": [
+            -1.55,
+            -1.35,
+            -0.2
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0.3
+        },
+        {
+          "id": "fiddle_plant_basket",
+          "mesh": "meshes/fiddle_plant_basket.sm3d",
+          "texture": "meshes/fiddle_plant_basket_albedo.jpg",
+          "normal": "meshes/fiddle_plant_basket_normal.jpg",
+          "orm": "meshes/fiddle_plant_basket_orm.jpg",
+          "pos": [
+            1.3,
+            -1.35,
+            -1.35
+          ],
+          "yawDeg": -30,
+          "scale": 0.9,
+          "shadowRadiusM": 0.4
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 1.468,
+        "roomHeightM": 2.818,
+        "frontWallDistM": 1.999,
+        "leftWallDistM": 1.968,
+        "rightWallDistM": 1.926,
+        "backWallDistM": 1.261,
+        "minWallDistM": 1.238,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.681,
+        "isOutdoor": false
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.25,
+          1.0172,
+          0.78
+        ],
+        "keyRgb": [
+          1.0149,
+          1.103,
+          0.8821
+        ],
+        "keyDir": [
+          0.067,
+          0.542,
+          -0.838
+        ],
+        "colorTempK": 4818,
+        "meanLumaLin": 0.2158,
+        "contrast": 11.846,
+        "saturation": 0.2863,
+        "daylight": true
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "roomBox": {
+        "front": 1.95,
+        "back": 1.23,
+        "left": 1.93,
+        "right": 1.89,
+        "floorY": -1.35,
+        "ceilY": 1.468,
+        "yawDeg": 0.0,
+        "polygon": [
+          [
+            -1.93,
+            -1.95
+          ],
+          [
+            1.89,
+            -1.95
+          ],
+          [
+            1.89,
+            0.742
+          ],
+          [
+            0.95,
+            0.742
+          ],
+          [
+            0.95,
+            1.23
+          ],
+          [
+            -0.95,
+            1.23
+          ],
+          [
+            -0.95,
+            0.742
+          ],
+          [
+            -1.93,
+            0.742
+          ]
+        ]
+      },
+      "alive": "cl_rain_reading_room_alive.png",
+      "rain": 1.0,
+      "enLabel": "Rainy reading room",
+      "swatches": [
+        "#65a30d",
+        "#e7e5e4",
+        "#7c2d12"
+      ],
+      "outsideInf": 1
     }
   ]
 }

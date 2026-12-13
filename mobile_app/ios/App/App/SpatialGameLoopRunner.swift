@@ -1070,12 +1070,39 @@ public final class SpatialGameLoopRunner {
             const rAirSnap = await sd.setViewConfig({ viewMode: 'mono' });
             const awState = (rAirSnap && rAirSnap.poseState && rAirSnap.poseState.airWall) ? rAirSnap.poseState.airWall : null;
 
+            // 9d. cl_alpine_deck bundled photoreal 6DoF outdoor deck + Theater Auto-Dim (envDim) + Living Sky/Alive parity (v2.3.39)
+            await api.setViewMode('mono');
+            await waitRoomReady('cl_alpine_deck');
+            const deckPose = { x: 0.0, y: 0.0, z: 0.0, yawDeg: -10, pitchDeg: 8, rollDeg: 0 };
+            api.setHeadPose(deckPose);
+            const rDeckMono = await sd.setViewConfig({
+              environmentId: 'cl_alpine_deck',
+              viewMode: 'mono',
+              envDim: 0.70,
+              showFrustumWalls: false,
+              manualHeadPose: { ...deckPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(8);
+            const deckMonoPng = await captureEvalPngDataUrl();
+            const deckMonoFile = targetClip + '__alpine_deck_mono.png';
+            const deckMonoUp = await uploadPng(deckMonoFile, deckMonoPng);
+            const pssAfterAlpineDeck = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAlpineDeck = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const deckPs = (rDeckMono && rDeckMono.poseState) ? rDeckMono.poseState : null;
+            const deckPanoLoaded = Boolean(deckPs && deckPs.panoLoaded === true && deckPs.activePanoKey === 'cl_alpine_deck');
+            const deckAliveLoaded = Boolean(deckPs && deckPs.aliveLoaded === true);
+            const deckSkyLoaded = Boolean(deckPs && deckPs.skyLoaded === true);
+            const deckEnvDimApplied = Boolean(deckPs && Number.isFinite(Number(deckPs.envDim)) && Math.abs(Number(deckPs.envDim) - 0.70) < 0.02);
+
             // Restore clean neutral state
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({
               viewMode: 'mono',
               videoBgRemoved: false,
               environmentId: 'alpine_terrace',
+              envDim: 1.0,
+              showFrustumWalls: false,
               leverArm: [0, 0, 0],
               manualHeadPose: { clear: true },
               manualOffset: { clear: true }
@@ -1085,11 +1112,12 @@ public final class SpatialGameLoopRunner {
 
             fullRoomRes.skipped = false;
             fullRoomRes.ok = Boolean(
-              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved &&
+              bedMonoUp.saved && bedSbsUp.saved && bedCutoutUp.saved && villaMonoUp.saved && villaSbsUp.saved && airWallUp.saved && deckMonoUp.saved &&
               (rBedMono && rBedMono.poseState && rBedMono.poseState.exactRoomBox === true) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox === true) &&
               (rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false) &&
               (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false) &&
+              deckPanoLoaded && deckAliveLoaded && deckSkyLoaded && deckEnvDimApplied &&
               vrHandoffPosRetained && vrHandoffRollDeg < 0.5 &&
               (awState && awState.clamped === true && awState.wall === 'left' && Array.isArray(awState.pos) && awState.pos[0] > -3.90)
             );
@@ -1097,6 +1125,11 @@ public final class SpatialGameLoopRunner {
             fullRoomRes.villaExactRoomBox = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.exactRoomBox);
             fullRoomRes.bedroomMeshesLoaded = Boolean(rBedMono && rBedMono.poseState && rBedMono.poseState.meshesLoaded !== false);
             fullRoomRes.villaMeshesLoaded = Boolean(rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshesLoaded !== false);
+            fullRoomRes.alpineDeckPanoLoaded = deckPanoLoaded;
+            fullRoomRes.alpineDeckAliveLoaded = deckAliveLoaded;
+            fullRoomRes.alpineDeckSkyLoaded = deckSkyLoaded;
+            fullRoomRes.alpineDeckEnvDimApplied = deckEnvDimApplied;
+            fullRoomRes.alpineDeckMeshesLoaded = Boolean(deckPs && deckPs.meshesLoaded !== false);
             fullRoomRes.vrHandoffRollDeg = Math.round(vrHandoffRollDeg * 1000) / 1000;
             fullRoomRes.vrHandoffPosRetained = vrHandoffPosRetained;
             fullRoomRes.airWall = awState;
@@ -1105,14 +1138,16 @@ public final class SpatialGameLoopRunner {
               afterBedroomCutout: pssAfterBedroomCutout,
               afterBedroom3dgs: pssAfterBedroom3dgs,
               afterVillaMono: pssAfterVillaMono,
-              afterAirWall: pssAfterAirWall
+              afterAirWall: pssAfterAirWall,
+              afterAlpineDeck: pssAfterAlpineDeck
             };
             fullRoomRes.memoryBreakdownByStage = {
               afterBedroomSbs: memAfterBedroomSbs,
               afterBedroomCutout: memAfterBedroomCutout,
               afterBedroom3dgs: memAfterBedroom3dgs,
               afterVillaMono: memAfterVillaMono,
-              afterAirWall: memAfterAirWall
+              afterAirWall: memAfterAirWall,
+              afterAlpineDeck: memAfterAlpineDeck
             };
             fullRoomRes.frames = {
               bedroomCustomMono: bedMonoUp.saved ? bedMonoFile : null,
@@ -1121,7 +1156,8 @@ public final class SpatialGameLoopRunner {
               bedroom3dgsScene: bed3dgsSceneUp.saved ? bed3dgsSceneFile : null,
               villaCustomMono: villaMonoUp.saved ? villaMonoFile : null,
               villaCustomSbs: villaSbsUp.saved ? villaSbsFile : null,
-              villaAirWall: airWallUp.saved ? airWallFile : null
+              villaAirWall: airWallUp.saved ? airWallFile : null,
+              alpineDeckMono: deckMonoUp.saved ? deckMonoFile : null
             };
           } catch (frErr) {
             fullRoomRes.skipped = false;

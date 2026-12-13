@@ -1986,7 +1986,13 @@ export class VisionWindowRenderer {
     this.portalWindowGroup.add(this.portalLdiPivot);
 
     // Content-frustum window reveal (see FRUSTUM_WALL_VS); `frustumWalls = false` restores the open gap for A/B.
+    // `frustumWalls` keeps driving `jambsActive` (Metal walls + the HDR cutout covering the whole aperture so close-up
+    // L1 shoulders are never clipped). Claude branch R1: the WebGL-drawn wall mesh itself is hidden by default
+    // (`frustumWallsVisible`): its near-black shading reads as a thick black ring when leaning in (villa lz30/lz40)
+    // and a dark wedge on big side steps (sx90); without it the feathered video edge sits on the room already drawn
+    // in Pass A (A/B over 5 rooms x 8 poses: identical at neutral / sx±20 / sy10). `?walls=1` shows it again.
     this.frustumWalls = true;
+    this.frustumWallsVisible = Boolean(opts && opts.showFrustumWalls === true);
     this.wideAngleMode = 'window';
     this._frustumWallSig = '';
     this.frustumWallMat = new THREE.ShaderMaterial({
@@ -3286,6 +3292,8 @@ export class VisionWindowRenderer {
       if (!Number.isFinite(smartMatch?.smartDistM)) return d;
       const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
       const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
+      // Claude branch (R5): a bg-removed relief also needs its back clear of the wall, so smartDistM (wall-aware) caps it.
+      if (this._videoBgRemoved && d > smartMatch.smartDistM) return smartMatch.smartDistM;
       return d > maxInsideM ? smartMatch.smartDistM : d;
     };
     const refDistForLock = Number.isFinite(cooptOptics?.recommendedWindowDistM)
@@ -4933,6 +4941,7 @@ export class VisionWindowRenderer {
       this._attachLdiToPortal(effBgDepthExpand, zFgRef);
       this.ldiMesh.setBgRemoved(bgRemoved);
       this.ldiMesh.setPortalStencilTest(effPortalStencil, 1);
+      this.ldiMesh.setPreferSinglePassL1?.(isMobilePerfTier(this.deviceTier));
       this.ldiMesh.setDebugCoverage(false);
       this.ldiMesh.setDepthRelief(depthRelief, pe.zFg || pe.zPortal);
 
@@ -6537,7 +6546,7 @@ export class VisionWindowRenderer {
     const u0 = this.ldiMesh?.meshes?.[0]?.material?.uniforms;
     const intrMeta = this.meta?.intrinsics;
     const hasIntr = Boolean((u0?.uIntrinsics && u0?.uSrcSize) || (intrMeta && this.meta?.src_width && this.meta?.src_height));
-    const on = this.frustumWalls !== false && this.wideAngleMode !== 'flatten' && !this.captureMode
+    const on = this.frustumWallsVisible === true && this.frustumWalls !== false && this.wideAngleMode !== 'flatten' && !this.captureMode
       && usePortalStencil && glassDissolve < 0.02 && wallFade > 0.003
       && hasIntr && !(u0?.uVr180Mode && u0.uVr180Mode.value === 1);
     mesh.visible = on;

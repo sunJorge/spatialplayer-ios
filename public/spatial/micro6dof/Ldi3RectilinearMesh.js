@@ -326,8 +326,20 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
     return this.l1SolidMat ? [...this.materials, this.l1SolidMat] : this.materials;
   }
 
+  /**
+   * Claude branch: single-pass L1 on low-end tiers. On a OnePlus 5 (Adreno 540, mono portal, cinema) the L1 solid
+   * pass alone costs ~15 ms: 24 -> 38 fps without it, while the image changes only in the window's bottom feather
+   * (<1.3% of pixels differ by >8/255 on desktop A/B). High tiers keep the two-pass solid core.
+   */
+  setPreferSinglePassL1(on) {
+    const v = Boolean(on);
+    if (v === Boolean(this._preferSinglePassL1)) return;
+    this._preferSinglePassL1 = v;
+    this._syncL1TwoPassState();
+  }
+
   _syncL1TwoPassState() {
-    const useTwoPass = this._portalStencilOn && !this._debugCoverageOn && (this.meshes[1]?.visible !== false);
+    const useTwoPass = this._portalStencilOn && !this._preferSinglePassL1 && !this._debugCoverageOn && (this.meshes[1]?.visible !== false);
     if (this.l1SolidMesh && this.l1SolidMat) {
       this.l1SolidMesh.visible = useTwoPass;
     }

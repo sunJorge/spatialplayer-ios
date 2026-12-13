@@ -1314,6 +1314,20 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
   const depthRaw = src.depth || src.depthUrl || src.depth_url || src.depthMap || fb.depth || '';
   const resolvedPanoUrl = resolveRoomAssetUrl(panoRaw, urlOpts);
   const resolvedDepthUrl = resolveRoomAssetUrl(depthRaw, urlOpts);
+  // Claude branch: optional living-environment mask (R = water, G = sky) for subtle water ripples / glints.
+  const aliveRaw = src.alive || src.aliveMask || fb.alive || '';
+  const resolvedAliveUrl = aliveRaw ? resolveRoomAssetUrl(aliveRaw, urlOpts) : '';
+  // Claude branch: optional living-sky plate (the ERP's sky band, non-sky filled) turned slowly inside the sky mask.
+  const skyRaw = src.sky || src.skyPlate || fb.sky || '';
+  const skyBandRaw = Array.isArray(src.skyBand) ? src.skyBand : null;
+  const skyBand = (skyBandRaw && skyBandRaw.length === 2 && Number(skyBandRaw[1]) > Number(skyBandRaw[0]))
+    ? [Math.max(0, Number(skyBandRaw[0])), Math.min(1, Number(skyBandRaw[1]))]
+    : null;
+  const resolvedSkyUrl = (skyRaw && aliveRaw && skyBand) ? resolveRoomAssetUrl(skyRaw, urlOpts) : '';
+  const skyTurnsPerHour = Number.isFinite(Number(src.skyTurnsPerHour)) ? Math.max(0, Math.min(12, Number(src.skyTurnsPerHour))) : 2;
+  // Claude branch: falling rain drawn inside the alive mask's B channel (the view through the window glass).
+  const rainAmt = Number.isFinite(Number(src.rain)) ? Math.max(0, Math.min(1.5, Number(src.rain))) : 0;
+  const outsideInf = Boolean(src.outsideInf) && Boolean(aliveRaw);
   const rawYaw = src.yawOffsetDeg ?? src.yaw_offset_deg;
   const yawOffsetDeg = (Number.isFinite(Number(rawYaw)) && (Number(rawYaw) !== 0 || !(id === 'alpine_terrace' || id === 'sky_lounge')))
     ? Number(rawYaw)
@@ -1339,6 +1353,14 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     panoUrl: resolvedPanoUrl,
     depth: depthRaw,
     depthUrl: resolvedDepthUrl,
+    alive: aliveRaw || null,
+    aliveUrl: resolvedAliveUrl || null,
+    sky: skyRaw || null,
+    skyUrl: resolvedSkyUrl || null,
+    skyBand,
+    skyTurnsPerHour,
+    rainAmt,
+    outsideInf,
     dMinM: Math.max(0.35, Number(src.dMinM ?? src.d_min_m ?? src.depthMinM ?? fb.dMinM ?? 1.15) || 1.15),
     dMaxM: Math.max(2.0, Number(src.dMaxM ?? src.d_max_m ?? src.depthMaxM ?? fb.dMaxM ?? 28.0) || 28.0),
     floorY,
@@ -1780,6 +1802,14 @@ uniform float uScRgbOutput;
 uniform float uUseAnalyticalErp;
 uniform float uCenterOffset;
 uniform vec4 uAirWallPos; // xyz = nearest point on approached real wall, w = soft intensity [0..1]
+uniform sampler2D uAliveTex; // Claude branch: R = water, G = sky (living-environment mask)
+uniform float uHasAlive;
+uniform float uAliveTime;
+uniform sampler2D uSkyTex; // Claude branch: living-sky plate = ERP rows uSkyBand.x..y with non-sky filled
+uniform float uHasSky;
+uniform vec3 uSkyBand; // (top row fraction, bottom row fraction, rotation phase 0..1)
+uniform float uRainAmt; // Claude branch: falling rain strength inside the alive B (window glass) mask
+uniform float uOutsideInf; // Claude branch: 1 = sample the alive B (window) view at infinity
 out vec4 outColor;
 
 vec3 srgbToLinear(vec3 c) {
@@ -1836,6 +1866,53 @@ vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
   return linearToSrgb(softShoulderSdr(lin));
 }
 
+// Claude branch: living environment (shared by the analytical ERP path and the depth-shell path).
+// Water (alive R): a few-pixel shimmer of the photographed surface plus moving glints, only inside the water mask.
+vec2 aliveWaterUv(vec2 uv, float w, out float glint) {
+  glint = 0.0;
+  if (w <= 0.02) return uv;
+  float t = uAliveTime;
+  float r1 = sin(t * 1.30 + uv.y * 1700.0 + sin(uv.x * 820.0 + t * 0.70) * 2.2);
+  float r2 = cos(t * 1.65 + uv.x * 2400.0 + uv.y * 380.0);
+  glint = w * r1 * r2;
+  return uv + w * vec2(0.00018 * r2, 0.00050 * r1);
+}
+// Sky (alive G): the sky plate turns slowly around the zenith and shows only inside the eroded sky mask, so ridges,
+// roofs and window frames never move. uv = ERP uv (v = 1 at the zenith).
+vec3 aliveSkyMix(vec3 base, vec2 uv, float sw, vec2 dx, vec2 dy) {
+  if (uHasSky < 0.5 || sw <= 0.01) return base;
+  float span = max(uSkyBand.y - uSkyBand.x, 1e-4);
+  float pv = ((1.0 - uv.y) - uSkyBand.x) / span;
+  if (pv <= 0.0 || pv >= 1.0) return base;
+  vec2 suv = vec2(fract(uv.x - uSkyBand.z), 1.0 - pv);
+  vec3 sky = textureGrad(uSkyTex, suv, vec2(dx.x, dx.y / span), vec2(dy.x, dy.y / span)).rgb;
+  return mix(base, sky, sw);
+}
+// Rain (alive B): thin streaks falling outside the window, one random phase/speed per column, two depth layers,
+// slight wind slant; they only lighten the view a little, like backlit rain against an overcast sky.
+float aliveRainLayer(vec2 uv, float cols, float period, float speed, float t, float seed, float halfW) {
+  float rows = 1.0 - uv.y;
+  float x = uv.x * cols + rows * cols * 0.012;
+  float ci = floor(x);
+  // Hoskins hash (multiply/fract only): cheaper than sin() on mobile GPUs.
+  vec2 h = fract(vec2(ci * 0.1031, ci * 0.1030 + seed * 0.0973));
+  h += dot(h, h.yx + 33.33);
+  float r1 = fract((h.x + h.y) * h.x);
+  float r2 = fract((h.x + h.y) * h.y);
+  float seg = fract(rows / period - t * speed * (0.75 + 0.5 * r2) - r1 * 9.0);
+  float streak = smoothstep(0.0, 0.06, seg) * (1.0 - smoothstep(0.06, 0.5, seg));
+  float line = 1.0 - smoothstep(halfW * 0.4, halfW, abs(fract(x) - 0.5));
+  return streak * line * step(0.5, r2);
+}
+vec3 aliveRainMix(vec3 base, vec2 uv, float rw) {
+  if (uRainAmt <= 0.001 || rw <= 0.01) return base;
+  float t = uAliveTime;
+  float far = aliveRainLayer(uv, 1400.0, 0.045, 7.0, t, 1.0, 0.2);
+  float near = aliveRainLayer(uv, 700.0, 0.08, 9.5, t, 2.0, 0.26);
+  float k = rw * uRainAmt * (0.10 * far + 0.20 * near);
+  return base + (vec3(0.93, 0.96, 1.0) - base) * k;
+}
+
 void main() {
   vec3 baseSrgb;
   if (uTexReady == 1) {
@@ -1851,9 +1928,44 @@ void main() {
       vec2 ddy2 = vec2(dFdy(u2), dFdy(vErp));
       vec2 ddx = (abs(ddx1.x) < abs(ddx2.x)) ? ddx1 : ddx2;
       vec2 ddy = (abs(ddy1.x) < abs(ddy2.x)) ? ddy1 : ddy2;
-      baseSrgb = textureGrad(uPanoTex, vec2(u1, vErp), ddx, ddy).rgb;
+      if (uOutsideInf > 0.5 && uHasAlive > 0.5) {
+        // Claude branch: the view through the window (alive B) is far away, so sample it by the eye's view direction
+        // (no head-motion parallax, zero stereo disparity) while the frame and walls stay on the room box. At the
+        // capture point both mappings coincide, so the neutral view is unchanged.
+        vec3 rdI = normalize(vWorldPos - cameraPosition);
+        float uRawI = atan(rdI.x, -rdI.z) / 6.28318530718 + uCenterOffset;
+        float u1I = fract(uRawI);
+        float u2I = fract(uRawI + 0.5);
+        float vI = clamp(1.0 - acos(clamp(rdI.y, -1.0, 1.0)) / 3.14159265359, 0.001, 0.999);
+        vec2 dx1I = vec2(dFdx(u1I), dFdx(vI));
+        vec2 dx2I = vec2(dFdx(u2I), dFdx(vI));
+        vec2 dy1I = vec2(dFdy(u1I), dFdy(vI));
+        vec2 dy2I = vec2(dFdy(u2I), dFdy(vI));
+        if (texture(uAliveTex, vec2(u1, vErp)).b > 0.5) {
+          u1 = u1I;
+          vErp = vI;
+          ddx = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
+          ddy = (abs(dy1I.x) < abs(dy2I.x)) ? dy1I : dy2I;
+        }
+      }
+      vec3 aliveM = (uHasAlive > 0.5) ? texture(uAliveTex, vec2(u1, vErp)).rgb : vec3(0.0); // R water, G sky, B window
+      float aliveGlint = 0.0;
+      vec2 uvErp = aliveWaterUv(vec2(u1, vErp), aliveM.r, aliveGlint);
+      baseSrgb = textureGrad(uPanoTex, uvErp, ddx, ddy).rgb;
+      baseSrgb *= 1.0 + 0.045 * aliveGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
+      baseSrgb = aliveSkyMix(baseSrgb, vec2(u1, vErp), aliveM.g, ddx, ddy);
+      baseSrgb = aliveRainMix(baseSrgb, vec2(u1, vErp), aliveM.b);
     } else {
-      baseSrgb = texture(uPanoTex, vUv).rgb;
+      // Depth-shell rooms (outdoor decks): same living water / sky, sampled with the shell's ERP uv.
+      vec2 shellDx = dFdx(vUv);
+      vec2 shellDy = dFdy(vUv);
+      vec3 shellM = (uHasAlive > 0.5) ? texture(uAliveTex, vUv).rgb : vec3(0.0); // R water, G sky, B rain
+      float shellGlint = 0.0;
+      vec2 uvShell = aliveWaterUv(vUv, shellM.r, shellGlint);
+      baseSrgb = textureGrad(uPanoTex, uvShell, shellDx, shellDy).rgb;
+      baseSrgb *= 1.0 + 0.045 * shellGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
+      baseSrgb = aliveSkyMix(baseSrgb, vUv, shellM.g, shellDx, shellDy);
+      baseSrgb = aliveRainMix(baseSrgb, vUv, shellM.b);
     }
   } else {
     vec3 d = normalize(vDir);
@@ -3380,11 +3492,24 @@ export class VisionSpatialEnvironment extends THREE.Group {
         uUseAnalyticalErp: { value: 0.0 },
         uCenterOffset: { value: 0.50 },
         uAirWallPos: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.0) },
+        uAliveTex: { value: null },
+        uHasAlive: { value: 0.0 },
+        uAliveTime: { value: 0.0 },
+        uSkyTex: { value: null },
+        uHasSky: { value: 0.0 },
+        uSkyBand: { value: new THREE.Vector3(0.0, 0.0, 0.0) },
+        uRainAmt: { value: 0.0 },
+        uOutsideInf: { value: 0.0 },
       },
       side: THREE.FrontSide,
       depthWrite: true,
       depthTest: true,
     });
+    this._aliveCache = new Map();
+    this._skyTex = null;
+    this._skyTexUrl = '';
+    this._skyLoadingUrl = '';
+    this._skyTurnsPerHour = 0;
     this._panoSkyMesh = new THREE.Mesh(panoGeom, this._panoMat);
     this._panoSkyMesh.position.set(0, 0, 0); // Strictly world-locked at [0, 0, 0] for true 6DoF translation parallax!
     this._panoSkyMesh.renderOrder = -22;
@@ -3436,6 +3561,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
       polygonOffsetUnits: -1,
     });
     this._activeMeshEntries = [];
+    // Claude branch: playback theater dim (Apple-style 'Dim'), multiplies room/mesh exposure; video bounce stays undimmed.
+    this._envDim = 1.0;
+    this._panoBaseExposure = 1.0;
     this._sm3dGeomCache = new Map(); // meshUrl -> { geom, parsed, ready, failed, promise }
     this._sm3dTexCache = new Map();  // texUrl  -> { tex, ready, failed, callbacks }
     const rb = opts.resourceBudget || null;
@@ -4009,7 +4137,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
           uHasOrm: { value: 0.0 },
           uHasEnv: { value: activePanoTex ? 1.0 : 0.0 },
           uMaxMip: { value: 9.0 },
-          uExposure: { value: exposure },
+          uExposure: { value: exposure * (this._envDim ?? 1.0) },
           uKeyDir: { value: keyDir.clone() },
           uKeyColor: { value: keyColor.clone() },
           uHdrActive: { value: h.hdrActive },
@@ -4059,6 +4187,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         loaded: false,
         vertexCount: 0,
         indexCount: 0,
+        baseExposure: exposure,
       };
       this._activeMeshEntries.push(rec);
 
@@ -4275,7 +4404,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const entry = this.getRoomManifestEntry(envId);
     if (!entry) return;
     this._panoSkyMesh.rotation.y = (entry.yawOffsetDeg * Math.PI) / 180;
-    this._panoMat.uniforms.uExposure.value = entry.exposure;
+    this._panoBaseExposure = entry.exposure;
+    this._panoMat.uniforms.uExposure.value = entry.exposure * (this._envDim ?? 1.0);
     this._panoMat.uniforms.uFallbackTheme.value = entry.fallbackTheme;
     const uCenter = (((0.75 + (Number(entry.yawOffsetDeg) || 0) / 360) % 1) + 1) % 1;
     this._panoMat.uniforms.uCenterOffset.value = uCenter;
@@ -4329,6 +4459,10 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
 
     this._ensurePanoTexture(envId, entry.panoUrl);
+    this._ensureAliveTexture(envId, entry);
+    this._ensureSkyTexture(envId, entry);
+    if (this._panoMat?.uniforms?.uRainAmt) this._panoMat.uniforms.uRainAmt.value = Number(entry?.rainAmt) || 0;
+    if (this._panoMat?.uniforms?.uOutsideInf) this._panoMat.uniforms.uOutsideInf.value = entry?.outsideInf ? 1.0 : 0.0;
     this._syncRoomMeshes(envId, entry);
     this._syncRoomProps(envId, entry);
   }
@@ -5111,6 +5245,105 @@ export class VisionSpatialEnvironment extends THREE.Group {
     return h;
   }
 
+  /** Claude branch: living-environment mask (water ripples / glints) for the active photoreal room, if it has one. */
+  _ensureAliveTexture(envId, entry) {
+    const u = this._panoMat?.uniforms;
+    if (!u?.uHasAlive) return;
+    const url = entry?.aliveUrl || '';
+    if (!url || typeof Image === 'undefined') { u.uHasAlive.value = 0.0; u.uAliveTex.value = null; return; }
+    const hit = this._aliveCache.get(url);
+    if (hit?.ready) { u.uAliveTex.value = hit.tex; u.uHasAlive.value = 1.0; return; }
+    u.uHasAlive.value = 0.0;
+    if (hit) return;
+    const rec = { tex: null, ready: false };
+    this._aliveCache.set(url, rec);
+    this._panoLoader.load(url, (tex) => {
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.needsUpdate = true;
+      rec.tex = tex;
+      rec.ready = true;
+      this._disposables.push(tex);
+      if (this.envId === envId) { u.uAliveTex.value = tex; u.uHasAlive.value = 1.0; }
+    }, undefined, () => { rec.failed = true; });
+  }
+
+  /**
+   * Claude branch: living-sky plate. Only the current scene's plate stays in memory (about 9 MB of texture for a
+   * 4096 x 555 band); leaving a sky scene frees it, coming back reloads the small JPEG.
+   */
+  _ensureSkyTexture(envId, entry) {
+    const u = this._panoMat?.uniforms;
+    if (!u?.uHasSky) return;
+    const url = entry?.skyUrl || '';
+    const band = entry?.skyBand;
+    this._skyTurnsPerHour = Number(entry?.skyTurnsPerHour) || 0;
+    if (!url || !band || typeof Image === 'undefined') {
+      u.uHasSky.value = 0.0;
+      u.uSkyTex.value = null;
+      if (this._skyTex) { this._skyTex.dispose(); this._skyTex = null; this._skyTexUrl = ''; }
+      this._skyLoadingUrl = '';
+      return;
+    }
+    u.uSkyBand.value.x = band[0];
+    u.uSkyBand.value.y = band[1];
+    if (this._skyTex && this._skyTexUrl === url) { u.uSkyTex.value = this._skyTex; u.uHasSky.value = 1.0; return; }
+    u.uHasSky.value = 0.0;
+    u.uSkyTex.value = null;
+    if (this._skyLoadingUrl === url) return;
+    this._skyLoadingUrl = url;
+    this._panoLoader.load(url, (tex) => {
+      if (this._disposed || this._skyLoadingUrl !== url) { tex.dispose(); return; }
+      this._skyLoadingUrl = '';
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.ClampToEdgeWrapping;
+      tex.generateMipmaps = true;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.anisotropy = this._maxAnisotropy;
+      tex.colorSpace = THREE.NoColorSpace;
+      tex.needsUpdate = true;
+      if (this._skyTex) this._skyTex.dispose();
+      this._skyTex = tex;
+      this._skyTexUrl = url;
+      if (this.envId === envId) { u.uSkyTex.value = tex; u.uHasSky.value = 1.0; }
+    }, undefined, () => { if (this._skyLoadingUrl === url) this._skyLoadingUrl = ''; });
+  }
+
+  /** Claude branch: advance the living-environment clock (seconds). */
+  tickAlive(timeSec) {
+    const u = this._panoMat?.uniforms;
+    if (u?.uAliveTime) u.uAliveTime.value = (Number(timeSec) || 0) % 3600;
+    if (u?.uSkyBand && this._skyTurnsPerHour > 0) {
+      // Whole turns per hour from the unwrapped clock, so the phase never jumps.
+      const ph = ((Number(timeSec) || 0) * this._skyTurnsPerHour / 3600) % 1;
+      u.uSkyBand.value.z = ph < 0 ? ph + 1 : ph;
+    }
+  }
+
+  /** Claude branch: theater dim multiplier (0.2..1) for the photoreal room shell and its PBR meshes. */
+  setEnvDim(f) {
+    const v = Math.max(0.2, Math.min(1.0, Number(f) || 1.0));
+    if (Math.abs(v - this._envDim) < 1e-3) return this._envDim;
+    this._envDim = v;
+    const pu = this._panoMat?.uniforms;
+    if (pu?.uExposure) pu.uExposure.value = this._panoBaseExposure * v;
+    for (let i = 0; i < this._activeMeshEntries.length; i++) {
+      const rec = this._activeMeshEntries[i];
+      const mu = rec?.mat?.uniforms;
+      if (mu?.uExposure && Number.isFinite(rec.baseExposure)) mu.uExposure.value = rec.baseExposure * v;
+    }
+    return this._envDim;
+  }
+
+  getEnvDim() {
+    return this._envDim;
+  }
+
   _applyHdrHarmonyToMaterials() {
     const h = this._hdrHarmony;
     const pu = this._panoMat?.uniforms;
@@ -5186,6 +5419,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   dispose() {
     this._disposed = true;
+    if (this._skyTex) { this._skyTex.dispose(); this._skyTex = null; }
     this._clearActiveRoomMeshes();
     this._clearActiveProps();
     for (const d of this._disposables) {

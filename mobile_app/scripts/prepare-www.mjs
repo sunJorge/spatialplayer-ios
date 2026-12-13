@@ -89,14 +89,80 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-function copyDirRecursive(srcDir, dstDir, { rewriteBareImports = false, transpileJs = true } = {}) {
+const DEFAULT_BUNDLE_VERSION = '2.3.39';
+const OFFLINE_BUNDLED_ROOM_IDS = new Set([
+  'cozy_pink_bedroom',
+  'seaside_villa_suite',
+  'cl_alpine_deck',
+  'alpine_terrace',
+  'sky_lounge',
+]);
+const ALIVE_RAW_DEBUG_RE = /_alive_raw\.png$/i;
+const FALLBACK_EXCLUDED_ONLINE_ASSET_RE = /^(?:(?:cl_home_cinema|cl_lake_lounge|cl_rain_reading_room)_|meshes\/(?:cinema_recliner|lounge_))/i;
+
+function buildOfflineRoomAssetFilter(assetsDir) {
+  let bundledRefs = null;
+  const manifestPath = path.join(assetsDir, 'rooms_manifest.json');
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const rooms = Array.isArray(manifest?.rooms)
+        ? manifest.rooms
+        : (manifest?.rooms && typeof manifest.rooms === 'object' ? Object.values(manifest.rooms) : []);
+      const refs = new Set();
+      const addRef = (v) => {
+        if (typeof v !== 'string') return;
+        const clean = v.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+        if (clean) refs.add(clean);
+      };
+      for (const room of rooms) {
+        if (!room || !OFFLINE_BUNDLED_ROOM_IDS.has(String(room.id || '').trim())) continue;
+        addRef(room.erp);
+        addRef(room.depth);
+        addRef(room.alive);
+        addRef(room.sky);
+        for (const p of room.props || []) addRef(p?.image);
+        for (const m of room.meshes || []) {
+          addRef(m?.mesh);
+          addRef(m?.texture);
+          addRef(m?.normal);
+          addRef(m?.orm);
+        }
+      }
+      if (refs.size > 0) bundledRefs = refs;
+    } catch (_) {}
+  }
+
+  return (relFromAssets) => {
+    const rel = String(relFromAssets || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!rel) return false;
+    if (ALIVE_RAW_DEBUG_RE.test(rel)) return false;
+    if (rel === 'rooms_manifest.json') return true;
+    if (rel.startsWith('audio/')) return true;
+    if (bundledRefs) return bundledRefs.has(rel);
+    return !FALLBACK_EXCLUDED_ONLINE_ASSET_RE.test(rel);
+  };
+}
+
+function copyDirRecursive(
+  srcDir,
+  dstDir,
+  { rewriteBareImports = false, transpileJs = true, shouldIncludeFile = null, _relPrefix = '' } = {}
+) {
   fs.mkdirSync(dstDir, { recursive: true });
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     const srcPath = path.join(srcDir, entry.name);
     const dstPath = path.join(dstDir, entry.name);
+    const relPath = _relPrefix ? `${_relPrefix}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
-      copyDirRecursive(srcPath, dstPath, { rewriteBareImports, transpileJs });
+      copyDirRecursive(srcPath, dstPath, {
+        rewriteBareImports,
+        transpileJs,
+        shouldIncludeFile,
+        _relPrefix: relPath,
+      });
     } else if (entry.isFile()) {
+      if (shouldIncludeFile && !shouldIncludeFile(relPath)) continue;
       if (entry.name.endsWith('.js') || entry.name.endsWith('.mjs')) {
         let code = fs.readFileSync(srcPath, 'utf8');
         if (rewriteBareImports) {
@@ -133,8 +199,8 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.38'
-).trim();
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.39'
+).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'
 ).trim();
@@ -198,9 +264,15 @@ if (fs.existsSync(micro6dofHtmlSrc) && fs.existsSync(micro6dofDirSrc)) {
   );
   fs.writeFileSync(path.join(wwwDir, 'index.html'), micro6dofHtmlContent, 'utf8');
   fs.writeFileSync(path.join(wwwDir, 'micro6dof.html'), micro6dofHtmlContent, 'utf8');
+  const offlineRoomAssetFilter = buildOfflineRoomAssetFilter(path.join(micro6dofDirSrc, 'assets'));
   copyDirRecursive(micro6dofDirSrc, path.join(wwwDir, 'spatial', 'micro6dof'), {
     rewriteBareImports: true,
-    transpileJs: true
+    transpileJs: true,
+    shouldIncludeFile: (relPath) => {
+      const clean = String(relPath || '').replace(/\\/g, '/');
+      if (!clean.startsWith('assets/')) return true;
+      return offlineRoomAssetFilter(clean.slice('assets/'.length));
+    },
   });
 } else if (clientHtmlContent) {
   fs.writeFileSync(path.join(wwwDir, 'index.html'), clientHtmlContent, 'utf8');

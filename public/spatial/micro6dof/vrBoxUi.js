@@ -1961,6 +1961,13 @@ export class Micro6dofVrBoxUi {
         active: !metaState.replayActive,
         font: '700 18px sans-serif',
       });
+      // Row 6 (Claude branch): presence layer — scene ambience (spatial audio) + theater dim while playing.
+      const y5 = 556;
+      const ambOn = metaState.ambienceOn !== false;
+      const dimLv = metaState.theaterDimLevel || 'light';
+      const dimLabel = { off: '调暗: 关', light: '调暗: 轻', standard: '调暗: 标准' }[dimLv] || '调暗';
+      rects.push({ key: 'drw:pbAmbience', x: 28, y: y5, w: 280, h: 58, label: ambOn ? '环境声: 开' : '环境声: 关', subLabel: '空间音频 · 随转头定位', action: 'toggleAmbience', active: ambOn, font: '700 18px sans-serif' });
+      rects.push({ key: 'drw:pbTheaterDim', x: 322, y: y5, w: 280, h: 58, label: dimLabel, subLabel: '播放时环境变暗', action: 'cycleTheaterDim', active: dimLv !== 'off', font: '700 18px sans-serif' });
     } else if (panel === 'bullet') {
       const moments = Array.isArray(metaState.bulletMoments) ? metaState.bulletMoments : [];
       const bActive = Boolean(metaState.bulletActive);
