@@ -89,15 +89,15 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-const DEFAULT_BUNDLE_VERSION = '2.3.42';
+const DEFAULT_BUNDLE_VERSION = '2.3.43';
 const OFFLINE_BUNDLED_ROOM_IDS = new Set([
-  'cozy_pink_bedroom',
-  'seaside_villa_suite',
   'cl_alpine_deck',
-  'alpine_terrace',
-  'sky_lounge',
 ]);
 const ONLINE_DYNAMIC_ROOM_IDS = new Set([
+  'cozy_pink_bedroom',
+  'seaside_villa_suite',
+  'alpine_terrace',
+  'sky_lounge',
   'cl_home_cinema',
   'cl_lake_lounge',
   'cl_rain_reading_room',
@@ -105,9 +105,14 @@ const ONLINE_DYNAMIC_ROOM_IDS = new Set([
   'cl_cloud_summit',
   'cl_snow_cabin',
 ]);
+const OFFLINE_BUNDLED_AUDIO_FILES = new Set([
+  'audio/birds_dawn_loop.m4a',
+  'audio/hawk_calls.m4a',
+  'audio/CREDITS.md',
+]);
 const ALIVE_RAW_DEBUG_RE = /_alive_raw\.png$/i;
 const INFLIGHT_TEMP_NAME_RE = /(?:\.tmp(?:[._-][a-zA-Z0-9_-]+)?|\.upload_[a-zA-Z0-9_.-]*)$/i;
-const FALLBACK_EXCLUDED_ONLINE_ASSET_RE = /^(?:(?:cl_home_cinema|cl_lake_lounge|cl_rain_reading_room|cl_night_lake_deck|cl_cloud_summit|cl_snow_cabin)_|meshes\/(?:cinema_recliner|lounge_|cabin_|pink_king_bed|boucle_bed_bench))/i;
+const FALLBACK_EXCLUDED_ONLINE_ASSET_RE = /^(?:(?:cozy_pink_bedroom|seaside_villa_suite|sky_lounge|cl_home_cinema|cl_lake_lounge|cl_rain_reading_room|cl_night_lake_deck|cl_cloud_summit|cl_snow_cabin)_|alpine_terrace[._]|meshes\/(?:blush_armchair|boucle_bed_bench|cabin_|cinema_recliner|lounge_|oak_nightstand_lamp|palm_planter_lantern|pink_king_bed|pink_single_daybed|rattan_lounge_chair|teak_coffee_table|villa_white_bed)|audio\/(?:duck_calls|night_crickets_loop|owl_calls|rain_garden_loop|surf_beach_loop|thunder_far)\.m4a$)/i;
 
 function firstNonEmptyField(obj, keys) {
   if (!obj || typeof obj !== 'object') return '';
@@ -161,7 +166,7 @@ function buildOfflineRoomAssetFilter(assetsDir) {
     if (!base || base.startsWith('.') || INFLIGHT_TEMP_NAME_RE.test(base)) return false;
     if (ALIVE_RAW_DEBUG_RE.test(rel)) return false;
     if (rel === 'rooms_manifest.json') return true;
-    if (rel.startsWith('audio/')) return true;
+    if (rel.startsWith('audio/')) return OFFLINE_BUNDLED_AUDIO_FILES.has(rel);
     if (bundledRefs) return bundledRefs.has(rel);
     return !FALLBACK_EXCLUDED_ONLINE_ASSET_RE.test(rel);
   };
@@ -223,7 +228,7 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.42'
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.43'
 ).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'

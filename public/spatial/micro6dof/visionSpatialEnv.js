@@ -42,6 +42,59 @@ export const SPATIAL_ENV_CATALOG = Object.freeze([
 ]);
 
 const ASSETS_BASE_URL = new URL('./assets/', import.meta.url).href;
+export const ROOM_ASSET_CACHE_NAME = 'spatial-room-assets-v1';
+export const OFFLINE_BUNDLED_ROOM_IDS = Object.freeze(['cl_alpine_deck']);
+const OFFLINE_BUNDLED_ROOM_SET = new Set(OFFLINE_BUNDLED_ROOM_IDS);
+
+export function isOfflineBundledRoomId(envId) {
+  return OFFLINE_BUNDLED_ROOM_SET.has(String(envId || '').trim().toLowerCase());
+}
+
+export function buildRoomAssetCacheKeyUrl(rawRelOrUrl, version = '') {
+  const raw = String(rawRelOrUrl || '').trim();
+  if (!raw || /^(?:data:|blob:)/i.test(raw)) return '';
+  let rel = '';
+  let extractedVer = String(version || '').trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) {
+    try {
+      const u = new URL(raw);
+      if (!extractedVer && u.searchParams.has('v')) {
+        extractedVer = String(u.searchParams.get('v') || '').trim();
+      }
+      const marker = '/spatial/micro6dof/assets/';
+      const idx = u.pathname.indexOf(marker);
+      if (idx >= 0) {
+        rel = u.pathname.slice(idx + marker.length);
+      } else {
+        rel = u.pathname.replace(/^\/+/, '');
+      }
+    } catch (_) {
+      rel = raw.split(/[?#]/)[0];
+    }
+  } else {
+    const qIdx = raw.search(/[?#]/);
+    if (qIdx >= 0 && !extractedVer) {
+      try {
+        const u = new URL(raw, 'https://spatial-local-cache.invalid/');
+        if (u.searchParams.has('v')) extractedVer = String(u.searchParams.get('v') || '').trim();
+      } catch (_) {}
+    }
+    rel = (qIdx >= 0 ? raw.slice(0, qIdx) : raw)
+      .replace(/\\/g, '/')
+      .replace(/^\.?\//, '')
+      .replace(/^\/+/, '');
+    if (rel.startsWith('spatial/micro6dof/assets/')) {
+      rel = rel.slice('spatial/micro6dof/assets/'.length);
+    } else if (rel.startsWith('assets/')) {
+      rel = rel.slice('assets/'.length);
+    }
+  }
+  rel = rel.replace(/^\/+/, '');
+  if (!rel) return '';
+  const verQuery = extractedVer ? `?v=${encodeURIComponent(extractedVer)}` : '';
+  return `https://spatial-local-cache.invalid/spatial/micro6dof/assets/${rel}${verQuery}`;
+}
+
 const BUILTIN_ENV_CATALOG_MAP = new Map(SPATIAL_ENV_CATALOG.map((item) => [item.id, item]));
 const BUILTIN_PROCEDURAL_ENV_IDS = Object.freeze([
   'vision_cinema',
@@ -3717,6 +3770,10 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this.envId = 'alpine_terrace';
     this._onAssetLoaded = typeof opts.onAssetLoaded === 'function' ? opts.onAssetLoaded : null;
     this._onCatalogUpdated = typeof opts.onCatalogUpdated === 'function' ? opts.onCatalogUpdated : null;
+    this._remoteServerResolver = typeof opts.remoteServerResolver === 'function' ? opts.remoteServerResolver : null;
+    this._deferRoomAssetLoad = Boolean(opts.deferRoomAssetLoad);
+    this._cacheStorage = opts.cacheStorage;
+    this._roomCacheStats = { hits: 0, puts: 0, networkFetches: 0 };
     this._maxAnisotropy = Math.max(1, Math.min(8, Number(opts.maxAnisotropy) || 4));
     this._disposables = [];
     this._panoCache = new Map();
@@ -4014,7 +4071,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       this._loungeGroup,
       this._calibGroup
     );
-    this.setEnvironment('alpine_terrace');
+    this.setEnvironment(opts.initialEnvId || 'alpine_terrace');
     if (this._autoLoadManifest) {
       this._loadRoomsManifestAsync();
     }
@@ -4022,6 +4079,268 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   setOnCatalogUpdated(fn) {
     this._onCatalogUpdated = typeof fn === 'function' ? fn : null;
+  }
+
+  setRemoteServerResolver(fn, { notify = false } = {}) {
+    this._remoteServerResolver = typeof fn === 'function' ? fn : null;
+    if (notify) this.notifyRemoteServerChanged();
+  }
+
+  setDeferRoomAssetLoad(defer) {
+    const next = Boolean(defer);
+    if (this._deferRoomAssetLoad === next) return next;
+    this._deferRoomAssetLoad = next;
+    if (!next && isReal6DofRoomId(this.envId)) {
+      this._applyRealRoomConfig(this.envId);
+    }
+    return next;
+  }
+
+  notifyRemoteServerChanged() {
+    if (!this._disposed && !this._deferRoomAssetLoad && isReal6DofRoomId(this.envId)) {
+      this._applyRealRoomConfig(this.envId);
+    }
+  }
+
+  _getCacheStorage() {
+    if (this._cacheStorage !== undefined) return this._cacheStorage;
+    return typeof caches !== 'undefined' ? caches : null;
+  }
+
+  _getRemoteServerConfig() {
+    let cfg = null;
+    if (typeof this._remoteServerResolver === 'function') {
+      try { cfg = this._remoteServerResolver(); } catch (_) { cfg = null; }
+    }
+    const serverBaseUrl = String(cfg?.serverBaseUrl || '').trim().replace(/\/+$/, '');
+    const token = String(cfg?.token || '').trim();
+    const isClientBundleShell = cfg && cfg.isClientBundleShell !== undefined
+      ? Boolean(cfg.isClientBundleShell)
+      : (typeof window !== 'undefined' && /^capacitor:/i.test(window.location?.protocol || ''));
+    return { serverBaseUrl, token, isClientBundleShell };
+  }
+
+  _buildRoomAssetFetchSpec(rawRelOrUrl, envId, roomVersion = '', fallbackResolvedUrl = '') {
+    const raw = String(rawRelOrUrl || fallbackResolvedUrl || '').trim();
+    if (!raw || this._deferRoomAssetLoad) {
+      return { primaryUrl: '', urls: [], cacheKeyUrl: '', allowNetwork: false, usePersistentCache: false };
+    }
+    if (/^(?:data:|blob:)/i.test(raw)) {
+      return { primaryUrl: raw, urls: [raw], cacheKeyUrl: '', allowNetwork: true, usePersistentCache: false };
+    }
+    const id = String(envId || '').trim().toLowerCase();
+    if (_dynamicRooms.get(id)?.isLocalScan) {
+      const u = fallbackResolvedUrl || raw;
+      return { primaryUrl: u, urls: u ? [u] : [], cacheKeyUrl: '', allowNetwork: Boolean(u), usePersistentCache: false };
+    }
+
+    const ver = String(roomVersion || '').trim();
+    const bundledOffline = isOfflineBundledRoomId(id);
+    const { serverBaseUrl, token, isClientBundleShell } = this._getRemoteServerConfig();
+    const remoteAssetBase = (serverBaseUrl && /^https?:\/\//i.test(serverBaseUrl))
+      ? `${serverBaseUrl}/spatial/micro6dof/assets/`
+      : '';
+
+    if (bundledOffline) {
+      if (isClientBundleShell) {
+        const localUrl = resolveRoomAssetUrl(raw, { assetBaseUrl: ASSETS_BASE_URL, version: ver });
+        const remoteUrl = remoteAssetBase
+          ? resolveRoomAssetUrl(raw, { assetBaseUrl: remoteAssetBase, version: ver, token })
+          : '';
+        const urls = [];
+        if (localUrl) urls.push(localUrl);
+        if (remoteUrl && remoteUrl !== localUrl) urls.push(remoteUrl);
+        return {
+          primaryUrl: urls[0] || '',
+          urls,
+          cacheKeyUrl: '',
+          allowNetwork: urls.length > 0,
+          usePersistentCache: false,
+        };
+      }
+      const u = fallbackResolvedUrl || resolveRoomAssetUrl(raw, {
+        assetBaseUrl: remoteAssetBase || ASSETS_BASE_URL,
+        version: ver,
+        token: remoteAssetBase ? token : this._manifestToken,
+      });
+      return {
+        primaryUrl: u,
+        urls: u ? [u] : [],
+        cacheKeyUrl: '',
+        allowNetwork: Boolean(u),
+        usePersistentCache: false,
+      };
+    }
+
+    const cacheKeyUrl = buildRoomAssetCacheKeyUrl(raw, ver);
+    if (isClientBundleShell) {
+      // Non-default rooms are omitted from offline client bundles; never probe local www/ (zero 404s!).
+      const remoteUrl = remoteAssetBase
+        ? resolveRoomAssetUrl(raw, { assetBaseUrl: remoteAssetBase, version: ver, token })
+        : '';
+      return {
+        primaryUrl: remoteUrl,
+        urls: remoteUrl ? [remoteUrl] : [],
+        cacheKeyUrl,
+        allowNetwork: Boolean(remoteUrl),
+        usePersistentCache: true,
+      };
+    }
+
+    const resolvedUrl = remoteAssetBase
+      ? resolveRoomAssetUrl(raw, { assetBaseUrl: remoteAssetBase, version: ver, token })
+      : (fallbackResolvedUrl || resolveRoomAssetUrl(raw, { version: ver, token: this._manifestToken }));
+    return {
+      primaryUrl: resolvedUrl,
+      urls: resolvedUrl ? [resolvedUrl] : [],
+      cacheKeyUrl,
+      allowNetwork: Boolean(resolvedUrl),
+      usePersistentCache: true,
+    };
+  }
+
+  async _fetchRoomAssetBytes(spec, mimeHint = 'application/octet-stream') {
+    const cs = this._getCacheStorage();
+    const cacheKeyUrl = spec?.cacheKeyUrl || '';
+    const canUseCache = Boolean(spec?.usePersistentCache && cacheKeyUrl && cs && typeof cs.open === 'function');
+
+    if (canUseCache) {
+      try {
+        const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
+        const hit = await cache.match(cacheKeyUrl);
+        if (hit && hit.ok) {
+          const ab = await hit.arrayBuffer();
+          if (ab && ab.byteLength > 0) {
+            this._roomCacheStats.hits += 1;
+            const ct = (hit.headers && typeof hit.headers.get === 'function' && hit.headers.get('content-type')) || mimeHint;
+            return { arrayBuffer: ab, contentType: ct, fromCache: true };
+          }
+        }
+      } catch (_) {}
+    }
+
+    const urls = Array.isArray(spec?.urls) ? spec.urls.filter(Boolean) : [];
+    if (!spec?.allowNetwork || urls.length === 0 || typeof fetch !== 'function') {
+      const err = new Error('Remote room asset deferred (offline or no server configured)');
+      err.offlineDeferred = true;
+      throw err;
+    }
+
+    let lastErr = null;
+    for (const url of urls) {
+      try {
+        const res = await fetch(url);
+        if (!res || !res.ok) {
+          lastErr = new Error(`HTTP ${res ? res.status : 0}`);
+          continue;
+        }
+        const ab = await res.arrayBuffer();
+        if (!ab || ab.byteLength <= 0) {
+          lastErr = new Error('Empty room asset response');
+          continue;
+        }
+        this._roomCacheStats.networkFetches += 1;
+        const ct = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || mimeHint;
+        if (canUseCache && /^https?:\/\//i.test(url)) {
+          try {
+            const cache = await cs.open(ROOM_ASSET_CACHE_NAME);
+            await cache.put(
+              cacheKeyUrl,
+              new Response(ab.slice(0), {
+                status: 200,
+                headers: {
+                  'Content-Type': ct,
+                  'Content-Length': String(ab.byteLength),
+                },
+              })
+            );
+            this._roomCacheStats.puts += 1;
+          } catch (_) {}
+        }
+        return { arrayBuffer: ab, contentType: ct, fromCache: false };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr || new Error('Failed to fetch room asset');
+  }
+
+  _loadImageWithCache(spec, mimeHint, onImgLoad, onImgError) {
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      if (onImgError) onImgError(new Error('DOM Image unavailable'));
+      return;
+    }
+    const cs = this._getCacheStorage();
+    const shouldUseFetchCache = Boolean(
+      spec?.usePersistentCache && spec?.cacheKeyUrl && cs && typeof cs.open === 'function' && typeof URL?.createObjectURL === 'function'
+    );
+    if (!shouldUseFetchCache) {
+      const urls = Array.isArray(spec?.urls) ? spec.urls.filter(Boolean) : [];
+      if (!spec?.allowNetwork || urls.length === 0) {
+        const err = new Error('Room image deferred');
+        err.offlineDeferred = true;
+        if (onImgError) onImgError(err);
+        return;
+      }
+      const tryDirectIndex = (idx) => {
+        if (idx >= urls.length) {
+          if (onImgError) onImgError(new Error('All image candidate URLs failed'));
+          return;
+        }
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => onImgLoad(img);
+        img.onerror = () => tryDirectIndex(idx + 1);
+        img.src = urls[idx];
+      };
+      tryDirectIndex(0);
+      return;
+    }
+
+    this._fetchRoomAssetBytes(spec, mimeHint)
+      .then(({ arrayBuffer, contentType }) => {
+        if (this._disposed) return;
+        const blob = new Blob([arrayBuffer], { type: contentType || mimeHint || 'image/jpeg' });
+        const blobUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+          onImgLoad(img);
+        };
+        img.onerror = (err) => {
+          try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+          if (onImgError) onImgError(err || new Error('Blob image decode failed'));
+        };
+        img.src = blobUrl;
+      })
+      .catch((err) => {
+        if (onImgError) onImgError(err);
+      });
+  }
+
+  _loadTextureWithCache(spec, mimeHint, onTexLoad, onTexError) {
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
+      if (onTexError) onTexError(new Error('DOM Image unavailable'));
+      return;
+    }
+    const cs = this._getCacheStorage();
+    const shouldUseFetchCache = Boolean(
+      spec?.usePersistentCache && spec?.cacheKeyUrl && cs && typeof cs.open === 'function' && typeof URL?.createObjectURL === 'function'
+    );
+    const urls = Array.isArray(spec?.urls) ? spec.urls.filter(Boolean) : [];
+    if (!shouldUseFetchCache && spec?.allowNetwork && urls.length === 1) {
+      this._panoLoader.load(urls[0], onTexLoad, undefined, onTexError);
+      return;
+    }
+    this._loadImageWithCache(
+      spec,
+      mimeHint,
+      (img) => {
+        const tex = new THREE.Texture(img);
+        onTexLoad(tex);
+      },
+      onTexError
+    );
   }
 
   _initFallbackManifest() {
@@ -4186,6 +4505,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
       manifestAssetBaseUrl: this._manifestAssetBaseUrl,
       catalogCount: getSpatialEnvCatalog().length,
       floorY: entry ? entry.floorY : (this.envId === 'calib_room' ? -0.55 : -1.20),
+      panoTexReady: Boolean(this._panoMat?.uniforms?.uTexReady?.value === 1),
+      roomCacheStats: { ...this._roomCacheStats },
     };
   }
 
@@ -4201,67 +4522,77 @@ export class VisionSpatialEnvironment extends THREE.Group {
   }
 
   _ensureRoomDepthShell(envId, entry) {
-    const cached = this._depthShellCache.get(envId);
-    if (cached) {
-      this._applyShellPositions(cached.positions, cached.fromDepthMap);
-      return;
-    }
-    // Instant metric 3D room shell (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m) before depth PNG arrives
-    const fallbackPos = buildMetricRoomShellPositions(this._shellUnitDirs, {
-      rx: entry?.rx ?? 4.0,
-      rz: entry?.rz ?? 4.8,
-      floorY: entry?.floorY ?? -1.35,
-      ceilY: entry?.ceilY ?? 2.2,
-    });
-    const shellEntry = { positions: fallbackPos, fromDepthMap: false, loading: false };
-    this._depthShellCache.set(envId, shellEntry);
-    this._applyShellPositions(fallbackPos, false);
-
-    const depthUrl = entry?.depthUrl;
-    if (!depthUrl || typeof Image === 'undefined' || typeof document === 'undefined') return;
-    shellEntry.loading = true;
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => {
-      shellEntry.loading = false;
-      try {
-        const w = Math.min(512, Math.max(16, img.naturalWidth || img.width || 512));
-        const h = Math.min(256, Math.max(16, img.naturalHeight || img.height || 256));
-        const cv = document.createElement('canvas');
-        cv.width = w;
-        cv.height = h;
-        const ctx = cv.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, w, h);
-        const imgData = ctx.getImageData(0, 0, w, h);
-        const displaced = displaceRoomShellByDepth(
-          this._shellUnitDirs,
-          this._shellUvs,
-          imgData.data,
-          w,
-          h,
-          {
-            dMinM: entry.dMinM,
-            dMaxM: entry.dMaxM,
-            floorY: entry.floorY,
-            channels: 4,
-          }
-        );
-        shellEntry.positions = displaced;
-        shellEntry.fromDepthMap = true;
-        if (this.envId === envId) {
-          this._applyShellPositions(displaced, true);
-        }
-        if (this._onAssetLoaded) this._onAssetLoaded(envId);
-      } catch (_) {
-        // Keep metric 3D room shell cleanly active on canvas/CORS failure
+    let shellEntry = this._depthShellCache.get(envId);
+    if (shellEntry) {
+      this._applyShellPositions(shellEntry.positions, shellEntry.fromDepthMap);
+      if (shellEntry.fromDepthMap || shellEntry.loading) {
+        return;
       }
-    };
-    img.onerror = () => {
-      shellEntry.loading = false;
-      // Metric 3D room shell fallback stays cleanly active (still full 6DoF parallax!)
-    };
-    img.src = depthUrl;
+    } else {
+      // Instant metric 3D room shell (rx=4.0m, floorY=-1.35m, ceilY=+2.2m, rz=4.8m) before depth PNG arrives
+      const fallbackPos = buildMetricRoomShellPositions(this._shellUnitDirs, {
+        rx: entry?.rx ?? 4.0,
+        rz: entry?.rz ?? 4.8,
+        floorY: entry?.floorY ?? -1.35,
+        ceilY: entry?.ceilY ?? 2.2,
+      });
+      shellEntry = { positions: fallbackPos, fromDepthMap: false, loading: false };
+      this._depthShellCache.set(envId, shellEntry);
+      this._applyShellPositions(fallbackPos, false);
+    }
+
+    if (typeof Image === 'undefined' || typeof document === 'undefined') return;
+    const depthSpec = this._buildRoomAssetFetchSpec(
+      entry?.depth || entry?.depthUrl,
+      envId,
+      entry?.version,
+      entry?.depthUrl
+    );
+    if (!depthSpec.primaryUrl && !depthSpec.cacheKeyUrl) return;
+    shellEntry.loading = true;
+    this._loadImageWithCache(
+      depthSpec,
+      'image/png',
+      (img) => {
+        shellEntry.loading = false;
+        try {
+          const w = Math.min(512, Math.max(16, img.naturalWidth || img.width || 512));
+          const h = Math.min(256, Math.max(16, img.naturalHeight || img.height || 256));
+          const cv = document.createElement('canvas');
+          cv.width = w;
+          cv.height = h;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return;
+          ctx.drawImage(img, 0, 0, w, h);
+          const imgData = ctx.getImageData(0, 0, w, h);
+          const displaced = displaceRoomShellByDepth(
+            this._shellUnitDirs,
+            this._shellUvs,
+            imgData.data,
+            w,
+            h,
+            {
+              dMinM: entry.dMinM,
+              dMaxM: entry.dMaxM,
+              floorY: entry.floorY,
+              channels: 4,
+            }
+          );
+          shellEntry.positions = displaced;
+          shellEntry.fromDepthMap = true;
+          if (this.envId === envId) {
+            this._applyShellPositions(displaced, true);
+          }
+          if (this._onAssetLoaded) this._onAssetLoaded(envId);
+        } catch (_) {
+          // Keep metric 3D room shell cleanly active on canvas/CORS failure
+        }
+      },
+      () => {
+        shellEntry.loading = false;
+        // Metric 3D room shell fallback stays cleanly active (and retries automatically when server connects!)
+      }
+    );
   }
 
   _clearActiveRoomMeshes() {
@@ -4273,9 +4604,19 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._activeMeshEntries.length = 0;
   }
 
-  _loadSm3dGeometry(url, onReady) {
-    if (!url) return;
-    let entry = this._sm3dGeomCache.get(url);
+  _loadSm3dGeometry(specOrUrl, onReady) {
+    const fetchSpec = (specOrUrl && typeof specOrUrl === 'object')
+      ? specOrUrl
+      : {
+        primaryUrl: String(specOrUrl || ''),
+        urls: specOrUrl ? [String(specOrUrl)] : [],
+        cacheKeyUrl: '',
+        allowNetwork: Boolean(specOrUrl),
+        usePersistentCache: false,
+      };
+    const cacheKey = fetchSpec.cacheKeyUrl || fetchSpec.primaryUrl;
+    if (!cacheKey) return;
+    let entry = this._sm3dGeomCache.get(cacheKey);
     if (entry) {
       if (entry.ready && entry.geom) {
         onReady(entry);
@@ -4286,17 +4627,13 @@ export class VisionSpatialEnvironment extends THREE.Group {
       }
       return;
     }
-    if (typeof fetch !== 'function') return;
+    if (typeof fetch !== 'function' && !fetchSpec.cacheKeyUrl) return;
     entry = { geom: null, parsed: null, ready: false, failed: false, promise: null };
-    this._sm3dGeomCache.set(url, entry);
-    entry.promise = fetch(url)
-      .then((res) => {
-        if (!res || !res.ok) throw new Error(`HTTP ${res ? res.status : 0}`);
-        return res.arrayBuffer();
-      })
-      .then((buf) => {
+    this._sm3dGeomCache.set(cacheKey, entry);
+    entry.promise = this._fetchRoomAssetBytes(fetchSpec, 'application/octet-stream')
+      .then(({ arrayBuffer }) => {
         if (this._disposed) return null;
-        const parsed = parseSm3dBuffer(buf);
+        const parsed = parseSm3dBuffer(arrayBuffer);
         const geom = buildSm3dBufferGeometry(parsed);
         entry.parsed = parsed;
         entry.geom = geom;
@@ -4306,6 +4643,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
       })
       .catch(() => {
         entry.failed = true;
+        if (this._sm3dGeomCache.get(cacheKey) === entry) {
+          this._sm3dGeomCache.delete(cacheKey);
+        }
         return null;
       });
     entry.promise.then((res) => {
@@ -4313,8 +4653,18 @@ export class VisionSpatialEnvironment extends THREE.Group {
     });
   }
 
-  _loadSm3dTexture(url, onDone) {
-    if (!url) {
+  _loadSm3dTexture(specOrUrl, onDone) {
+    const fetchSpec = (specOrUrl && typeof specOrUrl === 'object')
+      ? specOrUrl
+      : {
+        primaryUrl: String(specOrUrl || ''),
+        urls: specOrUrl ? [String(specOrUrl)] : [],
+        cacheKeyUrl: '',
+        allowNetwork: Boolean(specOrUrl),
+        usePersistentCache: false,
+      };
+    const cacheKey = fetchSpec.cacheKeyUrl || fetchSpec.primaryUrl;
+    if (!cacheKey) {
       onDone(null, false);
       return;
     }
@@ -4322,7 +4672,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       onDone(null, false);
       return;
     }
-    let entry = this._sm3dTexCache.get(url);
+    let entry = this._sm3dTexCache.get(cacheKey);
     if (entry) {
       if (entry.ready) {
         onDone(entry.tex, true);
@@ -4334,9 +4684,10 @@ export class VisionSpatialEnvironment extends THREE.Group {
       return;
     }
     entry = { tex: null, ready: false, failed: false, callbacks: [onDone] };
-    this._sm3dTexCache.set(url, entry);
-    this._panoLoader.load(
-      url,
+    this._sm3dTexCache.set(cacheKey, entry);
+    this._loadTextureWithCache(
+      fetchSpec,
+      'image/jpeg',
       (tex) => {
         if (this._disposed) {
           tex.dispose();
@@ -4359,9 +4710,11 @@ export class VisionSpatialEnvironment extends THREE.Group {
         const cbs = entry.callbacks.splice(0);
         for (const cb of cbs) cb(tex, true);
       },
-      undefined,
       () => {
         entry.failed = true;
+        if (this._sm3dTexCache.get(cacheKey) === entry) {
+          this._sm3dTexCache.delete(cacheKey);
+        }
         const cbs = entry.callbacks.splice(0);
         for (const cb of cbs) cb(null, false);
       }
@@ -4414,12 +4767,27 @@ export class VisionSpatialEnvironment extends THREE.Group {
       return;
     }
     const roomUrls = new Set();
-    for (const spec of entry.meshes) {
-      if (spec.meshUrl) roomUrls.add(spec.meshUrl);
-      if (spec.textureUrl) roomUrls.add(spec.textureUrl);
-      if (spec.normalUrl) roomUrls.add(spec.normalUrl);
-      if (spec.ormUrl) roomUrls.add(spec.ormUrl);
-    }
+    const resolvedMeshSpecs = entry.meshes.map((spec) => {
+      const meshFetch = this._buildRoomAssetFetchSpec(spec.mesh || spec.meshUrl, envId, entry.version, spec.meshUrl);
+      const texFetch = (spec.texture || spec.textureUrl)
+        ? this._buildRoomAssetFetchSpec(spec.texture || spec.textureUrl, envId, entry.version, spec.textureUrl)
+        : null;
+      const normFetch = (spec.normal || spec.normalUrl)
+        ? this._buildRoomAssetFetchSpec(spec.normal || spec.normalUrl, envId, entry.version, spec.normalUrl)
+        : null;
+      const ormFetch = (spec.orm || spec.ormUrl)
+        ? this._buildRoomAssetFetchSpec(spec.orm || spec.ormUrl, envId, entry.version, spec.ormUrl)
+        : null;
+      const mKey = meshFetch.cacheKeyUrl || meshFetch.primaryUrl;
+      const tKey = texFetch ? (texFetch.cacheKeyUrl || texFetch.primaryUrl) : '';
+      const nKey = normFetch ? (normFetch.cacheKeyUrl || normFetch.primaryUrl) : '';
+      const oKey = ormFetch ? (ormFetch.cacheKeyUrl || ormFetch.primaryUrl) : '';
+      if (mKey) roomUrls.add(mKey);
+      if (tKey) roomUrls.add(tKey);
+      if (nKey) roomUrls.add(nKey);
+      if (oKey) roomUrls.add(oKey);
+      return { spec, meshFetch, texFetch, normFetch, ormFetch };
+    });
     this._cachedMeshUrlsByRoom.set(envId, roomUrls);
     this._evictRoomMeshCachesToBudget(envId);
     this._roomMeshesGroup.visible = !this._immersiveTheater;
@@ -4457,7 +4825,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     });
     const activePanoTex = this._panoMat?.uniforms?.uTexReady?.value > 0.5 ? this._panoMat.uniforms.uPanoTex.value : null;
 
-    for (const spec of entry.meshes) {
+    for (const { spec, meshFetch, texFetch, normFetch, ormFetch } of resolvedMeshSpecs) {
       const [px, py, pz] = spec.pos;
       const isThinFoliage = Boolean(spec.doubleSided)
         || /(plant|palm|leaf|leaves|foliage|fern|tree|monstera|olive|ficus|flower|botanical)/i.test(spec.id || spec.mesh || '');
@@ -4516,15 +4884,18 @@ export class VisionSpatialEnvironment extends THREE.Group {
       this._roomMeshesGroup.add(shadowMesh, meshObj);
 
       const skipHeavyPbrMaps = Boolean(this._mobilePerf);
+      const hasTexSpec = Boolean(texFetch && (texFetch.cacheKeyUrl || texFetch.primaryUrl));
+      const hasNormSpec = Boolean(normFetch && (normFetch.cacheKeyUrl || normFetch.primaryUrl));
+      const hasOrmSpec = Boolean(ormFetch && (ormFetch.cacheKeyUrl || ormFetch.primaryUrl));
       const rec = {
         spec,
         mat,
         meshObj,
         shadowMesh,
         geomLoaded: false,
-        texSettled: !spec.textureUrl,
-        normalSettled: skipHeavyPbrMaps || !spec.normalUrl,
-        ormSettled: skipHeavyPbrMaps || !spec.ormUrl,
+        texSettled: !hasTexSpec,
+        normalSettled: skipHeavyPbrMaps || !hasNormSpec,
+        ormSettled: skipHeavyPbrMaps || !hasOrmSpec,
         texLoaded: false,
         loaded: false,
         vertexCount: 0,
@@ -4543,7 +4914,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         }
       };
 
-      this._loadSm3dGeometry(spec.meshUrl, (geomEntry) => {
+      this._loadSm3dGeometry(meshFetch, (geomEntry) => {
         if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
         meshObj.geometry = geomEntry.geom;
         rec.geomLoaded = true;
@@ -4577,19 +4948,21 @@ export class VisionSpatialEnvironment extends THREE.Group {
         tryReveal();
       });
 
-      this._loadSm3dTexture(spec.textureUrl, (tex, ok) => {
-        if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
-        if (ok && tex) {
-          mat.uniforms.uAlbedoTex.value = tex;
-          mat.uniforms.uHasTex.value = 1.0;
-          rec.texLoaded = true;
-        }
-        rec.texSettled = true;
-        tryReveal();
-      });
+      if (hasTexSpec) {
+        this._loadSm3dTexture(texFetch, (tex, ok) => {
+          if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
+          if (ok && tex) {
+            mat.uniforms.uAlbedoTex.value = tex;
+            mat.uniforms.uHasTex.value = 1.0;
+            rec.texLoaded = true;
+          }
+          rec.texSettled = true;
+          tryReveal();
+        });
+      }
 
-      if (spec.normalUrl && !skipHeavyPbrMaps) {
-        this._loadSm3dTexture(spec.normalUrl, (tex, ok) => {
+      if (hasNormSpec && !skipHeavyPbrMaps) {
+        this._loadSm3dTexture(normFetch, (tex, ok) => {
           if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
           if (ok && tex) {
             mat.uniforms.uNormalTex.value = tex;
@@ -4600,8 +4973,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
         });
       }
 
-      if (spec.ormUrl && !skipHeavyPbrMaps) {
-        this._loadSm3dTexture(spec.ormUrl, (tex, ok) => {
+      if (hasOrmSpec && !skipHeavyPbrMaps) {
+        this._loadSm3dTexture(ormFetch, (tex, ok) => {
           if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
           if (ok && tex) {
             mat.uniforms.uOrmTex.value = tex;
@@ -4665,9 +5038,11 @@ export class VisionSpatialEnvironment extends THREE.Group {
       const rec = { prop, mat, quadMesh, shadowMesh, loaded: false };
       this._activePropEntries.push(rec);
 
-      const url = prop.url;
-      if (!url || typeof Image === 'undefined' || typeof document === 'undefined') continue;
-      const cached = this._propTexCache.get(url);
+      if (typeof Image === 'undefined' || typeof document === 'undefined') continue;
+      const propSpec = this._buildRoomAssetFetchSpec(prop.file || prop.url, envId, entry.version, prop.url);
+      const cacheKey = propSpec.cacheKeyUrl || propSpec.primaryUrl;
+      if (!cacheKey) continue;
+      const cached = this._propTexCache.get(cacheKey);
       if (cached) {
         if (cached.ready && cached.tex) {
           mat.uniforms.uPropTex.value = cached.tex;
@@ -4679,9 +5054,10 @@ export class VisionSpatialEnvironment extends THREE.Group {
       }
 
       const texEntry = { tex: null, ready: false, failed: false };
-      this._propTexCache.set(url, texEntry);
-      this._panoLoader.load(
-        url,
+      this._propTexCache.set(cacheKey, texEntry);
+      this._loadTextureWithCache(
+        propSpec,
+        'image/png',
         (tex) => {
           if (this._disposed) {
             tex.dispose();
@@ -4704,9 +5080,11 @@ export class VisionSpatialEnvironment extends THREE.Group {
           }
           if (this._onAssetLoaded) this._onAssetLoaded(envId);
         },
-        undefined,
         () => {
           texEntry.failed = true;
+          if (this._propTexCache.get(cacheKey) === texEntry) {
+            this._propTexCache.delete(cacheKey);
+          }
         }
       );
     }
@@ -4811,13 +5189,23 @@ export class VisionSpatialEnvironment extends THREE.Group {
   }
 
   _ensurePanoTexture(envId, explicitUrl = '') {
-    const entryCfg = this.getRoomManifestEntry(envId);
-    const url = explicitUrl || entryCfg?.panoUrl || '';
-    if (!url || typeof Image === 'undefined' || typeof document === 'undefined') {
+    if (typeof Image === 'undefined' || typeof document === 'undefined') {
       if (this.envId === envId) this._panoMat.uniforms.uTexReady.value = 0;
       return;
     }
-    const cacheKey = `${envId}::${url}`;
+    const entryCfg = this.getRoomManifestEntry(envId);
+    const panoSpec = this._buildRoomAssetFetchSpec(
+      entryCfg?.erp || explicitUrl || entryCfg?.panoUrl || '',
+      envId,
+      entryCfg?.version,
+      explicitUrl || entryCfg?.panoUrl || ''
+    );
+    const specKey = panoSpec.cacheKeyUrl || panoSpec.primaryUrl;
+    if (!specKey) {
+      if (this.envId === envId) this._panoMat.uniforms.uTexReady.value = 0;
+      return;
+    }
+    const cacheKey = `${envId}::${specKey}`;
     const cached = this._panoCache.get(cacheKey);
     if (cached) {
       if (cached.ready && this.envId === envId) {
@@ -4849,9 +5237,14 @@ export class VisionSpatialEnvironment extends THREE.Group {
     }
     this._panoMat.uniforms.uTexReady.value = 0;
 
-    this._panoLoader.load(
-      url,
+    this._loadTextureWithCache(
+      panoSpec,
+      'image/jpeg',
       (tex) => {
+        if (this._disposed) {
+          tex.dispose();
+          return;
+        }
         tex.wrapS = THREE.RepeatWrapping;
         tex.wrapT = THREE.ClampToEdgeWrapping;
         tex.generateMipmaps = true;
@@ -4875,9 +5268,11 @@ export class VisionSpatialEnvironment extends THREE.Group {
         }
         if (this._onAssetLoaded) this._onAssetLoaded(envId);
       },
-      undefined,
       () => {
-        // Fallback sunlit room gradient remains cleanly active on load failure
+        // Delete unready placeholder so connecting to remote server cleanly retries!
+        if (this._panoCache.get(cacheKey) === entry) {
+          this._panoCache.delete(cacheKey);
+        }
       }
     );
   }
@@ -5604,27 +5999,50 @@ export class VisionSpatialEnvironment extends THREE.Group {
   _ensureAliveTexture(envId, entry) {
     const u = this._panoMat?.uniforms;
     if (!u?.uHasAlive) return;
-    const url = entry?.aliveUrl || '';
-    if (!url || typeof Image === 'undefined') { u.uHasAlive.value = 0.0; u.uAliveTex.value = null; return; }
-    const hit = this._aliveCache.get(url);
+    if (typeof Image === 'undefined' || typeof document === 'undefined' || !(entry?.alive || entry?.aliveUrl)) {
+      u.uHasAlive.value = 0.0;
+      u.uAliveTex.value = null;
+      return;
+    }
+    const aliveSpec = this._buildRoomAssetFetchSpec(
+      entry.alive || entry.aliveUrl,
+      envId,
+      entry?.version,
+      entry.aliveUrl || ''
+    );
+    const cacheKey = aliveSpec.cacheKeyUrl || aliveSpec.primaryUrl;
+    if (!cacheKey) { u.uHasAlive.value = 0.0; u.uAliveTex.value = null; return; }
+    const hit = this._aliveCache.get(cacheKey);
     if (hit?.ready) { u.uAliveTex.value = hit.tex; u.uHasAlive.value = 1.0; return; }
     u.uHasAlive.value = 0.0;
     if (hit) return;
     const rec = { tex: null, ready: false };
-    this._aliveCache.set(url, rec);
-    this._panoLoader.load(url, (tex) => {
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.generateMipmaps = false;
-      tex.minFilter = THREE.LinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.colorSpace = THREE.NoColorSpace;
-      tex.needsUpdate = true;
-      rec.tex = tex;
-      rec.ready = true;
-      this._disposables.push(tex);
-      if (this.envId === envId) { u.uAliveTex.value = tex; u.uHasAlive.value = 1.0; }
-    }, undefined, () => { rec.failed = true; });
+    this._aliveCache.set(cacheKey, rec);
+    this._loadTextureWithCache(
+      aliveSpec,
+      'image/png',
+      (tex) => {
+        if (this._disposed) { tex.dispose(); return; }
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.generateMipmaps = false;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.needsUpdate = true;
+        rec.tex = tex;
+        rec.ready = true;
+        this._disposables.push(tex);
+        if (this.envId === envId) { u.uAliveTex.value = tex; u.uHasAlive.value = 1.0; }
+        if (this._onAssetLoaded) this._onAssetLoaded(envId);
+      },
+      () => {
+        rec.failed = true;
+        if (this._aliveCache.get(cacheKey) === rec) {
+          this._aliveCache.delete(cacheKey);
+        }
+      }
+    );
   }
 
   /**
@@ -5634,39 +6052,52 @@ export class VisionSpatialEnvironment extends THREE.Group {
   _ensureSkyTexture(envId, entry) {
     const u = this._panoMat?.uniforms;
     if (!u?.uHasSky) return;
-    const url = entry?.skyUrl || '';
     const band = entry?.skyBand;
     this._skyTurnsPerHour = Number(entry?.skyTurnsPerHour) || 0;
-    if (!url || !band || typeof Image === 'undefined') {
+    const rawSky = (entry?.sky && entry?.alive && band) ? entry.sky : (entry?.skyUrl || '');
+    if (!rawSky || !band || typeof Image === 'undefined' || typeof document === 'undefined') {
       u.uHasSky.value = 0.0;
       u.uSkyTex.value = null;
       if (this._skyTex) { this._skyTex.dispose(); this._skyTex = null; this._skyTexUrl = ''; }
       this._skyLoadingUrl = '';
       return;
     }
+    const skySpec = this._buildRoomAssetFetchSpec(rawSky, envId, entry?.version, entry?.skyUrl || '');
+    const cacheKey = skySpec.cacheKeyUrl || skySpec.primaryUrl;
+    if (!cacheKey) {
+      u.uHasSky.value = 0.0;
+      u.uSkyTex.value = null;
+      return;
+    }
     u.uSkyBand.value.x = band[0];
     u.uSkyBand.value.y = band[1];
-    if (this._skyTex && this._skyTexUrl === url) { u.uSkyTex.value = this._skyTex; u.uHasSky.value = 1.0; return; }
+    if (this._skyTex && this._skyTexUrl === cacheKey) { u.uSkyTex.value = this._skyTex; u.uHasSky.value = 1.0; return; }
     u.uHasSky.value = 0.0;
     u.uSkyTex.value = null;
-    if (this._skyLoadingUrl === url) return;
-    this._skyLoadingUrl = url;
-    this._panoLoader.load(url, (tex) => {
-      if (this._disposed || this._skyLoadingUrl !== url) { tex.dispose(); return; }
-      this._skyLoadingUrl = '';
-      tex.wrapS = THREE.RepeatWrapping;
-      tex.wrapT = THREE.ClampToEdgeWrapping;
-      tex.generateMipmaps = true;
-      tex.minFilter = THREE.LinearMipmapLinearFilter;
-      tex.magFilter = THREE.LinearFilter;
-      tex.anisotropy = this._mobilePerf ? 1 : this._maxAnisotropy;
-      tex.colorSpace = THREE.NoColorSpace;
-      tex.needsUpdate = true;
-      if (this._skyTex) this._skyTex.dispose();
-      this._skyTex = tex;
-      this._skyTexUrl = url;
-      if (this.envId === envId) { u.uSkyTex.value = tex; u.uHasSky.value = 1.0; }
-    }, undefined, () => { if (this._skyLoadingUrl === url) this._skyLoadingUrl = ''; });
+    if (this._skyLoadingUrl === cacheKey) return;
+    this._skyLoadingUrl = cacheKey;
+    this._loadTextureWithCache(
+      skySpec,
+      'image/jpeg',
+      (tex) => {
+        if (this._disposed || this._skyLoadingUrl !== cacheKey) { tex.dispose(); return; }
+        this._skyLoadingUrl = '';
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.ClampToEdgeWrapping;
+        tex.generateMipmaps = true;
+        tex.minFilter = THREE.LinearMipmapLinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.anisotropy = this._mobilePerf ? 1 : this._maxAnisotropy;
+        tex.colorSpace = THREE.NoColorSpace;
+        tex.needsUpdate = true;
+        if (this._skyTex) this._skyTex.dispose();
+        this._skyTex = tex;
+        this._skyTexUrl = cacheKey;
+        if (this.envId === envId) { u.uSkyTex.value = tex; u.uHasSky.value = 1.0; }
+        if (this._onAssetLoaded) this._onAssetLoaded(envId);
+      },
+      () => { if (this._skyLoadingUrl === cacheKey) this._skyLoadingUrl = ''; }
+    );
   }
 
   /** Claude branch: advance the living-environment clock (seconds). */

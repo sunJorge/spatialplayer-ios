@@ -1637,6 +1637,11 @@ export class VisionWindowRenderer {
     this._uiMaxAniso = uiMaxAniso;
     this.spatialEnv = new VisionSpatialEnvironment(this.rtGlow.texture, {
       onAssetLoaded: opts.onEnvAssetLoaded,
+      remoteServerResolver: opts.remoteServerResolver,
+      deferRoomAssetLoad: Boolean(opts.deferRoomAssetLoad),
+      initialEnvId: opts.initialEnvId,
+      autoLoadManifest: opts.autoLoadManifest,
+      cacheStorage: opts.cacheStorage,
       mobilePerf: isMobilePerfTier(this.deviceTier),
       maxAnisotropy: uiMaxAniso,
       resourceBudget: this.deviceTier?.resourceBudget || null,

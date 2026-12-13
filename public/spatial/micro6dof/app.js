@@ -4,6 +4,7 @@ import { isFlagshipNative3dgsTier } from './bulletTime3dgs.js';
 import { getResourceBudgetForTier } from './deviceTier.js';
 import { bindMicro6dofControls } from './micro6dofControls.js';
 import {
+  ROOM_ASSET_CACHE_NAME,
   SPATIAL_ENV_CATALOG,
   SPATIAL_ENV_IDS,
   clampHeadPosToRoomAirWall,
@@ -36,7 +37,7 @@ import { VrStatusNotices } from './vrStatusNotices.js';
 import { ScreenWakeLock } from './screenWakeLock.js';
 import { VrRemoteInput } from './vrRemoteInput.js';
 import { MonoToast } from './monoToast.js';
-import { SpatialAudioEngine } from './spatialAudio.js';
+import { AUDIO_ASSET_CACHE_NAME, SpatialAudioEngine } from './spatialAudio.js';
 import { initUpdaterAtBoot } from '../v2/appUpdater.js';
 import {
   RealRoomScannerController,
@@ -1017,12 +1018,64 @@ function apiUrl(pathStr) {
   }
 }
 
+function isSlimClientBundleShell() {
+  if (qs.get('slimShell') === '1') return true;
+  if (qs.get('slimShell') === '0') return false;
+  if (isQiyuNative || isCapacitorNativeShell() || Boolean(window.Capacitor?.Plugins?.SpatialDisplay)) return true;
+  if (/^(?:capacitor:|file:)/i.test(window.location?.protocol || '')) return true;
+  const srv = String(state.activeFetchBaseUrl || state.serverBaseUrl || '').trim().replace(/\/+$/, '');
+  const curOrigin = String(window.location?.origin || '').trim().replace(/\/+$/, '');
+  if (srv && curOrigin && srv !== curOrigin) return true;
+  return false;
+}
+
+function resolveRemoteAudioAssetUrl(file) {
+  const clean = String(file || '').trim().replace(/\\/g, '/').replace(/^\.?\//, '').replace(/^\/+/, '');
+  if (!clean) return '';
+  const base = String(state.activeFetchBaseUrl || state.serverBaseUrl || '').trim();
+  if (!base && isSlimClientBundleShell()) {
+    return '';
+  }
+  const relPath = clean.startsWith('spatial/micro6dof/')
+    ? `/${clean}`
+    : `/spatial/micro6dof/${clean}`;
+  const resolved = apiUrl(relPath);
+  if (resolved.startsWith('/') && /^https?:$/i.test(window.location?.protocol || '') && window.location?.origin) {
+    try {
+      return new URL(resolved, window.location.origin).href;
+    } catch (_) {}
+  }
+  return resolved;
+}
+
+function notifyRemoteAssetServerChanged() {
+  if (typeof renderer !== 'undefined' && renderer?.spatialEnv?.notifyRemoteServerChanged) {
+    renderer.spatialEnv.notifyRemoteServerChanged();
+  }
+  if (typeof spatialAudio !== 'undefined' && spatialAudio?.retryWantedSamples) {
+    spatialAudio.retryWantedSamples();
+  }
+}
+
+async function clearWebAssetCaches() {
+  if (typeof caches === 'undefined' || typeof caches.delete !== 'function') return false;
+  const results = await Promise.all([
+    caches.delete(ROOM_ASSET_CACHE_NAME).catch(() => false),
+    caches.delete(AUDIO_ASSET_CACHE_NAME).catch(() => false),
+  ]);
+  return results.some(Boolean);
+}
+
 async function syncNativeRemoteServerProxy() {
   state.activeFetchBaseUrl = state.serverBaseUrl;
   state.usingNativeProxy = false;
-  if (!state.serverBaseUrl) return null;
+  if (!state.serverBaseUrl) {
+    notifyRemoteAssetServerChanged();
+    return null;
+  }
   const displayPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   if (!displayPlugin || typeof displayPlugin.configureRemoteServer !== 'function') {
+    notifyRemoteAssetServerChanged();
     return null;
   }
   try {
@@ -1033,10 +1086,13 @@ async function syncNativeRemoteServerProxy() {
     if (res && res.ok && typeof res.proxyBaseUrl === 'string' && res.proxyBaseUrl.trim()) {
       state.activeFetchBaseUrl = res.proxyBaseUrl.trim().replace(/\/+$/, '');
       state.usingNativeProxy = true;
+      notifyRemoteAssetServerChanged();
       return res;
     }
+    notifyRemoteAssetServerChanged();
     return res || null;
   } catch (_) {
+    notifyRemoteAssetServerChanged();
     return null;
   }
 }
@@ -1342,7 +1398,11 @@ const vrStatusNotices = new VrStatusNotices({
 // Non-VR bottom pill toast so notices (posture switches, loading, tracking loss) are visible outside VR too.
 const monoToast = new MonoToast();
 // Claude branch: spatial audio (scene ambience + clip audio anchored at the window), see spatialAudio.js.
-const spatialAudio = new SpatialAudioEngine({ video });
+const spatialAudio = new SpatialAudioEngine({
+  video,
+  remoteUrlResolver: resolveRemoteAudioAssetUrl,
+  isLocalBundleShell: isSlimClientBundleShell,
+});
 const btnAmbience = document.getElementById('btn-ambience');
 function updateAmbienceButtonHud() {
   if (!btnAmbience) return;
@@ -1600,7 +1660,7 @@ async function renderScannedRoomsListUi() {
       const wasCurrent = state.envId === item.id;
       await roomScanner.deleteRoom(item.id);
       if (wasCurrent) {
-        setEnvironment('cozy_pink_bedroom');
+        setEnvironment(PHOTOREAL_DEFAULT_ENV);
       }
       await renderScannedRoomsListUi();
     });
@@ -1952,6 +2012,9 @@ vrBoxUi.setServerModalState(
 );
 
 try {
+  const shouldDeferInitialRoomAssets = Boolean(
+    pendingInitialEnvParam && normalizeSpatialEnvId(pendingInitialEnvParam) !== pendingInitialEnvParam
+  );
   renderer = new VisionWindowRenderer(canvas, {
     featherOverride,
     captureMode,
@@ -1960,6 +2023,13 @@ try {
     viewMode: state.viewMode,
     vrCalib: vrBoxUi.getCalib(),
     vrCalibExplicit: { ...state.explicitCalibOverrides },
+    initialEnvId: state.envId,
+    deferRoomAssetLoad: shouldDeferInitialRoomAssets,
+    remoteServerResolver: () => ({
+      serverBaseUrl: state.activeFetchBaseUrl || state.serverBaseUrl || '',
+      token: !state.usingNativeProxy ? (state.serverToken || '') : '',
+      isClientBundleShell: isSlimClientBundleShell(),
+    }),
     onEnvAssetLoaded() {
       if (state.ready) renderCurrentFrame(false);
       else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
@@ -2071,7 +2141,8 @@ function formatEnvSelectOptionText(entry) {
 }
 
 // Claude branch: photoreal manifest scenes first in the scene list (window select + VR panel), older ones after.
-const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_cloud_summit', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_night_lake_deck', 'cl_snow_cabin', 'cl_home_cinema'];
+// Default bundled scene `cl_alpine_deck` leads; remaining photoreal rooms download on demand & cache locally.
+const PHOTOREAL_ENV_ORDER = ['cl_alpine_deck', 'cozy_pink_bedroom', 'seaside_villa_suite', 'cl_cloud_summit', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_night_lake_deck', 'cl_snow_cabin', 'cl_home_cinema'];
 function orderEnvCatalog(list) {
   const rank = (id) => { const i = PHOTOREAL_ENV_ORDER.indexOf(id); return i < 0 ? PHOTOREAL_ENV_ORDER.length : i; };
   return list.map((e, i) => ({ e, i })).sort((a, b) => (rank(a.e.id) - rank(b.e.id)) || (a.i - b.i)).map((x) => x.e);
@@ -2101,6 +2172,7 @@ function syncEnvCatalogUi(catalog = getSpatialEnvCatalog()) {
   if (pendingInitialEnvParam && list.some((e) => e.id === pendingInitialEnvParam)) {
     const target = pendingInitialEnvParam;
     pendingInitialEnvParam = '';
+    renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
     if (state.envId !== target) {
       setEnvironment(target);
       return list;
@@ -2147,6 +2219,8 @@ async function refreshOnlineSpatialRooms({ force = true, serverBaseUrl = null, t
     const cat = getSpatialEnvCatalog();
     syncEnvCatalogUi(cat);
     return { ok: false, catalog: cat };
+  } finally {
+    renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
   }
 }
 
@@ -3369,6 +3443,9 @@ async function clearLocalCache(scope = 'all') {
   try {
     const effScope = String(scope || 'all').toLowerCase();
     const result = await dispPlugin.clearCache({ scope: effScope });
+    if (effScope === 'all' || effScope === 'rooms') {
+      await clearWebAssetCaches();
+    }
     if (effScope === 'all' || effScope === 'spz' || effScope === 'media') {
       _nativePrewarmedSpzUrls.clear();
       _nativeInflightPrewarmUrls.clear();
@@ -7911,6 +7988,8 @@ window.__MICRO6DOF_TEST__ = {
   checkOtaUpdate: (opts) => runMicro6dofOtaCheck(opts || { manual: true, applyNow: false }),
   refreshLocalCacheStatus,
   clearLocalCache,
+  clearWebAssetCaches,
+  isSlimClientBundleShell,
   startNativeWorld: (opts) => poseController.startNativeWorld(opts),
   startNativeReplay: (opts) => poseController.startNativeReplay(opts),
   getStats() {
