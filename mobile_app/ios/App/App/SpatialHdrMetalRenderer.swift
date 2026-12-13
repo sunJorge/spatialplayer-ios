@@ -8627,18 +8627,32 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             envId: envSpec.canonicalId,
             isOutdoor: manifestEntry?.isOutdoor,
             roomWidthM: {
-                if let lw = manifestEntry?.leftWallDistM, let rw = manifestEntry?.rightWallDistM {
-                    return max(1.5, lw + rw)
+                if let rb = manifestEntry?.roomBox {
+                    return max(1.5, abs(rb.left) + abs(rb.right))
+                }
+                if let me = manifestEntry {
+                    return max(1.5, me.safeWalkRadiusM * 2.4)
                 }
                 return nil
             }(),
             roomDepthM: {
-                if let fw = manifestEntry?.frontWallDistM, let bw = manifestEntry?.backWallDistM {
-                    return max(1.5, fw + bw)
+                if let rb = manifestEntry?.roomBox {
+                    return max(1.5, abs(rb.front) + abs(rb.back))
+                }
+                if let me = manifestEntry {
+                    return max(1.5, me.frontWallDistM * 2.0)
                 }
                 return nil
             }(),
-            roomHeightM: manifestEntry?.roomHeightM
+            roomHeightM: {
+                if let rb = manifestEntry?.roomBox {
+                    return max(1.8, rb.ceilY - rb.floorY)
+                }
+                if let me = manifestEntry {
+                    return max(1.8, me.ceilY - me.floorY)
+                }
+                return nil
+            }()
         )
 
         let effIpdMm = isSbs ? SpatialHdrMetalView.computePercivalComfortIpd(ipdMm: v2IpdMm, effDistM: cushion.effDistM) : 0.0
@@ -11662,7 +11676,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let bounceStrengthEff: Float = envSpec.isRoomShellEnv ? 1.0 : ((envSpec.envKind == 2) ? 0.85 : 0.0)
         let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, splatProbeLuma, hdrTuningVec.x)
         let roomHdrHarmony1 = SIMD4<Float>(splatAvgTint.x, splatAvgTint.y, splatAvgTint.z, 0.0)
-        let roomWinCenterAndBounce = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
+        _ = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
         let activeManifestEntry3d = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
@@ -14481,8 +14495,8 @@ private enum SpzCodec {
 
     static func loadRoomManifestSync(remoteBaseUrls: [String], session: URLSession?) -> ParsedRoomManifest {
         var merged: [String: RoomManifestEntry] = defaultRoomManifestEntries()
-        var activeRev = cachedBundledManifestInfo.rev
-        var activeHash = cachedBundledManifestInfo.contentHash
+        let activeRev = cachedBundledManifestInfo.rev
+        let activeHash = cachedBundledManifestInfo.contentHash
 
         // Baseline: bundled rooms_manifest.json (fallback only when online & disk cache unavailable)
         for (k, v) in cachedBundledManifestInfo.rooms {
@@ -16257,7 +16271,8 @@ final class NativeBinauralVoiceTapProcessor {
                 inst.processAudioBufferList(bufferListInOut, frameCount: Int(numberFramesOut.pointee))
             }
         )
-        let tapFlags = MTAudioProcessingTapCreationFlags(rawValue: 0x02) // kMTAudioProcessingTapCreationFlag_PostEffects (1 << 1)
+        // In MediaToolbox/MTAudioProcessingTap.h, MTAudioProcessingTapCreationFlags is imported as UInt32 typedef
+        let tapFlags = MTAudioProcessingTapCreationFlags(0x02) // kMTAudioProcessingTapCreationFlag_PostEffects (1 << 1)
         #if compiler(>=6.0)
         var tapOut: MTAudioProcessingTap? = nil
         let err = MTAudioProcessingTapCreate(
