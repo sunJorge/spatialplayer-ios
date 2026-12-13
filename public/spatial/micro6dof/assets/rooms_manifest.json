@@ -1516,6 +1516,360 @@
         "#0b1120"
       ],
       "alive": "cl_night_lake_deck_alive.png"
+    },
+    {
+      "id": "cl_cloud_summit",
+      "label": "云海日出（照片级）",
+      "shortLabel": "云海日出",
+      "erp": "cl_cloud_summit_erp.jpg",
+      "depth": "cl_cloud_summit_depth.png",
+      "dMinM": 1.15,
+      "dMaxM": 48.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "summit_lounge_chair_l",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            -1.45,
+            -1.35,
+            -0.55
+          ],
+          "yawDeg": 150,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        },
+        {
+          "id": "summit_side_table_lantern",
+          "mesh": "meshes/deck_side_table_lantern.sm3d",
+          "texture": "meshes/deck_side_table_lantern_albedo.jpg",
+          "normal": "meshes/deck_side_table_lantern_normal.jpg",
+          "orm": "meshes/deck_side_table_lantern_orm.jpg",
+          "pos": [
+            -0.85,
+            -1.35,
+            -1.45
+          ],
+          "yawDeg": 18,
+          "scale": 0.78,
+          "shadowRadiusM": 0.3
+        },
+        {
+          "id": "summit_lounge_chair_r",
+          "mesh": "meshes/deck_teak_lounge_chair.sm3d",
+          "texture": "meshes/deck_teak_lounge_chair_albedo.jpg",
+          "normal": "meshes/deck_teak_lounge_chair_normal.jpg",
+          "orm": "meshes/deck_teak_lounge_chair_orm.jpg",
+          "pos": [
+            1.45,
+            -1.35,
+            -0.4
+          ],
+          "yawDeg": 206,
+          "scale": 0.8,
+          "shadowRadiusM": 0.48
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 3.5,
+        "roomHeightM": 4.85,
+        "frontWallDistM": 16.722,
+        "leftWallDistM": 27.118,
+        "rightWallDistM": 27.923,
+        "backWallDistM": 1.941,
+        "minWallDistM": 1.657,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.911,
+        "isOutdoor": true
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.0553,
+          0.9611,
+          0.9836
+        ],
+        "keyRgb": [
+          1.1277,
+          1.0094,
+          0.8629
+        ],
+        "keyDir": [
+          -0.0,
+          0.254,
+          -0.967
+        ],
+        "colorTempK": 6241,
+        "meanLumaLin": 0.3027,
+        "contrast": 4.991,
+        "saturation": 0.2784,
+        "daylight": true,
+        "sh9": [
+          [
+            0.32522,
+            0.29613,
+            0.30299
+          ],
+          [
+            0.03143,
+            0.0969,
+            0.18043
+          ],
+          [
+            -0.13771,
+            -0.14165,
+            -0.1356
+          ],
+          [
+            0.00906,
+            0.00889,
+            0.00885
+          ],
+          [
+            0.00059,
+            0.00059,
+            -0.00019
+          ],
+          [
+            -0.04769,
+            -0.0532,
+            -0.05618
+          ],
+          [
+            0.02651,
+            0.0105,
+            -0.0063
+          ],
+          [
+            -0.00391,
+            -0.00261,
+            -0.00205
+          ],
+          [
+            0.02325,
+            0.01669,
+            0.00452
+          ]
+        ]
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "enLabel": "Sunrise above the clouds",
+      "swatches": [
+        "#fbbf24",
+        "#93c5fd",
+        "#f1f5f9"
+      ]
+    },
+    {
+      "id": "cl_snow_cabin",
+      "label": "雪夜木屋（照片级）",
+      "shortLabel": "雪夜木屋",
+      "erp": "cl_snow_cabin_erp.jpg",
+      "depth": "cl_snow_cabin_depth.png",
+      "dMinM": 1.1,
+      "dMaxM": 14.0,
+      "floorY": -1.35,
+      "yawOffsetDeg": -90,
+      "props": [],
+      "meshes": [
+        {
+          "id": "cabin_linen_sofa",
+          "mesh": "meshes/lounge_linen_sofa.sm3d",
+          "texture": "meshes/lounge_linen_sofa_albedo.jpg",
+          "normal": "meshes/lounge_linen_sofa_normal.jpg",
+          "orm": "meshes/lounge_linen_sofa_orm.jpg",
+          "pos": [
+            1.67,
+            -1.35,
+            -0.45
+          ],
+          "yawDeg": -90,
+          "scale": 0.78,
+          "shadowRadiusM": 0.9
+        },
+        {
+          "id": "cabin_coffee_table",
+          "mesh": "meshes/lounge_walnut_coffee_table.sm3d",
+          "texture": "meshes/lounge_walnut_coffee_table_albedo.jpg",
+          "normal": "meshes/lounge_walnut_coffee_table_normal.jpg",
+          "orm": "meshes/lounge_walnut_coffee_table_orm.jpg",
+          "pos": [
+            0.77,
+            -1.35,
+            -0.64
+          ],
+          "yawDeg": 0,
+          "scale": 0.42,
+          "shadowRadiusM": 0.5
+        },
+        {
+          "id": "cabin_side_table_lamp",
+          "mesh": "meshes/lounge_side_table_lamp.sm3d",
+          "texture": "meshes/lounge_side_table_lamp_albedo.jpg",
+          "normal": "meshes/lounge_side_table_lamp_normal.jpg",
+          "orm": "meshes/lounge_side_table_lamp_orm.jpg",
+          "pos": [
+            -1.58,
+            -1.35,
+            -1.74
+          ],
+          "yawDeg": 30,
+          "scale": 1.05,
+          "shadowRadiusM": 0.3
+        }
+      ],
+      "roomMetrics": {
+        "floorY": -1.35,
+        "ceilY": 1.381,
+        "roomHeightM": 2.731,
+        "frontWallDistM": 2.286,
+        "leftWallDistM": 2.487,
+        "rightWallDistM": 2.395,
+        "backWallDistM": 1.866,
+        "minWallDistM": 1.702,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.936,
+        "isOutdoor": false
+      },
+      "lighting": {
+        "ambientRgb": [
+          1.25,
+          0.8481,
+          0.78
+        ],
+        "keyRgb": [
+          1.25,
+          0.8858,
+          0.8
+        ],
+        "keyDir": [
+          -0.212,
+          0.969,
+          -0.127
+        ],
+        "colorTempK": 4005,
+        "meanLumaLin": 0.1404,
+        "contrast": 12.0,
+        "saturation": 0.6078,
+        "daylight": true,
+        "sh9": [
+          [
+            0.21461,
+            0.1227,
+            0.09671
+          ],
+          [
+            -0.10448,
+            -0.07417,
+            -0.05554
+          ],
+          [
+            0.00078,
+            -0.05277,
+            -0.10183
+          ],
+          [
+            0.01753,
+            0.00242,
+            -0.00203
+          ],
+          [
+            -0.01058,
+            -0.00462,
+            -0.00133
+          ],
+          [
+            0.02595,
+            0.03757,
+            0.04637
+          ],
+          [
+            -0.00467,
+            0.00523,
+            0.01635
+          ],
+          [
+            -0.00023,
+            -0.00279,
+            -0.00173
+          ],
+          [
+            -0.01352,
+            -0.01268,
+            -0.01022
+          ]
+        ]
+      },
+      "defaultPlacement": {
+        "preset": "upright",
+        "pitchDeg": 0,
+        "yawDeg": 0,
+        "rollDeg": 0,
+        "offsetX": 0.0,
+        "offsetY": 0.0,
+        "offsetZ": 0.0
+      },
+      "roomBox": {
+        "front": 2.23,
+        "back": 1.82,
+        "left": 2.454,
+        "right": 2.38,
+        "floorY": -1.35,
+        "ceilY": 1.38,
+        "yawDeg": 0.0,
+        "polygon": [
+          [
+            -2.454,
+            -2.23
+          ],
+          [
+            2.38,
+            -2.23
+          ],
+          [
+            2.38,
+            0.546
+          ],
+          [
+            0.95,
+            1.82
+          ],
+          [
+            -1.192,
+            1.82
+          ],
+          [
+            -1.192,
+            0.79
+          ],
+          [
+            -2.454,
+            0.79
+          ]
+        ]
+      },
+      "enLabel": "Snowy cabin",
+      "swatches": [
+        "#c08457",
+        "#dbeafe",
+        "#1e3a8a"
+      ],
+      "alive": "cl_snow_cabin_alive.png",
+      "snow": 1,
+      "outsideInf": 1
     }
   ]
 }

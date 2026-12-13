@@ -23,6 +23,8 @@
 const PROFILE_BY_ENV = Object.freeze({
   alpine_terrace: 'mountain',
   cl_alpine_deck: 'mountain',
+  cl_cloud_summit: 'mountain',
+  cl_snow_cabin: 'snow',
   vision_mountain: 'mountain',
   seaside_villa_suite: 'ocean',
   cozy_pink_bedroom: 'indoor_window',
@@ -45,6 +47,7 @@ const REVERB_BY_PROFILE = Object.freeze({
   cinema: [0.28, 0.1],
   rain: [0.45, 0.13],
   night: [0.2, 0.05],
+  snow: [0.4, 0.12],
   silent: [0.3, 0.08],
 });
 
@@ -68,6 +71,7 @@ export const ONE_SHOT_SPRITES = Object.freeze({
   owl: Object.freeze({ file: 'assets/audio/owl_calls.m4a', segments: Object.freeze([[0.2, 3.0], [3.6, 2.95]]) }),
   hawk: Object.freeze({ file: 'assets/audio/hawk_calls.m4a', segments: Object.freeze([[0.2, 2.0], [2.6, 1.9], [4.9, 2.1]]) }),
   ducks: Object.freeze({ file: 'assets/audio/duck_calls.m4a', segments: Object.freeze([[0.2, 3.9], [4.5, 5.1]]) }),
+  thunder: Object.freeze({ file: 'assets/audio/thunder_far.m4a', segments: Object.freeze([[0.2, 12.2], [12.8, 12.7], [25.9, 7.7]]) }),
 });
 
 // Per room: which calls, from where (metres, viewer at the origin facing -Z), how loud and how often (seconds).
@@ -78,8 +82,15 @@ export const ONE_SHOTS_BY_ENV = Object.freeze({
   cl_alpine_deck: Object.freeze([
     Object.freeze({ sprite: 'hawk', pos: [[-25, 30, -45], [30, 35, -50], [0, 40, -70]], gain: 0.5, every: [50, 120], first: [10, 25], hp: 300, lp: 12000, ref: 10, rolloff: 0.6 }),
   ]),
+  cl_cloud_summit: Object.freeze([
+    Object.freeze({ sprite: 'hawk', pos: [[-25, 30, -45], [30, 35, -50], [0, 40, -70]], gain: 0.5, every: [50, 120], first: [10, 25], hp: 300, lp: 12000, ref: 10, rolloff: 0.6 }),
+  ]),
   alpine_terrace: Object.freeze([
     Object.freeze({ sprite: 'hawk', pos: [[-25, 30, -45], [30, 35, -50], [0, 40, -70]], gain: 0.5, every: [50, 120], first: [10, 25], hp: 300, lp: 12000, ref: 10, rolloff: 0.6 }),
+  ]),
+  cl_rain_reading_room: Object.freeze([
+    // distant thunder rolling in from beyond the garden, heard through the glass (low-passed), every few minutes
+    Object.freeze({ sprite: 'thunder', pos: [[-60, 40, -150], [80, 50, -140], [0, 60, -200]], gain: 0.15, every: [100, 220], first: [25, 60], hp: 110, lp: 3500, ref: 30, rolloff: 0.3 }),
   ]),
   cl_lake_lounge: Object.freeze([
     // outside the glass: lower and duller than in the open
@@ -632,6 +643,16 @@ export class SpatialAudioEngine {
           const chirps = addBed(pink, { bp: 4600, q: 6, gain: 0.05, pos: [0, 0, -9] });
           wander(chirps, { gMin: 0.02, gMax: 0.06, fMin: 4200, fMax: 5000, every: [300, 900] });
         });
+        break;
+      }
+      case 'snow': {
+        // Snowy cabin: the stillness of snow - a quiet room tone and soft, slow gusts of wind beyond the big window,
+        // muffled by the glass (no recorded bed: the screened fire-crackle recordings read as rain).
+        addBed(brown, { lp: 130, gain: 0.02 });
+        const gust = addBed(pink, { bp: 420, q: 0.6, gain: 0.017, pos: [0, 0.3, -2.4] });
+        wander(gust, { gMin: 0.006, gMax: 0.031, fMin: 280, fMax: 650, every: [2500, 6500] });
+        const hiss = addBed(pink, { bp: 2600, q: 0.7, gain: 0.003, pos: [1.2, 0.6, -2.4], rate: 0.97 });
+        wander(hiss, { gMin: 0.001, gMax: 0.005, fMin: 2000, fMax: 3400, every: [3000, 8000] });
         break;
       }
       case 'cinema': {

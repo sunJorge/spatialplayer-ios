@@ -1643,34 +1643,82 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func resolvePosePluginSync() -> SpatialPosePlugin? {
+        if let existing = self.boundPosePlugin {
+            return existing
+        }
+        let lookup = { [weak self] () -> SpatialPosePlugin? in
+            guard let self = self else { return nil }
+            let vc = self.bridge?.viewController as? SpatialBridgeViewController
+            let resolved = vc?.posePlugin ?? (self.bridge?.plugin(withName: "SpatialPose") as? SpatialPosePlugin)
+            if let r = resolved {
+                self.boundPosePlugin = r
+            }
+            return resolved
+        }
+        if Thread.isMainThread {
+            return lookup()
+        }
+        var out: SpatialPosePlugin? = nil
+        DispatchQueue.main.sync {
+            out = lookup()
+        }
+        return out
+    }
+
+    private static func lockRearCameraAeAwb(_ lock: Bool) -> Bool {
+        guard let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+            return false
+        }
+        do {
+            try dev.lockForConfiguration()
+            if lock {
+                if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
+                if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
+            } else {
+                if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
+                if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { dev.whiteBalanceMode = .continuousAutoWhiteBalance }
+            }
+            dev.unlockForConfiguration()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     @objc func roomScanControl(_ call: CAPPluginCall) {
         let action = (call.getString("action") ?? "status").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let lockAeAwb = call.getBool("lockAeAwb") ?? true
+        let posePlugin = self.resolvePosePluginSync()
 
         if action == "start" {
-            var locked = false
-            if lockAeAwb, let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
-                do {
-                    try dev.lockForConfiguration()
-                    if dev.isExposureModeSupported(.locked) { dev.exposureMode = .locked }
-                    if dev.isWhiteBalanceModeSupported(.locked) { dev.whiteBalanceMode = .locked }
-                    dev.unlockForConfiguration()
-                    locked = true
-                } catch {}
+            guard let pose = posePlugin else {
+                call.resolve(["ok": false, "reason": "pose_plugin_unavailable", "aeAwbLocked": false])
+                return
             }
-            let snap = self.boundPosePlugin?.captureCurrentArScanFrame()
-            if snap != nil {
+            pose.beginArRoomScanSession { started, reason in
+                if !started {
+                    call.resolve(["ok": false, "reason": reason, "aeAwbLocked": false])
+                    return
+                }
+                var locked = false
+                if lockAeAwb {
+                    locked = SpatialDisplayPlugin.lockRearCameraAeAwb(true)
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.25) {
+                        _ = SpatialDisplayPlugin.lockRearCameraAeAwb(true)
+                    }
+                }
                 var res: [String: Any] = ["ok": true, "aeAwbLocked": locked, "source": "arkit"]
-                if let fy = snap?["floorY"] as? Double { res["floorY"] = fy }
+                if let snap = pose.captureCurrentArScanFrame(), let fy = snap["floorY"] as? Double {
+                    res["floorY"] = fy
+                }
                 call.resolve(res)
-            } else {
-                call.resolve(["ok": false, "reason": "arkit_not_active", "aeAwbLocked": locked])
             }
             return
         }
 
         if action == "captureframe" {
-            if let snap = self.boundPosePlugin?.captureCurrentArScanFrame() {
+            if let snap = posePlugin?.captureCurrentArScanFrame() {
                 call.resolve(snap)
             } else {
                 call.resolve(["ok": false, "reason": "no_ar_frame"])
@@ -1679,14 +1727,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         if action == "stop" {
-            if let dev = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
-                do {
-                    try dev.lockForConfiguration()
-                    if dev.isExposureModeSupported(.continuousAutoExposure) { dev.exposureMode = .continuousAutoExposure }
-                    if dev.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { dev.whiteBalanceMode = .continuousAutoWhiteBalance }
-                    dev.unlockForConfiguration()
-                } catch {}
-            }
+            _ = SpatialDisplayPlugin.lockRearCameraAeAwb(false)
+            posePlugin?.endArRoomScanSession()
             call.resolve(["ok": true])
             return
         }

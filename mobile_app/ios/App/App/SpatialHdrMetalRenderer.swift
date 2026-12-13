@@ -1411,6 +1411,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var airWallPos: SIMD4<Float>       // (headX, headY, headZ, airWallIntensity)
         var aliveParams: SIMD4<Float>      // (hasAlive, timeSecMod3600, hasSky, skyPhase)
         var aliveExtra: SIMD4<Float>       // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
+        var aliveSnow: SIMD4<Float> = .zero // (snowAmt, 0, 0, 0)
     }
 
     private struct RoomMeshUniforms {
@@ -1459,6 +1460,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var winCenterAndBounce: SIMD4<Float> // (winCenterW.x, winCenterW.y, winCenterW.z, bounceStrength)
         var aliveParams: SIMD4<Float>    // (hasAlive, timeSecMod3600, hasSky, skyPhase)
         var aliveExtra: SIMD4<Float>     // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
+        var aliveSnow: SIMD4<Float> = .zero // (snowAmt, 0, 0, 0)
     }
 
     private struct GazeHudUniforms {
@@ -1529,6 +1531,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
         var aliveParams: SIMD4<Float>    // (hasAlive, timeSecMod3600, hasSky, skyPhase)
         var aliveExtra: SIMD4<Float>     // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
+        var aliveSnow: SIMD4<Float> = .zero // (snowAmt, 0, 0, 0)
     }
 
     private struct FrustumWallUniforms {
@@ -1592,6 +1595,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 airWallPos;
         float4 aliveParams;
         float4 aliveExtra;
+        float4 aliveSnow;
     };
 
     struct WorldQuadUniforms {
@@ -1667,6 +1671,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 winCenterAndBounce;
         float4 aliveParams;
         float4 aliveExtra;
+        float4 aliveSnow;
     };
 
     struct GazeHudUniforms {
@@ -2850,6 +2855,31 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return base + (float3(0.93f, 0.96f, 1.0f) - base) * k;
     }
 
+    inline float aliveSnowLayerMtl(float2 uv, float cols, float speed, float t, float seed, float size) {
+        // Note: in Metal ERP space uv.y = 0 at zenith and 1 at nadir (matches aliveRainLayerMtl downward drift)
+        float2 p = float2(uv.x * cols, uv.y * cols * 0.5f);
+        p.y -= t * speed;
+        float sway = abs(fract(p.y * 0.07f + seed * 0.37f) - 0.5f) * 4.0f - 1.0f;
+        p.x += sway * 0.55f;
+        float2 ci = floor(p);
+        float2 f = fract(p) - 0.5f;
+        float2 h = fract(float2(ci.x * 0.1031f + ci.y * 0.1137f, ci.x * 0.1030f + ci.y * 0.0973f + seed * 0.0973f));
+        h += dot(h, h.yx + 33.33f);
+        float2 off = fract((h.xx + h.yx) * h.xy) - 0.5f;
+        float present = step(0.5f, fract((h.x + h.y) * 7.13f));
+        float r = size * (0.7f + 0.6f * fract(h.y * 13.7f));
+        float d = length(f - off * 0.6f);
+        return present * (1.0f - smoothstep(r * 0.35f, r, d));
+    }
+
+    inline float3 aliveSnowMixMtl(float3 base, float2 uv, float w, float snowAmt, float t) {
+        if (snowAmt <= 0.001f || w <= 0.01f) { return base; }
+        float farL = aliveSnowLayerMtl(uv, 900.0f, 2.6f, t, 1.0f, 0.2f);
+        float nearL = aliveSnowLayerMtl(uv, 360.0f, 1.9f, t, 2.0f, 0.24f);
+        float k = w * snowAmt * clamp(0.45f * farL + 0.8f * nearL, 0.0f, 1.0f);
+        return base + (float3(0.97f, 0.98f, 1.0f) - base) * k;
+    }
+
     fragment float4 spatialRoomBackdropFragmentMain(
         QuadVsOut in [[stage_in]],
         constant RoomBackdropUniforms& u [[buffer(0)]],
@@ -2901,6 +2931,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 panoSrgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(panoSrgb, float3(0.333f)));
                 panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
                 panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                panoSrgb = aliveSnowMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
                 lin = srgbToLinear(clamp(panoSrgb, 0.0f, 1.0f));
             } else {
                 float h = clamp(rayDirW.y, -1.0f, 1.0f);
@@ -3086,6 +3117,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 roomAmbientTint;    // (tintR, tintG, tintB, strength)
         float4 aliveParams;        // (hasAlive, timeSecMod3600, hasSky, skyPhase)
         float4 aliveExtra;         // (skyBandTop, skyBandBottom, rainAmt, outsideInf)
+        float4 aliveSnow;          // (snowAmt, 0, 0, 0)
     };
 
     struct SplatVsOut {
@@ -3337,6 +3369,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     panoSrgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(panoSrgb, float3(0.333f)));
                     panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
                     panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                    panoSrgb = aliveSnowMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
                     backdropP3 = linearRec709ToDisplayP3(srgbToLinear(clamp(panoSrgb, 0.0f, 1.0f)) * max(u.panoParams.y, 0.1f));
                 } else {
                     float h = clamp(rayDirW.y, -1.0f, 1.0f);
@@ -3655,6 +3688,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, ddxUv, ddyUv, true);
                 srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
             } else {
                 float2 uvBase = float2(in.uv.x, clamp(in.uv.y, 0.001f, 0.999f));
                 float2 shellDx = dfdx(uvBase);
@@ -3666,6 +3700,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, shellDx, shellDy, true);
                 srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
             }
             lin = srgbToLinear(clamp(srgb, 0.0f, 1.0f));
         } else {
@@ -4299,6 +4334,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let skyBand: SIMD2<Float>
         let skyTurnsPerHour: Float
         let rainAmt: Float
+        let snowAmt: Float
         let outsideInf: Bool
     }
     private var activePanoTex: MTLTexture?
@@ -4309,6 +4345,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeSkyBand: SIMD2<Float> = .zero
     private var activeSkyTurnsPerHour: Float = 2.0
     private var activeRainAmt: Float = 0.0
+    private var activeSnowAmt: Float = 0.0
     private var activeOutsideInf: Bool = false
     private var roomPanoCache: [String: RoomPanoCacheEntry] = [:]
     private var roomPanoCacheOrder: [String] = []
@@ -5894,6 +5931,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             self.activeSkyBand = .zero
             self.activeSkyTurnsPerHour = 2.0
             self.activeRainAmt = 0.0
+            self.activeSnowAmt = 0.0
             self.activeOutsideInf = false
         }
         if Thread.isMainThread {
@@ -6217,6 +6255,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             activeSkyBand = .zero
             activeSkyTurnsPerHour = 2.0
             activeRainAmt = 0.0
+            activeSnowAmt = 0.0
             activeOutsideInf = false
             roomAssetLock.lock()
             roomPanoCache.removeAll()
@@ -7878,7 +7917,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         aliveTex: MTLTexture,
         skyTex: MTLTexture,
         aliveParams: SIMD4<Float>,
-        aliveExtra: SIMD4<Float>
+        aliveExtra: SIMD4<Float>,
+        aliveSnow: SIMD4<Float>
     ) {
         let fallbackAlive = dummyAliveTex ?? fallbackTex
         let fallbackSky = dummySkyTex ?? fallbackTex
@@ -7904,11 +7944,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             hasAlive ? activeRainAmt : 0.0,
             (hasAlive && activeOutsideInf) ? 1.0 : 0.0
         )
+        let aliveSnow = SIMD4<Float>(
+            hasAlive ? activeSnowAmt : 0.0,
+            0.0,
+            0.0,
+            0.0
+        )
         return (
             aliveTex: hasAlive ? (activeAliveTex ?? fallbackAlive) : fallbackAlive,
             skyTex: hasSky ? (activeSkyTex ?? fallbackSky) : fallbackSky,
             aliveParams: aliveParams,
-            aliveExtra: aliveExtra
+            aliveExtra: aliveExtra,
+            aliveSnow: aliveSnow
         )
     }
 
@@ -9571,7 +9618,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     winCenterAndBounce: roomWinCenterAndBounceShell,
                     airWallPos: frameAirWallPos,
                     aliveParams: aliveState.aliveParams,
-                    aliveExtra: aliveState.aliveExtra
+                    aliveExtra: aliveState.aliveExtra,
+                    aliveSnow: aliveState.aliveSnow
                 )
                 enc.setRenderPipelineState(sPipe)
                 enc.setDepthStencilState(dsWrite)
@@ -9596,7 +9644,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     hdrHarmony1: roomHdrHarmony1,
                     winCenterAndBounce: roomWinCenterAndBounce,
                     aliveParams: aliveState.aliveParams,
-                    aliveExtra: aliveState.aliveExtra
+                    aliveExtra: aliveState.aliveExtra,
+                    aliveSnow: aliveState.aliveSnow
                 )
                 enc.setRenderPipelineState(rPipe)
                 enc.setDepthStencilState(dsRead)
@@ -10041,6 +10090,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 activeSkyBand = .zero
                 activeSkyTurnsPerHour = 2.0
                 activeRainAmt = 0.0
+                activeSnowAmt = 0.0
                 activeOutsideInf = false
                 activeRoomProps.removeAll()
                 activeRoomMeshes.removeAll()
@@ -10142,6 +10192,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     activeSkyBand = cachedHit.skyBand
                     activeSkyTurnsPerHour = cachedHit.skyTurnsPerHour
                     activeRainAmt = cachedHit.rainAmt
+                    activeSnowAmt = cachedHit.snowAmt
                     activeOutsideInf = cachedHit.outsideInf
                 } else {
                     activeAliveTex = nil
@@ -10149,6 +10200,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     activeSkyBand = instantEntry?.skyBand ?? .zero
                     activeSkyTurnsPerHour = instantEntry?.skyTurnsPerHour ?? 2.0
                     activeRainAmt = instantEntry?.rainAmt ?? 0.0
+                    activeSnowAmt = instantEntry?.snowAmt ?? 0.0
                     activeOutsideInf = false
                 }
                 if !instantMeshes.isEmpty {
@@ -10288,6 +10340,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let skyBand = entry?.skyBand ?? .zero
             let skyTurnsPerHour = entry?.skyTurnsPerHour ?? 2.0
             let rainAmt = entry?.rainAmt ?? 0.0
+            let snowAmt = entry?.snowAmt ?? 0.0
             let outsideInf = entry?.outsideInf ?? false
             let dMinM = entry?.dMinM ?? resolvedSpec.dMinM
             let dMaxM = entry?.dMaxM ?? resolvedSpec.dMaxM
@@ -10358,6 +10411,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     self.activeSkyBand = hit.skyBand
                     self.activeSkyTurnsPerHour = hit.skyTurnsPerHour
                     self.activeRainAmt = hit.rainAmt
+                    self.activeSnowAmt = hit.snowAmt
                     self.activeOutsideInf = hit.outsideInf
                     self.activeRoomShellEnvId = canonicalId
                     self.activeRoomFloorY = floorY
@@ -10446,6 +10500,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         self.activeSkyBand = skyBand
                         self.activeSkyTurnsPerHour = skyTurnsPerHour
                         self.activeRainAmt = rainAmt
+                        self.activeSnowAmt = snowAmt
                         self.activeOutsideInf = finalOutsideInf
                         self.activeRoomShellEnvId = canonicalId
                         self.activeRoomFloorY = floorY
@@ -10460,6 +10515,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             skyBand: skyBand,
                             skyTurnsPerHour: skyTurnsPerHour,
                             rainAmt: rainAmt,
+                            snowAmt: snowAmt,
                             outsideInf: finalOutsideInf
                         )
                         self.roomPanoCacheOrder.removeAll(where: { $0 == canonicalId })
@@ -11854,7 +11910,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         winCenterAndBounce: roomWinCenterAndBounce3d,
                         airWallPos: frameAirWallPos,
                         aliveParams: aliveState3d.aliveParams,
-                        aliveExtra: aliveState3d.aliveExtra
+                        aliveExtra: aliveState3d.aliveExtra,
+                        aliveSnow: aliveState3d.aliveSnow
                     )
                     enc2.setRenderPipelineState(shPipe)
                     enc2.setDepthStencilState(dsWrite)
@@ -11970,7 +12027,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     extraFlags: SIMD4<Float>(externalBackdropFlag, subjLight3d.rimVec2D.x, subjLight3d.rimVec2D.y, 0.0),
                     roomAmbientTint: roomAmbientTintVec,
                     aliveParams: aliveState3d.aliveParams,
-                    aliveExtra: aliveState3d.aliveExtra
+                    aliveExtra: aliveState3d.aliveExtra,
+                    aliveSnow: aliveState3d.aliveSnow
                 )
                 enc2.setFragmentBytes(&ru, length: MemoryLayout<SplatResolveUniforms>.stride, index: 0)
                 enc2.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -12803,6 +12861,7 @@ private struct RoomManifestEntry: Sendable {
     var skyBand: SIMD2<Float> = .zero
     var skyTurnsPerHour: Float = 2.0
     var rainAmt: Float = 0.0
+    var snowAmt: Float = 0.0
     var outsideInf: Bool = false
 }
 
@@ -14400,6 +14459,7 @@ private enum SpzCodec {
             let skyFile: String? = (aliveFile != nil && skyBand.y > skyBand.x) ? rawSkyFile : nil
             let skyTurnsPerHour = min(max(manifestFloat(rd, ["skyTurnsPerHour", "sky_turns_per_hour"], 2.0), 0.0), 12.0)
             let rainAmt = min(max(manifestFloat(rd, ["rain", "rainAmt", "rain_amt"], 0.0), 0.0), 1.5)
+            let snowAmt = min(max(manifestFloat(rd, ["snow", "snowAmt", "snow_amt"], 0.0), 0.0), 1.5)
             let outsideInf = (manifestBool(rd, ["outsideInf", "outside_inf"]) ?? false) && (aliveFile != nil)
 
             result[roomId] = RoomManifestEntry(
@@ -14429,6 +14489,7 @@ private enum SpzCodec {
                 skyBand: skyBand,
                 skyTurnsPerHour: skyTurnsPerHour,
                 rainAmt: rainAmt,
+                snowAmt: snowAmt,
                 outsideInf: outsideInf
             )
         }
@@ -15784,10 +15845,12 @@ final class NativeBinauralVoiceTapProcessor {
         let wet: Float
         let absorption: Float
         switch envId {
-        case "alpine_terrace", "cl_alpine_deck", "vision_mountain":
+        case "alpine_terrace", "cl_alpine_deck", "cl_cloud_summit", "vision_mountain":
             (baseRt60, wet, absorption) = (0.18, 0.05, 0.65)
         case "cl_night_lake_deck":
             (baseRt60, wet, absorption) = (0.20, 0.05, 0.65)
+        case "cl_snow_cabin":
+            (baseRt60, wet, absorption) = (0.40, 0.12, 0.30)
         case "seaside_villa_suite":
             (baseRt60, wet, absorption) = (0.55, 0.12, 0.18)
         case "cozy_pink_bedroom":

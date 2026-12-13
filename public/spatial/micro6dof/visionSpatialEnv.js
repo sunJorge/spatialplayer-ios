@@ -1517,6 +1517,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
   const skyTurnsPerHour = Number.isFinite(Number(src.skyTurnsPerHour)) ? Math.max(0, Math.min(12, Number(src.skyTurnsPerHour))) : 2;
   // Claude branch: falling rain drawn inside the alive mask's B channel (the view through the window glass).
   const rainAmt = Number.isFinite(Number(src.rain)) ? Math.max(0, Math.min(1.5, Number(src.rain))) : 0;
+  const snowAmt = Number.isFinite(Number(src.snow)) ? Math.max(0, Math.min(1.5, Number(src.snow))) : 0;
   const outsideInf = Boolean(src.outsideInf) && Boolean(aliveRaw);
   const rawYaw = src.yawOffsetDeg ?? src.yaw_offset_deg;
   const yawOffsetDeg = (Number.isFinite(Number(rawYaw)) && (Number(rawYaw) !== 0 || !(id === 'alpine_terrace' || id === 'sky_lounge')))
@@ -1550,6 +1551,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     skyBand,
     skyTurnsPerHour,
     rainAmt,
+    snowAmt,
     outsideInf,
     dMinM: Math.max(0.35, Number(src.dMinM ?? src.d_min_m ?? src.depthMinM ?? fb.dMinM ?? 1.15) || 1.15),
     dMaxM: Math.max(2.0, Number(src.dMaxM ?? src.d_max_m ?? src.depthMaxM ?? fb.dMaxM ?? 28.0) || 28.0),
@@ -2046,6 +2048,7 @@ uniform sampler2D uSkyTex; // Claude branch: living-sky plate = ERP rows uSkyBan
 uniform float uHasSky;
 uniform vec3 uSkyBand; // (top row fraction, bottom row fraction, rotation phase 0..1)
 uniform float uRainAmt; // Claude branch: falling rain strength inside the alive B (window glass) mask
+uniform float uSnowAmt; // Claude branch: falling snow strength inside the alive B (window glass) mask
 uniform float uOutsideInf; // Claude branch: 1 = sample the alive B (window) view at infinity
 out vec4 outColor;
 
@@ -2151,6 +2154,32 @@ vec3 aliveRainMix(vec3 base, vec2 uv, float rw) {
   return base + (vec3(0.93, 0.96, 1.0) - base) * k;
 }
 
+// Snow (alive B): soft flakes drifting down outside the window, at most one per cell of a grid in ERP space, two depth
+// layers, a slow sideways sway (triangle wave, no sin) and a little twinkle of size; hash only, cheap on mobile GPUs.
+float aliveSnowLayer(vec2 uv, float cols, float speed, float t, float seed, float size) {
+  vec2 p = vec2(uv.x * cols, (1.0 - uv.y) * cols * 0.5);
+  p.y -= t * speed;
+  float sway = abs(fract(p.y * 0.07 + seed * 0.37) - 0.5) * 4.0 - 1.0;
+  p.x += sway * 0.55;
+  vec2 ci = floor(p);
+  vec2 f = fract(p) - 0.5;
+  vec2 h = fract(vec2(ci.x * 0.1031 + ci.y * 0.1137, ci.x * 0.1030 + ci.y * 0.0973 + seed * 0.0973));
+  h += dot(h, h.yx + 33.33);
+  vec2 off = fract((h.xx + h.yx) * h.xy) - 0.5;
+  float present = step(0.5, fract((h.x + h.y) * 7.13));
+  float r = size * (0.7 + 0.6 * fract(h.y * 13.7));
+  float d = length(f - off * 0.6);
+  return present * (1.0 - smoothstep(r * 0.35, r, d));
+}
+vec3 aliveSnowMix(vec3 base, vec2 uv, float w) {
+  if (uSnowAmt <= 0.001 || w <= 0.01) return base;
+  float t = uAliveTime;
+  float far = aliveSnowLayer(uv, 900.0, 2.6, t, 1.0, 0.2);
+  float near = aliveSnowLayer(uv, 360.0, 1.9, t, 2.0, 0.24);
+  float k = w * uSnowAmt * clamp(0.45 * far + 0.8 * near, 0.0, 1.0);
+  return base + (vec3(0.97, 0.98, 1.0) - base) * k;
+}
+
 void main() {
   vec3 baseSrgb;
   if (uTexReady == 1) {
@@ -2195,6 +2224,7 @@ void main() {
       baseSrgb *= 1.0 + 0.045 * aliveGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
       baseSrgb = aliveSkyMix(baseSrgb, vec2(u1, vErp), aliveM.g, ddx, ddy);
       baseSrgb = aliveRainMix(baseSrgb, vec2(u1, vErp), aliveM.b);
+      baseSrgb = aliveSnowMix(baseSrgb, vec2(u1, vErp), aliveM.b);
     } else {
       // Depth-shell rooms (outdoor decks): same living water / sky, sampled with the shell's ERP uv.
       vec2 shellDx = dFdx(vUv);
@@ -2206,6 +2236,7 @@ void main() {
       baseSrgb *= 1.0 + 0.045 * shellGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
       baseSrgb = aliveSkyMix(baseSrgb, vUv, shellM.g, shellDx, shellDy);
       baseSrgb = aliveRainMix(baseSrgb, vUv, shellM.b);
+      baseSrgb = aliveSnowMix(baseSrgb, vUv, shellM.b);
     }
   } else {
     vec3 d = normalize(vDir);
@@ -2503,9 +2534,12 @@ void main() {
     float keyDot = max(dot(N, normalize(vec3(0.25, 0.72, 0.65))), 0.0);
     float rimDot = max(dot(N, normalize(vec3(-0.35, 0.35, -0.86))), 0.0);
     float shade = 0.78 + 0.14 * hemi + 0.14 * keyDot + 0.06 * rimDot;
-    float darkKeyGain = clamp((uKeyColor.r + uKeyColor.g + uKeyColor.b) / (3.0 * 1.55), 0.30, 1.0);
+    float keyMean = max((uKeyColor.r + uKeyColor.g + uKeyColor.b) * (1.0 / 3.0), 1e-3);
+    vec3 keyTint = clamp(uKeyColor / keyMean, vec3(0.65), vec3(1.35));
+    float darkKeyGain = clamp(keyMean / 1.55, 0.30, 1.0);
     if (uHdrActive < 0.5 && uScRgbOutput < 0.5) {
-      vec3 lit = clamp(albedoSrgb * shade * uExposure * darkKeyGain, 0.0, 1.0);
+      vec3 linGain = max(keyTint * (uExposure * darkKeyGain), vec3(1e-6));
+      vec3 lit = clamp(albedoSrgb * shade * pow(linGain, vec3(1.0 / 2.2)), 0.0, 1.0);
       outColor = vec4(lit, 1.0);
       return;
     }
@@ -3763,6 +3797,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         uHasSky: { value: 0.0 },
         uSkyBand: { value: new THREE.Vector3(0.0, 0.0, 0.0) },
         uRainAmt: { value: 0.0 },
+        uSnowAmt: { value: 0.0 },
         uOutsideInf: { value: 0.0 },
       },
       side: THREE.FrontSide,
@@ -4769,6 +4804,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._ensureAliveTexture(envId, entry);
     this._ensureSkyTexture(envId, entry);
     if (this._panoMat?.uniforms?.uRainAmt) this._panoMat.uniforms.uRainAmt.value = Number(entry?.rainAmt) || 0;
+    if (this._panoMat?.uniforms?.uSnowAmt) this._panoMat.uniforms.uSnowAmt.value = Number(entry?.snowAmt) || 0;
     if (this._panoMat?.uniforms?.uOutsideInf) this._panoMat.uniforms.uOutsideInf.value = entry?.outsideInf ? 1.0 : 0.0;
     this._syncRoomMeshes(envId, entry);
     this._syncRoomProps(envId, entry);

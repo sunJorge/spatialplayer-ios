@@ -898,6 +898,70 @@ export class RealRoomScannerController {
     this._capCtx = null;
     this._scanStartedMs = 0;
     this._savedRoomsCache = [];
+    this._liveDevicePose = null;
+    this._orientationCleanup = null;
+  }
+
+  async _startLiveDeviceOrientationTracking() {
+    this._stopLiveDeviceOrientationTracking();
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    try {
+      if (
+        typeof DeviceOrientationEvent !== 'undefined' &&
+        typeof DeviceOrientationEvent.requestPermission === 'function'
+      ) {
+        await DeviceOrientationEvent.requestPermission().catch(() => null);
+      }
+    } catch (_) {}
+
+    let yawOriginDeg = null;
+    const onOrient = (ev) => {
+      if (!ev || ev.alpha == null || ev.beta == null || ev.gamma == null) return;
+      const a = Number(ev.alpha) * DEG2RAD;
+      const b = Number(ev.beta) * DEG2RAD;
+      const g = Number(ev.gamma) * DEG2RAD;
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(g)) return;
+
+      // W3C Z-X'-Y'' intrinsic matrix: rear camera looks along -Z_dev in ENU (East, North, Up),
+      // completely free of 180-deg gimbal flips when phone is held upright near beta = 90 deg.
+      const cA = Math.cos(a), sA = Math.sin(a);
+      const cB = Math.cos(b), sB = Math.sin(b);
+      const cG = Math.cos(g), sG = Math.sin(g);
+      const fwdEast = -(cA * sG + sA * sB * cG);
+      const fwdNorth = -(sA * sG - cA * sB * cG);
+      const fwdUp = -(cB * cG);
+      const horizLen = Math.hypot(fwdEast, fwdNorth);
+      if (horizLen < 1e-3) return;
+
+      const rawYawDeg = Math.atan2(-fwdEast, fwdNorth) * RAD2DEG;
+      if (yawOriginDeg === null) yawOriginDeg = rawYawDeg;
+      let relYawDeg = rawYawDeg - yawOriginDeg;
+      while (relYawDeg > 180) relYawDeg -= 360;
+      while (relYawDeg < -180) relYawDeg += 360;
+      const pitchDeg = Math.asin(clamp(fwdUp, -1, 1)) * RAD2DEG;
+
+      this._liveDevicePose = {
+        yawDeg: relYawDeg,
+        pitchDeg: clamp(pitchDeg, -75, 75),
+        rollDeg: 0,
+      };
+    };
+
+    window.addEventListener('deviceorientationabsolute', onOrient, true);
+    window.addEventListener('deviceorientation', onOrient, true);
+    this._orientationCleanup = () => {
+      try { window.removeEventListener('deviceorientationabsolute', onOrient, true); } catch (_) {}
+      try { window.removeEventListener('deviceorientation', onOrient, true); } catch (_) {}
+    };
+  }
+
+  _stopLiveDeviceOrientationTracking() {
+    if (this._orientationCleanup) {
+      const fn = this._orientationCleanup;
+      this._orientationCleanup = null;
+      fn();
+    }
+    this._liveDevicePose = null;
   }
 
   getCoveredSectorCount() {
@@ -1071,6 +1135,7 @@ export class RealRoomScannerController {
         this.lockMode = 'idle';
         throw new Error('当前环境不支持摄像头采集（请在真机 App 或 HTTPS 页面中开启相机权限）');
       }
+      await this._startLiveDeviceOrientationTracking();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
@@ -1144,7 +1209,12 @@ export class RealRoomScannerController {
           const ch = this._capCanvas.height;
           this._capCtx.drawImage(this._videoEl, 0, 0, cw, ch);
           const imgData = this._capCtx.getImageData(0, 0, cw, ch);
-          const pose = this.getPoseSnapshot() || {};
+          const rawPose = this.getPoseSnapshot() || {};
+          const rawFrozen =
+            Math.abs(Number(rawPose.yawDeg) || 0) < 1e-4 &&
+            Math.abs(Number(rawPose.pitchDeg) || 0) < 1e-4 &&
+            Math.abs(Number(rawPose.rollDeg) || 0) < 1e-4;
+          const pose = (rawFrozen && this._liveDevicePose) ? this._liveDevicePose : rawPose;
           this.ingestPoseFrame({
             rgba: new Uint8ClampedArray(imgData.data),
             width: cw,
@@ -1187,6 +1257,7 @@ export class RealRoomScannerController {
 
   async stopScan() {
     this.scanning = false;
+    this._stopLiveDeviceOrientationTracking();
     if (this._scanTimer) {
       clearInterval(this._scanTimer);
       this._scanTimer = null;

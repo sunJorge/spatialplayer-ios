@@ -2071,7 +2071,7 @@ function formatEnvSelectOptionText(entry) {
 }
 
 // Claude branch: photoreal manifest scenes first in the scene list (window select + VR panel), older ones after.
-const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_night_lake_deck', 'cl_home_cinema'];
+const PHOTOREAL_ENV_ORDER = ['cozy_pink_bedroom', 'seaside_villa_suite', 'cl_alpine_deck', 'cl_cloud_summit', 'cl_lake_lounge', 'cl_rain_reading_room', 'cl_night_lake_deck', 'cl_snow_cabin', 'cl_home_cinema'];
 function orderEnvCatalog(list) {
   const rank = (id) => { const i = PHOTOREAL_ENV_ORDER.indexOf(id); return i < 0 ? PHOTOREAL_ENV_ORDER.length : i; };
   return list.map((e, i) => ({ e, i })).sort((a, b) => (rank(a.e.id) - rank(b.e.id)) || (a.i - b.i)).map((x) => x.e);

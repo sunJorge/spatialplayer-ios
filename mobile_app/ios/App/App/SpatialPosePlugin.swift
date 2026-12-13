@@ -1291,9 +1291,12 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                 }
                 session.run(config, options: [.resetTracking, .removeExistingAnchors])
             } else {
+                self.stateLock.lock()
+                let enableHorizontalPlanes = self.roomScanOverrideActive
+                self.stateLock.unlock()
                 let config = ARWorldTrackingConfiguration()
                 config.worldAlignment = .gravity
-                config.planeDetection = []
+                config.planeDetection = enableHorizontalPlanes ? [.horizontal] : []
                 config.isLightEstimationEnabled = false
                 config.environmentTexturing = .none
                 config.frameSemantics = []
@@ -2017,12 +2020,118 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     }
 
     private let arScanCiContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var roomScanOverrideActive: Bool = false
+    private var preScanWasRunning: Bool = false
+    private var preScanMode: String = "idle"
+
+    private func buildRearWorldScanConfig(enablePlanes: Bool) -> ARWorldTrackingConfiguration {
+        let config = ARWorldTrackingConfiguration()
+        config.worldAlignment = .gravity
+        config.planeDetection = enablePlanes ? [.horizontal] : []
+        config.isLightEstimationEnabled = false
+        config.environmentTexturing = .none
+        config.frameSemantics = []
+        if #available(iOS 11.3, *) {
+            config.isAutoFocusEnabled = false
+        }
+        if #available(iOS 13.4, *) {
+            config.sceneReconstruction = []
+        }
+        let supportedFormats = ARWorldTrackingConfiguration.supportedVideoFormats
+        if let maxFps = supportedFormats.map({ $0.framesPerSecond }).max() {
+            let topFpsFormats = supportedFormats.filter { $0.framesPerSecond == maxFps }
+            if let bestFormat = topFpsFormats.min(by: {
+                ($0.imageResolution.width * $0.imageResolution.height) <
+                ($1.imageResolution.width * $1.imageResolution.height)
+            }) {
+                config.videoFormat = bestFormat
+            }
+        }
+        return config
+    }
+
+    public func beginArRoomScanSession(completion: @escaping (Bool, String) -> Void) {
+        guard ARWorldTrackingConfiguration.isSupported else {
+            completion(false, "arkit_unsupported")
+            return
+        }
+        let activateRearWorldScan = { [weak self] in
+            guard let self = self else {
+                completion(false, "deallocated")
+                return
+            }
+            self.stateLock.lock()
+            if !self.roomScanOverrideActive {
+                self.preScanWasRunning = self.running
+                self.preScanMode = self.activeMode
+                self.roomScanOverrideActive = true
+            }
+            let alreadyWorldAr = self.running && self.arSessionActive && self.activeMode == "world"
+            self.stateLock.unlock()
+
+            if alreadyWorldAr {
+                self.arQueue.async { [weak self] in
+                    guard let self = self, let session = self.arSession else { return }
+                    let cfg = self.buildRearWorldScanConfig(enablePlanes: true)
+                    session.run(cfg, options: [])
+                }
+            } else {
+                self.ensureNativeTracking(mode: "world")
+            }
+            completion(true, "arkit")
+        }
+
+        let authStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        switch authStatus {
+        case .authorized:
+            activateRearWorldScan()
+        case .notDetermined:
+            if SpatialGameLoopRunner.shared.isEvalActive {
+                completion(false, "eval_no_camera_prompt")
+                return
+            }
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                if granted {
+                    activateRearWorldScan()
+                } else {
+                    completion(false, "camera_permission_denied")
+                }
+            }
+        default:
+            completion(false, "camera_permission_denied")
+        }
+    }
+
+    public func endArRoomScanSession() {
+        stateLock.lock()
+        guard roomScanOverrideActive else {
+            stateLock.unlock()
+            return
+        }
+        roomScanOverrideActive = false
+        let wasRunning = preScanWasRunning
+        let prevMode = preScanMode
+        let stillWorldAr = running && arSessionActive && activeMode == "world"
+        stateLock.unlock()
+
+        if !wasRunning || prevMode == "idle" || prevMode == "manual" {
+            stopAllTracking()
+        } else if prevMode != "world" {
+            ensureNativeTracking(mode: prevMode)
+        } else if stillWorldAr {
+            arQueue.async { [weak self] in
+                guard let self = self, let session = self.arSession else { return }
+                let cfg = self.buildRearWorldScanConfig(enablePlanes: false)
+                session.run(cfg, options: [])
+            }
+        }
+    }
 
     /// Captures a lightweight pose-tagged camera frame + ARPlaneAnchor floorY from the live ARSession
     /// for 5-10s real-environment spherical room stitching (100% local device sandbox only).
     public func captureCurrentArScanFrame() -> [String: Any]? {
         stateLock.lock()
-        let active = running && arSessionActive
+        let active = running && arSessionActive && activeMode == "world"
         let uiOrientation = cachedInterfaceOrientation
         stateLock.unlock()
         guard active, let session = arSession, let frame = session.currentFrame else {
