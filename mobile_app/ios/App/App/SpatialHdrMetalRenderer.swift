@@ -1396,6 +1396,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var obliqueParams: SIMD4<Float>  // (absCosTheta, videoBgRemoved, 0, 0)
         var roomAmbientTint: SIMD4<Float>// (tintR, tintG, tintB, strength)
         var clipHarmonyParams: SIMD4<Float> // (exposureGain, shadowLift, satScale, strength)
+        var subjectWbGain: SIMD4<Float>  // (wbR, wbG, wbB, subjectRoomGain)
     }
 
     private struct RoomShellUniforms {
@@ -1575,6 +1576,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 obliqueParams;
         float4 roomAmbientTint;
         float4 clipHarmonyParams;
+        float4 subjectWbGain;
     };
 
     struct RoomShellVertex {
@@ -2609,6 +2611,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             rgb = mix(rgb, 0.5f * (rtA + rtB), fringeRgbAaW);
         }
         float3 linP3Edr = decodeToLinearDisplayP3Edr(rgb, isHlg, u.layerFlags.w, u.texSizePad.z, u.texSizePad.w, u.hdrTuning, u.roomAmbientTint, u.clipHarmonyParams);
+        {
+            float subjGain = (u.subjectWbGain.w > 0.001f) ? u.subjectWbGain.w : 1.0f;
+            float3 subjWb = (dot(u.subjectWbGain.xyz, u.subjectWbGain.xyz) > 0.01f) ? u.subjectWbGain.xyz : float3(1.0f);
+            linP3Edr *= (subjWb * subjGain);
+        }
         if (subjectRimFactor > 0.002f && packedRimStr > 0.005f) {
             float3 rimTint = mix(float3(1.0f, 0.98f, 0.94f), clamp(u.roomAmbientTint.xyz, float3(0.75f), float3(1.30f)), 0.65f);
             linP3Edr += linearRec709ToDisplayP3(rimTint) * (subjectRimFactor * packedRimStr);
@@ -4779,6 +4786,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2SmartBaseYOffsetM: Float? = nil
     private var v2SmartHarmonyTint: SIMD3<Float>? = nil
     private var v2SmartHarmonyParams: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+    private var v2SmartSubjectRoomGain: Float? = nil
+    private var v2SmartSubjectWbRgb: SIMD3<Float>? = nil
     private var v2FovDeg: Float = 92.0
     private var v2LockHalfScreen: Bool = false
     private var v2ImmersiveTheater: Bool = false
@@ -4837,6 +4846,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let curManifestEntry = snapManifest[curEnvSpec.canonicalId]
             ?? SpzCodec.bundledRoomEntry(curEnvSpec.canonicalId)
             ?? SpzCodec.defaultRoomManifestEntries()[curEnvSpec.canonicalId]
+        let curSubjWbGain = SpatialHdrMetalView.computeSubjectRoomWbGain(
+            envSpec: curEnvSpec,
+            spatialMeta: v2SpatialMeta,
+            isCutout: v2VideoBgRemoved,
+            manifestEntry: curManifestEntry,
+            overrideWb: v2SmartSubjectWbRgb,
+            overrideGain: v2SmartSubjectRoomGain
+        )
+        snap["subjectRoomGain"] = Double(curSubjWbGain.w)
+        snap["subjectWbRgb"] = [Double(curSubjWbGain.x), Double(curSubjWbGain.y), Double(curSubjWbGain.z)]
         let expectedMeshCount = curManifestEntry?.meshes.count ?? 0
         snap["meshesLoaded"] = (expectedMeshCount == 0) || (activeRoomMeshesEnvId == curEnvSpec.canonicalId && activeRoomMeshesAllLoaded)
         snap["activeMeshesCount"] = activeRoomMeshes.count
@@ -6771,6 +6790,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             v2SmartBaseYOffsetM = nil
             v2SmartHarmonyTint = nil
             v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+            v2SmartSubjectRoomGain = nil
+            v2SmartSubjectWbRgb = nil
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -6869,6 +6890,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             v2SmartBaseYOffsetM = nil
             v2SmartHarmonyTint = nil
             v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+            v2SmartSubjectRoomGain = nil
+            v2SmartSubjectWbRgb = nil
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -6913,6 +6936,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             v2SmartBaseYOffsetM = nil
             v2SmartHarmonyTint = nil
             v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+            v2SmartSubjectRoomGain = nil
+            v2SmartSubjectWbRgb = nil
             v2PlacementPitchDeg = 0.0
             v2PlacementYawDeg = 0.0
             v2PlacementRollDeg = 0.0
@@ -7106,23 +7131,45 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             v2WindowScale = clamped
             v2WindowScaleOverride = (windowScaleExplicit == false) ? nil : clamped
         }
+        if (environmentId != nil || videoBgRemoved != nil) && smartSceneMatch == nil {
+            v2SmartSubjectRoomGain = nil
+            v2SmartSubjectWbRgb = nil
+        }
         if let sm = smartSceneMatch {
             if let ph = SpatialHdrMetalView.numericFloat(sm["physicalHeightM"]), ph.isFinite && ph > 0.25 {
                 v2SmartPhysicalHeightM = min(max(ph, 0.45), 2.20)
-            } else {
+            } else if sm["physicalHeightM"] != nil {
                 v2SmartPhysicalHeightM = nil
             }
             if let sd = SpatialHdrMetalView.numericFloat(sm["smartDistM"]), sd.isFinite && sd > 0.60 {
                 v2SmartDistM = min(max(sd, 0.80), 2.40)
-            } else {
+            } else if sm["smartDistM"] != nil {
                 v2SmartDistM = nil
             }
             if let by = SpatialHdrMetalView.numericFloat(sm["baseYOffsetM"]), by.isFinite {
                 v2SmartBaseYOffsetM = min(max(by, -0.75), 0.35)
-            } else {
+            } else if sm["baseYOffsetM"] != nil {
                 v2SmartBaseYOffsetM = nil
             }
-            if let lh = sm["lightingHarmony"] as? [String: Any] {
+            let lhObj = sm["lightingHarmony"] as? [String: Any]
+            if let rawSubjG = SpatialHdrMetalView.numericFloat(sm["subjectRoomGain"] ?? lhObj?["subjectRoomGain"]),
+               rawSubjG.isFinite && rawSubjG > 0.01 {
+                v2SmartSubjectRoomGain = min(max(rawSubjG, 0.35), 1.25)
+            } else {
+                v2SmartSubjectRoomGain = nil
+            }
+            let rawWbArr = (sm["subjectWbRgb"] as? [NSNumber]) ?? (lhObj?["subjectWbRgb"] as? [NSNumber])
+            if let wbArr = rawWbArr, wbArr.count >= 3,
+               wbArr[0].floatValue.isFinite, wbArr[1].floatValue.isFinite, wbArr[2].floatValue.isFinite {
+                v2SmartSubjectWbRgb = SIMD3<Float>(
+                    min(max(wbArr[0].floatValue, 0.80), 1.25),
+                    min(max(wbArr[1].floatValue, 0.80), 1.25),
+                    min(max(wbArr[2].floatValue, 0.80), 1.25)
+                )
+            } else {
+                v2SmartSubjectWbRgb = nil
+            }
+            if let lh = lhObj {
                 if let arr = lh["tintRgb"] as? [NSNumber], arr.count >= 3 {
                     v2SmartHarmonyTint = SIMD3<Float>(
                         min(max(arr[0].floatValue, 0.84), 1.18),
@@ -7137,7 +7184,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let satS = min(max(floatParam(lh, "satScale", 1.0), 0.84), 1.15)
                 let strH = min(max(floatParam(lh, "strength", 0.0), 0.0), 1.0)
                 v2SmartHarmonyParams = SIMD4<Float>(expG, shL, satS, strH)
-            } else {
+            } else if sm["lightingHarmony"] != nil {
                 v2SmartHarmonyTint = nil
                 v2SmartHarmonyParams = SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
             }
@@ -8237,6 +8284,116 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let normTint = raw / mean
         let effStr: Float = isCutout ? 0.38 : 0.22
         return SIMD4<Float>(normTint.x, normTint.y, normTint.z, effStr)
+    }
+
+    private static func fallbackRoomLightingForEnv(
+        canonicalId: String
+    ) -> (meanLumaLin: Float, keyRgb: SIMD3<Float>, ambientRgb: SIMD3<Float>) {
+        switch canonicalId {
+        case "cozy_pink_bedroom":
+            return (0.4291, SIMD3<Float>(1.0100, 1.0151, 0.9749), SIMD3<Float>(1.2015, 0.9934, 0.8051))
+        case "seaside_villa_suite":
+            return (0.3840, SIMD3<Float>(0.9094, 1.0024, 1.0882), SIMD3<Float>(1.1728, 1.0050, 0.8222))
+        case "alpine_terrace":
+            return (0.2349, SIMD3<Float>(0.8103, 0.9797, 1.2099), SIMD3<Float>(0.8155, 1.0456, 1.1389))
+        case "sky_lounge":
+            return (0.2445, SIMD3<Float>(1.0277, 0.9864, 0.9860), SIMD3<Float>(0.8126, 0.9051, 1.2500))
+        case "cl_alpine_deck":
+            return (0.2772, SIMD3<Float>(0.8175, 0.9894, 1.1930), SIMD3<Float>(0.8670, 0.9587, 1.1743))
+        case "cl_home_cinema":
+            return (0.0316, SIMD3<Float>(1.2500, 0.9406, 0.8000), SIMD3<Float>(1.2500, 0.9129, 0.7800))
+        case "cl_lake_lounge":
+            return (0.3339, SIMD3<Float>(1.2500, 1.0069, 0.8000), SIMD3<Float>(1.2500, 0.9907, 0.7800))
+        case "cl_rain_reading_room":
+            return (0.2158, SIMD3<Float>(1.0149, 1.1030, 0.8821), SIMD3<Float>(1.2500, 1.0172, 0.7800))
+        case "cl_night_lake_deck":
+            return (0.0577, SIMD3<Float>(1.1258, 0.9343, 0.9398), SIMD3<Float>(1.1268, 0.9144, 0.9588))
+        case "cl_cloud_summit":
+            return (0.3027, SIMD3<Float>(1.1277, 1.0094, 0.8629), SIMD3<Float>(1.0553, 0.9611, 0.9836))
+        case "cl_snow_cabin":
+            return (0.1404, SIMD3<Float>(1.2500, 0.8858, 0.8000), SIMD3<Float>(1.2500, 0.8481, 0.7800))
+        default:
+            return (0.3200, SIMD3<Float>(1.0, 1.0, 1.0), SIMD3<Float>(1.0, 1.0, 1.0))
+        }
+    }
+
+    private static func computeSubjectRoomWbGain(
+        envSpec: SplatEnvSpec,
+        spatialMeta: [String: Any],
+        isCutout: Bool,
+        manifestEntry: RoomManifestEntry? = nil,
+        overrideWb: SIMD3<Float>? = nil,
+        overrideGain: Float? = nil
+    ) -> SIMD4<Float> {
+        guard envSpec.isRoomShellEnv && isCutout else {
+            return SIMD4<Float>(1.0, 1.0, 1.0, 1.0)
+        }
+        let fb = fallbackRoomLightingForEnv(canonicalId: envSpec.canonicalId)
+        let rawLuma = manifestEntry?.meanLumaLin ?? fb.meanLumaLin
+        let roomLuma = min(max(rawLuma > 0.0 ? rawLuma : 0.32, 0.06), 0.65)
+        let roomDarkness = min(max((0.20 - roomLuma) / 0.14, 0.0), 1.0)
+        let darkTarget = min(max(sqrtf(roomLuma / 0.25), 0.45), 1.0)
+        let computedGain = 1.0 - (1.0 - darkTarget) * roomDarkness
+
+        let rawAmb = manifestEntry?.ambientRgb ?? fb.ambientRgb
+        let roomAmb = SIMD3<Float>(
+            min(max(rawAmb.x, 0.72), 1.32),
+            min(max(rawAmb.y, 0.72), 1.32),
+            min(max(rawAmb.z, 0.72), 1.32)
+        )
+        let rawKeySrc = manifestEntry?.keyRgb ?? fb.keyRgb
+        let rawRoomKey = SIMD3<Float>(
+            min(max(rawKeySrc.x, 0.68), 1.42),
+            min(max(rawKeySrc.y, 0.68), 1.42),
+            min(max(rawKeySrc.z, 0.68), 1.42)
+        )
+        var clipTint = SIMD3<Float>(1.0, 1.0, 1.0)
+        if let sl = spatialMeta["scene_lighting"] as? [String: Any],
+           let arr = sl["tint_rgb"] as? [NSNumber], arr.count >= 3 {
+            clipTint = SIMD3<Float>(
+                min(max(arr[0].floatValue, 0.72), 1.32),
+                min(max(arr[1].floatValue, 0.72), 1.32),
+                min(max(arr[2].floatValue, 0.72), 1.32)
+            )
+        }
+        let adaptWb: Float = 0.36
+        let strength: Float = 0.72
+        let rawTint = SIMD3<Float>(
+            min(max(1.0 + (roomAmb.x / max(0.55, clipTint.x) - 1.0) * adaptWb, 0.88), 1.12),
+            min(max(1.0 + (roomAmb.y / max(0.55, clipTint.y) - 1.0) * adaptWb, 0.88), 1.12),
+            min(max(1.0 + (roomAmb.z / max(0.55, clipTint.z) - 1.0) * adaptWb, 0.88), 1.12)
+        )
+        let tintMean = max(0.5, (rawTint.x + rawTint.y + rawTint.z) / 3.0)
+        let tintRgb = rawTint / tintMean
+
+        let lumW: (SIMD3<Float>) -> Float = { c in 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+        let light = 0.55 * rawRoomKey + 0.45 * roomAmb
+        let lightY = max(0.3, lumW(light))
+        let clipY = max(0.3, lumW(clipTint))
+        let wbK: Float = 0.30 + 0.20 * roomDarkness
+        let rawX = powf((light.x / lightY) / max(0.3, clipTint.x / clipY), wbK) / max(0.5, 1.0 + (tintRgb.x - 1.0) * strength * 0.55)
+        let rawY = powf((light.y / lightY) / max(0.3, clipTint.y / clipY), wbK) / max(0.5, 1.0 + (tintRgb.y - 1.0) * strength * 0.55)
+        let rawZ = powf((light.z / lightY) / max(0.3, clipTint.z / clipY), wbK) / max(0.5, 1.0 + (tintRgb.z - 1.0) * strength * 0.55)
+
+        let lr = logf(max(1e-6, rawX))
+        let lg = logf(max(1e-6, rawY))
+        let lb = logf(max(1e-6, rawZ))
+        let warm = (lr - lb) * 0.5
+        let gm = (lg - (lr + lb) * 0.5) * 0.4
+        let shaped = SIMD3<Float>(
+            expf(warm - gm / 3.0),
+            expf((2.0 * gm) / 3.0),
+            expf(-warm - gm / 3.0)
+        )
+        let shapedY = max(0.3, lumW(shaped))
+        let computedWb = SIMD3<Float>(
+            min(max(shaped.x / shapedY, 0.85), 1.20),
+            min(max(shaped.y / shapedY, 0.85), 1.20),
+            min(max(shaped.z / shapedY, 0.85), 1.20)
+        )
+        let finalWb = overrideWb ?? computedWb
+        let finalGain = overrideGain ?? computedGain
+        return SIMD4<Float>(finalWb.x, finalWb.y, finalWb.z, finalGain)
     }
 
     private static func queryRoomPolygon2D(
@@ -9764,6 +9921,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let clipHarmonyParamsVec: SIMD4<Float> = envSpec.isRoomShellEnv
             ? v2SmartHarmonyParams
             : SIMD4<Float>(1.0, 0.0, 1.0, 0.0)
+        let subjectWbGainVec = SpatialHdrMetalView.computeSubjectRoomWbGain(
+            envSpec: envSpec,
+            spatialMeta: v2SpatialMeta,
+            isCutout: videoBgRemoved,
+            manifestEntry: activeManifestEntry,
+            overrideWb: v2SmartSubjectWbRgb,
+            overrideGain: v2SmartSubjectRoomGain
+        )
 
         // HDR Unified Room <-> Video Lighting, Dynamic Range & Color Harmony (Native Apple XDR EDR)
         let hdrActiveNow = isHdrActiveNow()
@@ -10021,7 +10186,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
                     roomAmbientTint: roomAmbientTintVec,
-                    clipHarmonyParams: clipHarmonyParamsVec
+                    clipHarmonyParams: clipHarmonyParamsVec,
+                    subjectWbGain: subjectWbGainVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -10055,7 +10221,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
                     roomAmbientTint: roomAmbientTintVec,
-                    clipHarmonyParams: clipHarmonyParamsVec
+                    clipHarmonyParams: clipHarmonyParamsVec,
+                    subjectWbGain: subjectWbGainVec
                 )
                 enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
                 enc.setDepthStencilState(dsWrite)
@@ -10116,7 +10283,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     extraFlags: extraFlagsVec,
                     obliqueParams: obliqueParamsVec,
                     roomAmbientTint: roomAmbientTintVec,
-                    clipHarmonyParams: clipHarmonyParamsVec
+                    clipHarmonyParams: clipHarmonyParamsVec,
+                    subjectWbGain: subjectWbGainVec
                 )
                 enc.setDepthBias(-1.0, slopeScale: -0.35, clamp: 0.0)
                 enc.setDepthStencilState(dsRead)

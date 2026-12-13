@@ -2887,6 +2887,8 @@ export class VisionWindowRenderer {
     const hSh = (inRealRoom && Number.isFinite(lh?.shadowLift)) ? lh.shadowLift : 0.0;
     const hSat = (inRealRoom && Number.isFinite(lh?.satScale)) ? lh.satScale : 1.0;
     const hStr = (inRealRoom && Number.isFinite(lh?.strength)) ? lh.strength : 0.0;
+    const hSubj = (inRealRoom && Number.isFinite(lh?.subjectRoomGain)) ? lh.subjectRoomGain : 1.0;
+    const hWb = (inRealRoom && Array.isArray(lh?.subjectWbRgb) && lh.subjectWbRgb.length >= 3) ? lh.subjectWbRgb : [1.0, 1.0, 1.0];
 
     const applyMat = (mat) => {
       const u = mat?.uniforms;
@@ -2910,6 +2912,16 @@ export class VisionWindowRenderer {
         u.uClipHarmonyParams = { value: new THREE.Vector4(hExp, hSh, hSat, hStr) };
       } else {
         u.uClipHarmonyParams.value.set(hExp, hSh, hSat, hStr);
+      }
+      if (!u.uSubjectRoomGain) {
+        u.uSubjectRoomGain = { value: hSubj };
+      } else {
+        u.uSubjectRoomGain.value = hSubj;
+      }
+      if (!u.uSubjectWbRgb) {
+        u.uSubjectWbRgb = { value: new THREE.Vector3(hWb[0], hWb[1], hWb[2]) };
+      } else {
+        u.uSubjectWbRgb.value.set(hWb[0], hWb[1], hWb[2]);
       }
     };
     const mats = this.ldiMesh.materials;

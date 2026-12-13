@@ -3796,6 +3796,23 @@ function buildNativeV2ViewConfigPayload() {
         hdrActive: effectiveHdr,
       })
     : null;
+  const fallbackLightMatch = (!smartMatch && roomMeta)
+    ? computeSmartClipSceneMatch(null, roomMeta, {
+        videoBgRemoved: Boolean(state.videoBgRemoved),
+        hdrActive: effectiveHdr,
+      })
+    : null;
+  const activeLightHarmony = smartMatch?.lightingHarmony || fallbackLightMatch?.lightingHarmony || null;
+  const effSubjectRoomGain = Number.isFinite(activeLightHarmony?.subjectRoomGain)
+    ? activeLightHarmony.subjectRoomGain
+    : 1.0;
+  const effSubjectWbRgb = (Array.isArray(activeLightHarmony?.subjectWbRgb) && activeLightHarmony.subjectWbRgb.length >= 3)
+    ? [
+        Number.isFinite(Number(activeLightHarmony.subjectWbRgb[0])) ? Number(activeLightHarmony.subjectWbRgb[0]) : 1.0,
+        Number.isFinite(Number(activeLightHarmony.subjectWbRgb[1])) ? Number(activeLightHarmony.subjectWbRgb[1]) : 1.0,
+        Number.isFinite(Number(activeLightHarmony.subjectWbRgb[2])) ? Number(activeLightHarmony.subjectWbRgb[2]) : 1.0,
+      ]
+    : [1.0, 1.0, 1.0];
   const isIndoorArchRoom = Boolean(roomMeta?.isRealRoom && !roomMeta?.roomMetrics?.isOutdoor);
   const cooptOptics = resolveCooptOpticsDefaults(state.meta);
   const userCustomDist = Boolean(state.explicitCalibOverrides?.windowDistM)
@@ -3858,8 +3875,17 @@ function buildNativeV2ViewConfigPayload() {
       physicalHeightM: smartMatch.physicalHeightM,
       smartDistM: smartMatch.smartDistM,
       baseYOffsetM: smartMatch.baseYOffsetM,
+      subjectRoomGain: effSubjectRoomGain,
+      subjectWbRgb: effSubjectWbRgb,
       lightingHarmony: smartMatch.lightingHarmony,
-    } : null,
+    } : (activeLightHarmony ? {
+      subjectRoomGain: effSubjectRoomGain,
+      subjectWbRgb: effSubjectWbRgb,
+      lightingHarmony: activeLightHarmony,
+    } : {
+      subjectRoomGain: 1.0,
+      subjectWbRgb: [1.0, 1.0, 1.0],
+    }),
     fovDeg: calib.fovDeg,
     lockHalfScreen: Boolean(calib.lockHalfScreen),
     roomBox: roomMeta?.roomBox || null,

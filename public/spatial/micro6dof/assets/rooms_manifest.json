@@ -627,7 +627,7 @@
     {
       "id": "cl_alpine_deck",
       "version": "20261213-v2341",
-      "label": "雪山木平台（照片级）",
+      "label": "雪山木平台",
       "shortLabel": "雪山平台",
       "erp": "cl_alpine_deck_erp.jpg",
       "depth": "cl_alpine_deck_depth.png",
@@ -800,11 +800,12 @@
         "#60a5fa",
         "#e0f2fe",
         "#3f6212"
-      ]
+      ],
+      "enLabel": "Alpine deck"
     },
     {
       "id": "cl_home_cinema",
-      "label": "私人影院（照片级）",
+      "label": "私人影院",
       "shortLabel": "私人影院",
       "erp": "cl_home_cinema_erp.jpg",
       "depth": "cl_home_cinema_depth.png",
@@ -975,11 +976,12 @@
         "#d97706",
         "#3f2a1d",
         "#0c0a09"
-      ]
+      ],
+      "enLabel": "Private cinema"
     },
     {
       "id": "cl_lake_lounge",
-      "label": "湖景客厅（照片级）",
+      "label": "湖景客厅",
       "shortLabel": "湖景客厅",
       "erp": "cl_lake_lounge_erp.jpg",
       "depth": "cl_lake_lounge_depth.png",
@@ -1155,11 +1157,12 @@
         "#fbbf24",
         "#fef3c7",
         "#0f766e"
-      ]
+      ],
+      "enLabel": "Lake lounge"
     },
     {
       "id": "cl_rain_reading_room",
-      "label": "雨天阅读室（照片级）",
+      "label": "雨天阅读室",
       "shortLabel": "雨天阅读室",
       "erp": "cl_rain_reading_room_erp.jpg",
       "depth": "cl_rain_reading_room_depth.png",
@@ -1362,7 +1365,7 @@
     {
       "id": "cl_night_lake_deck",
       "version": "20261213-v2341",
-      "label": "月夜湖畔（照片级）",
+      "label": "月夜湖畔",
       "shortLabel": "月夜湖畔",
       "erp": "cl_night_lake_deck_erp.jpg",
       "depth": "cl_night_lake_deck_depth.png",
@@ -1519,7 +1522,7 @@
     },
     {
       "id": "cl_cloud_summit",
-      "label": "云海日出（照片级）",
+      "label": "云海日出",
       "shortLabel": "云海日出",
       "erp": "cl_cloud_summit_erp.jpg",
       "depth": "cl_cloud_summit_depth.png",
@@ -1675,7 +1678,7 @@
     },
     {
       "id": "cl_snow_cabin",
-      "label": "雪夜木屋（照片级）",
+      "label": "雪夜木屋",
       "shortLabel": "雪夜木屋",
       "erp": "cl_snow_cabin_erp.jpg",
       "depth": "cl_snow_cabin_depth.png",

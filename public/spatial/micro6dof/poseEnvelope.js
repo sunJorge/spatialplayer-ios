@@ -1137,6 +1137,38 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     ? clampNum(1.0 + (roomSat - clipSat) * (videoBgRemoved ? 0.22 : 0.14), 0.90, 1.08)
     : 1.0;
   const strength = isRealRoom ? (videoBgRemoved ? 0.72 : 0.45) : 0.14;
+  // Claude branch (agy round-16 request): in dark rooms a background-removed person dims toward the room's light level
+  // (square-root law keeps them readable, as if lit by the room's lamps). Daylight rooms (meanLumaLin >= 0.2) and window
+  // mode (a screen should stay bright) keep 1.0. Applied in full by the video shaders (`uSubjectRoomGain`).
+  const roomDarkness = clampNum((0.20 - roomLuma) / 0.14, 0.0, 1.0);
+  const darkTarget = clampNum(Math.sqrt(roomLuma / 0.25), 0.45, 1.0);
+  const subjectRoomGain = (isRealRoom && videoBgRemoved) ? 1.0 - (1.0 - darkTarget) * roomDarkness : 1.0;
+  // Claude branch (agy round-17 request): white balance of a background-removed person toward the room's light colour
+  // (55% key + 45% ambient, relative to the clip's own cast): half-way in dark rooms where that light defines the look
+  // (firelight, lamps, cinema glow), 30% in bright rooms. Luminance-preserving (exposure stays with exposureGain /
+  // subjectRoomGain) and divided by the tint the generic harmony already applies, so the person ends up exactly that far
+  // toward the room light. Applied in linear light by the video shaders (`uSubjectWbRgb`).
+  let subjectWbRgb = [1.0, 1.0, 1.0];
+  if (isRealRoom && videoBgRemoved) {
+    const lumW = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    const light = [0, 1, 2].map((i) => 0.55 * rawRoomKeyRgb[i] + 0.45 * roomAmb[i]);
+    const lightY = Math.max(0.3, lumW(light));
+    const clipY = Math.max(0.3, lumW(clipTint));
+    const wbK = 0.30 + 0.20 * roomDarkness;
+    const raw = [0, 1, 2].map((i) => {
+      const target = Math.pow((light[i] / lightY) / Math.max(0.3, clipTint[i] / clipY), wbK);
+      const already = 1.0 + (tintRgb[i] - 1.0) * strength * 0.55;
+      return target / Math.max(0.5, already);
+    });
+    // keep the warm-cool (r vs b) part of the shift and damp the green-magenta part to 40%: skin reads a green cast as
+    // unwell long before it reads a warm or cool one
+    const lr = Math.log(raw[0]), lg = Math.log(raw[1]), lb = Math.log(raw[2]);
+    const warm = (lr - lb) * 0.5;
+    const gm = (lg - (lr + lb) * 0.5) * 0.4;
+    const shaped = [Math.exp(warm - gm / 3), Math.exp((2 * gm) / 3), Math.exp(-warm - gm / 3)];
+    const shapedY = Math.max(0.3, lumW(shaped));
+    subjectWbRgb = shaped.map((v) => Number(clampNum(v / shapedY, 0.85, 1.2).toFixed(4)));
+  }
 
   return {
     framingKind,
@@ -1162,6 +1194,8 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
       shadowLift: Number(shadowLift.toFixed(4)),
       satScale: Number(satScale.toFixed(4)),
       strength: Number(strength.toFixed(3)),
+      subjectRoomGain: Number(subjectRoomGain.toFixed(4)),
+      subjectWbRgb,
     },
   };
 }

@@ -18,6 +18,7 @@
  */
 
 import { registerLocalScannedRooms, removeLocalScannedRoom } from './visionSpatialEnv.js';
+import { refineScanFramesForStitch } from './roomScanAlign.js';
 
 export const ROOM_SCAN_SECTOR_COUNT = 12;
 export const ROOM_SCAN_MIN_SECTORS = 4;
@@ -1178,8 +1179,11 @@ export class RealRoomScannerController {
       await vid.play().catch(() => {});
       this._videoEl = vid;
       const capC = document.createElement('canvas');
-      capC.width = 256;
-      capC.height = 192;
+      // Mainstream device tiers capture 512x384 (twice the angular detail of the stitched room); low-power tiers
+      // (deviceTier isMobilePerf) keep 256x192.
+      const hiResScan = !this.isLowPowerDevice();
+      capC.width = hiResScan ? 512 : 256;
+      capC.height = hiResScan ? 384 : 192;
       this._capCanvas = capC;
       this._capCtx = capC.getContext('2d', { willReadFrequently: true });
     }
@@ -1289,6 +1293,7 @@ export class RealRoomScannerController {
     erpWidth = null,
     erpHeight = null,
     activate = true,
+    hfovTrusted = false,
   } = {}) {
     const sourceFrames = Array.isArray(frames) && frames.length > 0
       ? frames
@@ -1298,11 +1303,27 @@ export class RealRoomScannerController {
     }
 
     const lowPower = Boolean(this.isLowPowerDevice());
-    const targetErpW = erpWidth || (lowPower ? 1024 : 1536);
+    // ERP width follows the frames' angular detail (256-px frames -> 1536, 512-px frames -> 2048 on mainstream
+    // tiers); low-power tiers keep 1024.
+    const f0 = sourceFrames[0] || {};
+    const framePxPerDeg = (Number(f0.width) || 256) / clamp(Number(f0.hfovDeg) || 68, 35, 115);
+    const autoErpW = Math.round((360 * framePxPerDeg) / 256) * 256;
+    const targetErpW = erpWidth || (lowPower ? 1024 : clamp(autoErpW, 1536, 2048));
     const targetErpH = erpHeight || Math.round(targetErpW * 0.5);
 
+    // 0. Image-based rotation / field-of-view / exposure refinement of the sweep (roomScanAlign.js, Claude branch):
+    //    removes the doubled edges from timer-sampled poses and the assumed 68-degree hfov on the web path, and the
+    //    exposure bands when AE could not be locked. Keeps the sensor poses when the overlaps are too weak to trust.
+    let stitchFrames = sourceFrames;
+    let scanAlign = null;
+    try {
+      const refined = refineScanFramesForStitch(sourceFrames, { hfovTrusted: Boolean(hfovTrusted) });
+      scanAlign = { used: refined.ok, reason: refined.report.reason || null, hfovDeg: refined.report.hfovOut, ms: refined.report.ms };
+      if (refined.ok) stitchFrames = refined.frames;
+    } catch (_) {}
+
     // 1. Pose-assisted spherical ERP stitch + raised-cosine feather blend + zenith/nadir completion
-    const stitched = stitchPoseFramesToErp(sourceFrames, {
+    const stitched = stitchPoseFramesToErp(stitchFrames, {
       erpWidth: targetErpW,
       erpHeight: targetErpH,
     });
@@ -1420,14 +1441,17 @@ export class RealRoomScannerController {
       depthHeight: depthPack.height,
       thumbDataUrl: record.thumbDataUrl,
       localSandboxOnly: true,
+      scanAlign,
     };
   }
 
   async finishAndSaveScan(opts = {}) {
     const frames = this.sectorFrames.filter(Boolean);
     const list = frames.length >= ROOM_SCAN_MIN_SECTORS ? frames : [...this.capturedFrames];
+    // Native ARKit frames carry hfov from the camera intrinsics; the web path assumes 68 deg (estimated from the loop).
+    const hfovTrusted = String(this.lockMode || '').startsWith('native');
     await this.stopScan();
-    return this.buildAndSaveRoomFromFrames(list, opts);
+    return this.buildAndSaveRoomFromFrames(list, { hfovTrusted, ...opts });
   }
 
   async renameRoom(roomId, newLabel) {

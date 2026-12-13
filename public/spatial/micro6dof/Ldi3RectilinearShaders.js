@@ -621,6 +621,8 @@ uniform vec3 uRoomAmbientTint;  // Room chromaticity tint [1,1,1] for spatial vi
 uniform float uRoomAmbientStrength; // 0.0 capture/dark, 0.06 framed real room, 0.14 bg-removed real room
 uniform vec3 uClipHarmonyTint;  // Per-(clip+scene) smart white-balance harmony tint
 uniform vec4 uClipHarmonyParams; // (exposureGain, shadowLift, satScale, strength)
+uniform float uSubjectRoomGain; // Claude branch: dark-room gain for a background-removed person (1 = off)
+uniform vec3 uSubjectWbRgb; // Claude branch: white balance toward the room light for that person ((1,1,1) = off)
 uniform int uVideoBgRemoved;    // 1 = VR background-removed mode -> DCT noise-floor crush & inward RGB decontam
 uniform float uBustBottomFade;  // 1.0 = soft bottom-crop dissolve for bust/closeup bg-removed clips (0.0 for full_body)
 uniform vec3 uSubjectRimDir;    // (dir2Dx, dir2Dy, strength) directional room+subject silhouette rim light
@@ -975,6 +977,16 @@ void main() {
 #endif
   rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength, uMobileFastAA);
   rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams, uMobileFastAA);
+  {
+    // Claude branch: dark-room dimming + room-light white balance of a background-removed person, in linear light
+    // (0 / unset uniforms -> skipped)
+    vec3 subjMul = vec3(uSubjectRoomGain > 0.001 ? uSubjectRoomGain : 1.0)
+      * (dot(uSubjectWbRgb, uSubjectWbRgb) > 0.01 ? uSubjectWbRgb : vec3(1.0));
+    if (any(greaterThan(abs(subjMul - vec3(1.0)), vec3(0.001)))) {
+      vec3 linS = sign(rgb) * ldi3FastSrgbToLinMag(abs(rgb), uMobileFastAA) * subjMul;
+      rgb = sign(linS) * ldi3FastLinToSrgbMag(abs(linS), uMobileFastAA);
+    }
+  }
   if (uVideoBgRemoved == 1 && subjectRimFactor > 0.002 && uSubjectRimDir.z > 0.005) {
     float baseLumRim = clamp(dot(max(rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.12, 1.0);
     rgb += uSubjectRimColor * (subjectRimFactor * uSubjectRimDir.z * (0.26 + 0.64 * baseLumRim) * bustBotAlpha);
@@ -1072,6 +1084,8 @@ uniform vec3 uRoomAmbientTint;
 uniform float uRoomAmbientStrength;
 uniform vec3 uClipHarmonyTint;
 uniform vec4 uClipHarmonyParams;
+uniform float uSubjectRoomGain;
+uniform vec3 uSubjectWbRgb;
 uniform int uVideoBgRemoved;
 
 in vec2 vUv;
@@ -1207,6 +1221,16 @@ void main() {
 #endif
   rgb = ldi3ApplyRoomAmbientTint(rgb, uRoomAmbientTint, uRoomAmbientStrength, uMobileFastAA);
   rgb = ldi3ApplyClipSceneHarmony(rgb, uClipHarmonyTint, uClipHarmonyParams, uMobileFastAA);
+  {
+    // Claude branch: dark-room dimming + room-light white balance of a background-removed person, in linear light
+    // (0 / unset uniforms -> skipped)
+    vec3 subjMul = vec3(uSubjectRoomGain > 0.001 ? uSubjectRoomGain : 1.0)
+      * (dot(uSubjectWbRgb, uSubjectWbRgb) > 0.01 ? uSubjectWbRgb : vec3(1.0));
+    if (any(greaterThan(abs(subjMul - vec3(1.0)), vec3(0.001)))) {
+      vec3 linS = sign(rgb) * ldi3FastSrgbToLinMag(abs(rgb), uMobileFastAA) * subjMul;
+      rgb = sign(linS) * ldi3FastLinToSrgbMag(abs(linS), uMobileFastAA);
+    }
+  }
   if (uEdgeSkirt == 1) {
     float outD = max(max(-vUv.x, vUv.x - 1.0), max(-vUv.y, vUv.y - 1.0));
     if (outD > 0.0) {

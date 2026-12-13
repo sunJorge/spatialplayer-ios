@@ -1147,7 +1147,24 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let windowScale = call.getFloat("windowScale")
         let windowDistExplicit = call.getBool("windowDistExplicit")
         let windowScaleExplicit = call.getBool("windowScaleExplicit")
-        let smartSceneMatch = call.getObject("smartSceneMatch")
+        var smartSceneMatch = call.getObject("smartSceneMatch")
+        if let topSubjGain = call.getFloat("subjectRoomGain"), topSubjGain.isFinite {
+            var merged = smartSceneMatch ?? [:]
+            if merged["subjectRoomGain"] == nil {
+                merged["subjectRoomGain"] = NSNumber(value: topSubjGain)
+            }
+            smartSceneMatch = merged
+        }
+        if let topSubjWb = call.getArray("subjectWbRgb") {
+            let wbNums = topSubjWb.compactMap { $0 as? NSNumber }
+            if wbNums.count >= 3 {
+                var merged = smartSceneMatch ?? [:]
+                if merged["subjectWbRgb"] == nil {
+                    merged["subjectWbRgb"] = Array(wbNums.prefix(3))
+                }
+                smartSceneMatch = merged
+            }
+        }
         let fovDeg = call.getFloat("fovDeg")
         let lockHalfScreen = call.getBool("lockHalfScreen")
         let immersiveTheater = call.getBool("immersiveTheater")

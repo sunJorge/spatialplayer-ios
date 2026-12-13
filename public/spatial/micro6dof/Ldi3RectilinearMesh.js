@@ -250,6 +250,8 @@ export class Ldi3RectilinearMesh extends THREE.Object3D {
       uRoomAmbientStrength: { value: 0.0 },
       uClipHarmonyTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
       uClipHarmonyParams: { value: new THREE.Vector4(1.0, 0.0, 1.0, 0.0) },
+      uSubjectRoomGain: { value: 1.0 },
+      uSubjectWbRgb: { value: new THREE.Vector3(1, 1, 1) },
       uVideoBgRemoved: { value: 0 },
       uBustBottomFade: { value: 0.0 },
       uSubjectRimDir: { value: new THREE.Vector3(0.0, 1.0, 0.0) },

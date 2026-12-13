@@ -2201,8 +2201,10 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         }
         let srcExtent = orientedCi.extent
         guard srcExtent.width >= 16 && srcExtent.height >= 16 else { return nil }
-        let targetW: CGFloat = isPortrait ? 192.0 : 256.0
-        let targetH: CGFloat = isPortrait ? 256.0 : 192.0
+        // Claude branch 12-13: 512x384 scan frames (was 256x192) - twice the angular detail in the stitched room
+        // (synthetic bench SSIM 0.784 -> 0.825); roomScanner.js sizes the panorama from the frame width (up to 2048).
+        let targetW: CGFloat = isPortrait ? 384.0 : 512.0
+        let targetH: CGFloat = isPortrait ? 512.0 : 384.0
         let zeroed = orientedCi.transformed(by: CGAffineTransform(translationX: -srcExtent.origin.x, y: -srcExtent.origin.y))
         let scaled = zeroed.transformed(by: CGAffineTransform(
             scaleX: targetW / srcExtent.width,
