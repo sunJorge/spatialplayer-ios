@@ -1432,6 +1432,27 @@ function buildRecessedBoxFrameGroup() {
   };
 }
 
+export function isNativeSpatialShellHost(win = typeof window !== 'undefined' ? window : null) {
+  if (!win) return false;
+  if (win.webkit?.messageHandlers?.bridge) return true;
+  const cap = win.Capacitor;
+  if (cap && typeof cap === 'object') {
+    const plat = typeof cap.getPlatform === 'function' ? String(cap.getPlatform() || '').toLowerCase() : '';
+    const isNativePlat = typeof cap.isNativePlatform === 'function'
+      ? Boolean(cap.isNativePlatform())
+      : (plat === 'ios' || plat === 'android');
+    if (isNativePlat && (plat === 'ios' || plat === 'android' || !plat)) {
+      if (cap.Plugins?.SpatialDisplay && typeof cap.Plugins.SpatialDisplay.configureNativePlayer === 'function') {
+        return true;
+      }
+    }
+  }
+  if (win.__QIYU_NATIVE__ && win.Capacitor?.Plugins?.SpatialDisplay && typeof win.Capacitor.Plugins.SpatialDisplay.configureNativePlayer === 'function') {
+    return true;
+  }
+  return false;
+}
+
 export class VisionWindowRenderer {
   constructor(canvas, opts = {}) {
     this.canvas = canvas;
@@ -1635,10 +1656,15 @@ export class VisionWindowRenderer {
 
     const uiMaxAniso = Math.min(8, this.renderer.capabilities?.getMaxAnisotropy?.() || 1);
     this._uiMaxAniso = uiMaxAniso;
+    const initialExternalGpuManaged = Boolean(
+      !this.captureMode &&
+      (opts.externalGpuManaged !== undefined ? opts.externalGpuManaged : isNativeSpatialShellHost())
+    );
     this.spatialEnv = new VisionSpatialEnvironment(this.rtGlow.texture, {
       onAssetLoaded: opts.onEnvAssetLoaded,
       remoteServerResolver: opts.remoteServerResolver,
       deferRoomAssetLoad: Boolean(opts.deferRoomAssetLoad),
+      externalGpuManaged: initialExternalGpuManaged,
       initialEnvId: opts.initialEnvId,
       autoLoadManifest: opts.autoLoadManifest,
       cacheStorage: opts.cacheStorage,
@@ -1646,6 +1672,9 @@ export class VisionWindowRenderer {
       maxAnisotropy: uiMaxAniso,
       resourceBudget: this.deviceTier?.resourceBudget || null,
     });
+    if (initialExternalGpuManaged && typeof this.spatialEnv.setExternalGpuManaged === 'function') {
+      this.spatialEnv.setExternalGpuManaged(true);
+    }
     this.worldScene.add(this.spatialEnv);
     this._lastAirWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [0, 0, 0] };
 
@@ -2546,10 +2575,10 @@ export class VisionWindowRenderer {
     const next = Boolean(active) && !this.captureMode;
     this._nativePlayerV2Active = next;
     this._nativeV2OverlayCleared = false;
-    const isRealNativeHost = typeof window !== 'undefined' && Boolean(
+    const isRealNativeHost = isNativeSpatialShellHost() || (typeof window !== 'undefined' && Boolean(
       window.webkit?.messageHandlers?.bridge ||
       (window.Capacitor && typeof window.Capacitor.getPlatform === 'function' && window.Capacitor.getPlatform() === 'ios')
-    );
+    ));
     if (this.spatialEnv && typeof this.spatialEnv.setExternalGpuManaged === 'function') {
       this.spatialEnv.setExternalGpuManaged(next && isRealNativeHost);
     }

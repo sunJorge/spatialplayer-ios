@@ -2026,6 +2026,25 @@ vrBoxUi.setServerModalState(
 
 try {
   const targetBootEnv = pendingInitialEnvParam || state.envId;
+  // Native iOS/Android/Qiyu shells render the 3D spatial environment on Native Metal/GLES — mark spatialEnv
+  // externalGpuManaged BEFORE setEnvironment(...) so WKWebView/WebView never fetches & decodes duplicate 4K rooms!
+  const isNativeGpuShellAtBoot = Boolean(
+    !captureMode &&
+    qs.get('nativePlayer') !== '0' &&
+    (
+      window.webkit?.messageHandlers?.bridge ||
+      (
+        window.Capacitor &&
+        typeof window.Capacitor.isNativePlatform === 'function' &&
+        window.Capacitor.isNativePlatform() &&
+        typeof window.Capacitor.Plugins?.SpatialDisplay?.configureNativePlayer === 'function'
+      ) ||
+      (
+        isQiyuNative &&
+        typeof window.Capacitor?.Plugins?.SpatialDisplay?.configureNativePlayer === 'function'
+      )
+    )
+  );
   const shouldDeferInitialRoomAssets = Boolean(
     !captureMode &&
     qs.get('simSmoke') !== '1' &&
@@ -2049,6 +2068,7 @@ try {
     vrCalibExplicit: { ...state.explicitCalibOverrides },
     initialEnvId: state.envId,
     deferRoomAssetLoad: shouldDeferInitialRoomAssets,
+    externalGpuManaged: isNativeGpuShellAtBoot,
     remoteServerResolver: () => ({
       serverBaseUrl: state.activeFetchBaseUrl || state.serverBaseUrl || '',
       token: !state.usingNativeProxy ? (state.serverToken || '') : '',
@@ -2061,6 +2081,9 @@ try {
   });
   if (renderer?.deviceTier) {
     document.body.classList.toggle('is-mobile-perf', Boolean(renderer.deviceTier.isMobilePerf));
+  }
+  if (isNativeGpuShellAtBoot && renderer?.spatialEnv && typeof renderer.spatialEnv.setExternalGpuManaged === 'function') {
+    renderer.spatialEnv.setExternalGpuManaged(true);
   }
   if (renderer?.spatialEnv && typeof renderer.spatialEnv.setOnCatalogUpdated === 'function') {
     renderer.spatialEnv.setOnCatalogUpdated((catalog) => {
@@ -3523,6 +3546,9 @@ async function probeNativeCapabilities() {
   }
   state.nativeCapabilities = caps;
   state.supportsNativeVrOverlay = Boolean(caps.supportsNativeVrOverlay === true);
+  if (!canUseNativePlayerV2() && renderer?.spatialEnv && typeof renderer.spatialEnv.setExternalGpuManaged === 'function') {
+    renderer.spatialEnv.setExternalGpuManaged(false);
+  }
   syncNativeV2VrOverlayClass();
   if (canUseNativePlayerV2() && !state._nativeV2ListenersRegistered && dispPlugin && typeof dispPlugin.addListener === 'function') {
     state._nativeV2ListenersRegistered = true;
@@ -7016,9 +7042,9 @@ function shouldUseMobile60fpsStream(clipMeta = state.meta) {
   if (renderer?.deviceTier?.preferMobileVideo) {
     return true;
   }
-  // Enforce software RAM-class decode budget (`maxDecodeLongSide`, e.g. 2560 on <6GB ios_standard):
-  // Apple AVPlayerItem.preferredMaximumResolution is HLS-only (no-op on progressive MP4s), so actually select
-  // the 2304x1296 mobile rendition when the 4K stream exceeds the tier's software decode ceiling!
+  // Enforce software RAM-class decode budget (`maxDecodeLongSide`, e.g. 2304 on legacy mobile_perf / android_legacy / qiyu_perf):
+  // iOS standard (iPhone 12/13/14) uses BoundedLocalVideoDecoder (3-frame ring) with full 3840 HDR capability,
+  // while low-end legacy Android devices still select the mobile rendition when 4K exceeds their decode ceiling.
   const effectiveTierId = state.nativeCapabilities?.deviceTier || renderer?.deviceTier?.id || '';
   const budget = (effectiveTierId ? getResourceBudgetForTier(effectiveTierId) : null)
     || renderer?.deviceTier?.resourceBudget

@@ -1604,7 +1604,7 @@ public final class SpatialGameLoopRunner {
                 manualOffset: { clear: true }
               });
               scanPs = st && st.poseState ? st.poseState : null;
-              if (scanPs && scanPs.panoLoaded === true && scanPs.activePanoKey === createdScanId && Number(scanPs.roomShellIdxCount) > 0) {
+              if (scanPs && scanPs.panoLoaded === true && scanPs.activePanoKey === createdScanId && scanPs.activeRoomHasDepthMesh === true && Number(scanPs.roomShellIdxCount) > 0) {
                 break;
               }
               await new Promise((r) => setTimeout(r, 120));

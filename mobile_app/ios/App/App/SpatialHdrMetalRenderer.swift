@@ -61,9 +61,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 maxMeshAlbedoSide: 1024,
                 maxMeshNormalSide: 1024,
                 maxMeshOrmSide: 512,
-                // Software RAM-class decode policy: 6GB+ flagships decode full 4K 10-bit HLG; <6GB devices cap
-                // VideoToolbox IOSurface decode resolution at 2560x1440 so total RAM stays safely below 450 MB!
-                maxDecodeLongSide: isFlagship ? 3840 : 2560,
+                // BoundedLocalVideoDecoder (3-frame ring) + CVMetalTextureCache maxAge=0 keep 4K 10-bit HLG safely
+                // within iPhone 12+ 4GB RAM budget, so ios_standard unlocks full 3840 HDR decode without downgrading!
+                maxDecodeLongSide: 3840,
                 // 4K 10-bit P010 = 24.9 MB/frame: cap VideoToolbox lookahead to ~4-5 frames (0.18s / 0.15s)
                 // instead of 2.5s (60 frames = 1.5 GB!) so hardware playback stays well under 550 MB total RAM!
                 forwardBufferSec: isFlagship ? 0.18 : 0.15,
@@ -2247,23 +2247,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? (1.0f - 0.040f * hlgToeHold + 0.055f * hlgHiPresence)
             : (1.02f + 0.16f * pow(clamp(yCont / (yCont + 0.45f), 0.0f, 1.0f), 0.85f));
         float softGloss = isHlgBt2020
-            ? 1.0f
+            ? (1.0f + 0.12f * smoothstep(0.24f, 0.95f, yCont))
             : (1.0f + 0.14f * smoothstep(0.45f, 1.00f, yCont));
 
         float yGraded = yCont * shadowFactor * transGain * softGloss;
 
         // 5. C1 rational photographic highlight shoulder into ambient-aware XDR peak (zero chalky white cliff!)
-        float knee = isHlgBt2020 ? min(peak * 0.54f, 0.86f) : min(peak * 0.52f, 0.85f);
+        float knee = isHlgBt2020 ? min(peak * 0.62f, 1.08f) : min(peak * 0.58f, 0.96f);
         float head = max(peak - knee, 0.15f);
         float yOut = yGraded <= knee
             ? yGraded
             : (knee + head * ((yGraded - knee) / ((yGraded - knee) + head)));
 
         // 6. Subtle Display-P3 midtone richness + gentle ACES/AgX highlight chromatic desaturation above shoulder knee
-        float midVibWindow = smoothstep(0.06f, 0.20f, yBase) * (1.0f - smoothstep(knee * 0.90f, peak * 0.90f, yOut));
-        float satBoost = 1.0f + 0.05f * midVibWindow;
+        float midVibWindow = smoothstep(0.06f, 0.20f, yBase) * (1.0f - smoothstep(knee * 0.92f, peak * 0.94f, yOut));
+        float satBoost = 1.0f + 0.08f * midVibWindow;
         float3 colP3 = max(float3(0.0f), float3(yBase) + (linP3 - float3(yBase)) * satBoost);
-        float hiDesat = smoothstep(knee, peak * 1.05f, yOut) * 0.28f;
+        float hiDesat = smoothstep(knee * 1.08f, peak * 1.12f, yOut) * 0.20f;
         colP3 = mix(colP3, float3(yBase), hiDesat);
         return colP3 * (yOut / yBase);
     }
@@ -2931,7 +2931,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 winCenterW = u.winCenterAndBounce.xyz;
         float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
         float expAdapt = (hdrActive > 0.5f)
-            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            ? (exposure * mix(0.92f, 1.08f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
         float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
 
@@ -3765,7 +3765,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         // HDR Unified Room <-> Video Exposure Adaptation, White-Balance Harmony, Video Bounce & XDR EDR Highlights
         float preDimLuma = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
         float expAdapt = (hdrActive > 0.5f)
-            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            ? (exposure * mix(0.92f, 1.08f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
         float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
         lin = lin * expAdapt * wbTint;
@@ -3979,7 +3979,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 winCenterW = u.winCenterAndBounce.xyz;
         float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
         float expAdapt = (hdrActive > 0.5f)
-            ? (exposure * mix(0.84f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            ? (exposure * mix(0.92f, 1.08f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
         float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
 
@@ -4021,8 +4021,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
             if (roomHdrPeak > 1.02f) {
                 float y = max(preDimLumaMesh, dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f)));
-                float hiT = smoothstep(0.58f, 1.0f, y);
-                lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
+                float midLift = isBakedGi ? (1.0f + min(roomHdrPeak - 1.0f, 0.85f) * 0.14f * smoothstep(0.18f, 0.62f, y)) : 1.0f;
+                float hiT = isBakedGi ? smoothstep(0.42f, 0.96f, y) : smoothstep(0.58f, 1.0f, y);
+                lin *= midLift * (1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * (isBakedGi ? 0.95f : 0.92f));
             } else if (isBakedGi) {
                 lin = softShoulderSdrRoom(lin);
             }
@@ -4120,13 +4121,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 specularIBL = envSpec * kS_env * envBrdf * specAO * 1.12f;
 
         if (isBakedGi) {
-            float3 bakedDiff = kD_env * albedo * mix(0.88f, 1.0f, ao);
+            // Preserve sunlit Cycles baked-GI brightness (avoid double-darkening by full kD_env * ao)
+            float3 bakedDiff = mix(albedo, kD_env * albedo, 0.45f) * mix(0.93f, 1.0f, ao);
             float preDimLuma = dot(max(bakedDiff, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
             float3 lin = (bakedDiff + specularIBL * 0.55f + directSpec) * expAdapt * wbTint + videoFill;
             if (roomHdrPeak > 1.02f) {
                 float y = max(preDimLuma, dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f)));
-                float hiT = smoothstep(0.58f, 1.0f, y);
-                lin *= 1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.92f;
+                float midLift = 1.0f + min(roomHdrPeak - 1.0f, 0.85f) * 0.14f * smoothstep(0.18f, 0.62f, y);
+                float hiT = smoothstep(0.42f, 0.96f, y);
+                lin *= midLift * (1.0f + (roomHdrPeak - 1.0f) * hiT * hiT * 0.95f);
             } else {
                 lin = softShoulderSdrRoom(lin);
             }
@@ -4418,6 +4421,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private struct RoomPanoCacheEntry {
         let tex: MTLTexture
         let rev: String
+        let erpFile: String
         let aliveTex: MTLTexture?
         let skyTex: MTLTexture?
         let skyBand: SIMD2<Float>
@@ -4429,6 +4433,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
     private var activePanoTex: MTLTexture?
     private var activePanoKey: String = ""
+    private var activePanoRev: String = ""
+    private var activePanoErpFile: String = ""
     private var loadingPanoKey: String = ""
     private var activeAliveTex: MTLTexture?
     private var activeSkyTex: MTLTexture?
@@ -6268,7 +6274,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let clearMainState = { [weak self] in
             guard let self = self else { return }
             self.activeRoomLoadSettledEnvId = ""
+            self.activePanoTex = nil
             self.activePanoKey = ""
+            self.activePanoRev = ""
+            self.activePanoErpFile = ""
             self.loadingPanoKey = ""
             self.activeAliveTex = nil
             self.activeSkyTex = nil
@@ -6456,16 +6465,27 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let capturedInitCamLocal = initCamLocal
         let capturedUsedRealCam = usedRealCamLocal
         let envSpecInit = resolveEnvSpec(envId)
-        let needPanoName: String? = envSpecInit.panoName
         let needPanoKey: String = envSpecInit.canonicalId
         let existingPanoKey = (activePanoTex != nil) ? activePanoKey : ""
+        let existingPanoRev = (activePanoTex != nil) ? activePanoRev : ""
+        let existingPanoErp = (activePanoTex != nil) ? activePanoErpFile : ""
         let remoteBasesSnap = currentRemoteAssetBaseUrls()
         let assetSession = getRoomAssetSession()
         roomAssetLock.lock()
-        let initManifestRev = parsedRoomManifest[needPanoKey]?.version.isEmpty == false
-            ? parsedRoomManifest[needPanoKey]!.version
+        let initEntry = parsedRoomManifest[needPanoKey]
+            ?? SpzCodec.bundledRoomEntry(needPanoKey)
+            ?? SpzCodec.defaultRoomManifestEntries()[needPanoKey]
+        let initManifestRev = (initEntry?.version.isEmpty == false)
+            ? initEntry!.version
             : activeRoomManifestRev
         roomAssetLock.unlock()
+        let initFull3dArch = initEntry?.full3dArch ?? false
+        let needPanoName: String? = initFull3dArch
+            ? (initEntry?.erpFile.isEmpty == false ? initEntry!.erpFile : nil)
+            : (initEntry?.erpFile.isEmpty == false ? initEntry!.erpFile : envSpecInit.panoName)
+        let existingPanoMatches = (needPanoKey == existingPanoKey)
+            && (initManifestRev.isEmpty || existingPanoRev == initManifestRev)
+            && (needPanoName == nil || existingPanoErp == needPanoName!)
 
         let maxSplatPts = resourceBudget.maxSplatPoints
         let uploadQueue = commandQueue
@@ -6499,14 +6519,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     )
 
                     var loadedPano: MTLTexture? = nil
-                    if let pName = needPanoName, needPanoKey != existingPanoKey {
+                    if let pName = needPanoName, !existingPanoMatches {
                         loadedPano = SpzCodec.loadPanoTextureSync(
                             device: dev,
                             resourceName: pName,
                             remoteBaseUrls: remoteBasesSnap,
                             session: assetSession,
                             cacheRev: initManifestRev,
-                            commandQueue: uploadQueue
+                            commandQueue: uploadQueue,
+                            allowStaleDiskFallback: !initFull3dArch
                         )
                     }
 
@@ -6551,9 +6572,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             buf1: idxBuf1,
                             initialCamLocal: capturedUsedRealCam ? capturedInitCamLocal : SIMD3<Float>(.nan, .nan, .nan)
                         )
-                        if needPanoName != nil, let pTex = finalLoadedPano {
+                        if let pName = needPanoName, let pTex = finalLoadedPano {
                             self.activePanoTex = pTex
                             self.activePanoKey = needPanoKey
+                            self.activePanoRev = initManifestRev
+                            self.activePanoErpFile = pName
                             self.loadingPanoKey = ""
                         }
                         self.ensurePanoTextureForEnv(envId)
@@ -6594,6 +6617,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomLoadGeneration &+= 1
             activePanoTex = nil
             activePanoKey = ""
+            activePanoRev = ""
+            activePanoErpFile = ""
             loadingPanoKey = ""
             activeAliveTex = nil
             activeSkyTex = nil
@@ -6902,15 +6927,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         v2BulletOrbitPhaseRad = 0.0
         frameDeltasMs.removeAll(keepingCapacity: true)
         droppedFrameCount = 0
-        applyLayerPixelFormat(hdrRequested: hdrOutputEnabled && isHlg)
+        applyLayerPixelFormat(hdrRequested: hdrOutputEnabled)
         ensurePanoTextureForEnv(v2EnvId)
 
         renderMode = .videoPortal
+        let hlgChanged = (self.isHlgStream != isHlg)
         self.isHlgStream = isHlg
         let clampedSec = (currentTimeSec.isFinite && currentTimeSec >= 0.0) ? currentTimeSec : 0.0
         let clampedVol = volume.isFinite ? min(max(volume, 0.0), 1.0) : 1.0
         let effectiveTime: Double
-        let needsReopen = (boundedDecoder == nil && player == nil && videoStagingTask == nil)
+        let needsReopen = (boundedDecoder == nil && player == nil && videoStagingTask == nil) || hlgChanged
         if !videoUrl.isEmpty && (videoUrl != currentVideoUrl || needsReopen) {
             setupPlayer(
                 urlString: videoUrl,
@@ -9884,10 +9910,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                        pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange)
         let isFullRange = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange ||
                            pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        let pbTransfer = CVBufferCopyAttachment(pb, kCVImageBufferTransferFunctionKey, nil)
+        let pbIsExplicitHlg = (pbTransfer != nil) && CFEqual(pbTransfer!, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
+        let pbIsExplicitSdr = (pbTransfer != nil) && (
+            CFEqual(pbTransfer!, kCVImageBufferTransferFunction_ITU_R_709_2) ||
+            CFEqual(pbTransfer!, kCVImageBufferTransferFunction_sRGB)
+        )
+        let effectiveIsHlg = (is10Bit && pbIsExplicitHlg) || (isHlgStream && !(pbIsExplicitSdr && !is10Bit))
         if !sceneMeterInitialized || gotNewFrame {
             sceneMeterFrameTick &+= 1
             if !sceneMeterInitialized || (sceneMeterFrameTick % 4 == 1) {
-                updateSceneLumaMeter(pb: pb, is10Bit: is10Bit, isFullRange: isFullRange)
+                updateSceneLumaMeter(pb: pb, is10Bit: is10Bit, isFullRange: isFullRange, effectiveIsHlg: effectiveIsHlg)
             }
         }
         let yFmt: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
@@ -10086,7 +10119,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let vrOverlaySnap = snapshotVrOverlayForFrame(headPos: headWorldMid, headQuat: headQuatFrame, allowOverlay: isSbs && (captures.isEmpty || captures.contains(where: { $0.0 })))
 
-        let hasPano = renderRoomBackdrop && (envSpec.panoName != nil) && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
+        let expectedPanoFile: String? = (activeManifestEntry?.full3dArch == true)
+            ? (activeManifestEntry?.erpFile.isEmpty == false ? activeManifestEntry?.erpFile : nil)
+            : (activeManifestEntry?.erpFile.isEmpty == false ? activeManifestEntry?.erpFile : envSpec.panoName)
+        let panoMatchesManifest = (expectedPanoFile != nil) && (activePanoErpFile.isEmpty || activePanoErpFile == expectedPanoFile)
+        let hasPano = renderRoomBackdrop && panoMatchesManifest && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPanoTex) : dummyPanoTex
         let use3dRoomShell = renderRoomBackdrop && envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
@@ -10324,7 +10361,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let frustumFeatherEff: Float = videoBgRemoved ? 0.0 : frustumFeather
             let portalFlags = SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, frustumFeatherEff, portalOpacity)
             let eyeLocalPacked = SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, physicalDepth ? 1.0 : 0.0)
-            let hlgFlag: Float = isHlgStream ? 1.0 : 0.0
+            let hlgFlag: Float = effectiveIsHlg ? 1.0 : 0.0
             let bit10Flag: Float = is10Bit ? 1.0 : 0.0
 
             // Pass 1: L1 Foreground Solid Core (alpha >= 0.965, depthWrite = true)
@@ -10631,7 +10668,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatRtDepthTex = device.makeTexture(descriptor: dDesc)
     }
 
-    private func ensurePanoTextureForEnv(_ envId: String, forceReload: Bool = false) {
+    private func ensurePanoTextureForEnv(_ envId: String, forceReload: Bool = false, manifestAlreadyFresh: Bool = false) {
         let rawLower = envId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isBuiltin = (SpzCodec.canonicalBuiltinEnvId(rawLower) != nil)
         roomAssetLock.lock()
@@ -10647,6 +10684,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         guard spec.isRoomShellEnv || pendingCustomLookup else {
             if activeRoomShellEnvId != spec.canonicalId {
                 activeRoomShellEnvId = spec.canonicalId
+                activePanoTex = nil
+                activePanoKey = ""
+                activePanoRev = ""
+                activePanoErpFile = ""
                 activeAliveTex = nil
                 activeSkyTex = nil
                 activeSkyBand = .zero
@@ -10668,6 +10709,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         guard let dev = device else { return }
 
         let targetKey = pendingCustomLookup ? rawLower : spec.canonicalId
+        roomAssetLock.lock()
+        let targetEntrySnap = parsedRoomManifest[targetKey]
+            ?? SpzCodec.bundledRoomEntry(targetKey)
+            ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
+        roomAssetLock.unlock()
+        let targetExpectedRev = (targetEntrySnap?.version.isEmpty == false) ? targetEntrySnap!.version : revSnap
+        let targetExpectedFull3d = targetEntrySnap?.full3dArch ?? false
+        let targetExpectedErp: String = targetExpectedFull3d
+            ? (targetEntrySnap?.erpFile ?? "")
+            : ((targetEntrySnap?.erpFile.isEmpty == false) ? targetEntrySnap!.erpFile : (spec.panoName ?? ""))
+
         let envChanged = (activeRoomShellEnvId != targetKey)
         if envChanged || roomShellVertBuf == nil || roomShellIdxBuf == nil || roomShellIdxCount == 0 {
             roomAssetLock.lock()
@@ -10715,8 +10767,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     ?? SpzCodec.defaultRoomManifestEntries()[targetKey]
                 let expectedMeshes = cachedEntry?.meshes ?? []
                 let expectedRev = (cachedEntry?.version.isEmpty == false) ? cachedEntry!.version : revSnap
+                let expectedFull3d = cachedEntry?.full3dArch ?? false
+                let expectedErp: String = expectedFull3d
+                    ? (cachedEntry?.erpFile ?? "")
+                    : ((cachedEntry?.erpFile.isEmpty == false) ? cachedEntry!.erpFile : (spec.panoName ?? ""))
                 let cachedPanoHit: RoomPanoCacheEntry? = {
-                    if let hit = roomPanoCache[targetKey], hit.rev == expectedRev || expectedRev.isEmpty {
+                    if !forceReload,
+                       let hit = roomPanoCache[targetKey],
+                       hit.rev == expectedRev,
+                       hit.erpFile == expectedErp,
+                       hit.full3dArch == expectedFull3d {
                         return hit
                     }
                     return nil
@@ -10727,7 +10787,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     let cacheKey = "\(targetKey)|\(mSpec.id)"
                     let normPath = mSpec.normal ?? ""
                     let ormPath = mSpec.orm ?? ""
-                    if let hit = roomMeshCache[cacheKey],
+                    if !forceReload,
+                       let hit = roomMeshCache[cacheKey],
                        hit.meshPath == mSpec.mesh &&
                        hit.texturePath == mSpec.texture &&
                        hit.normalPath == normPath &&
@@ -10751,6 +10812,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 if let cachedHit = cachedPanoHit {
                     activePanoTex = cachedHit.tex
                     activePanoKey = targetKey
+                    activePanoRev = cachedHit.rev
+                    activePanoErpFile = cachedHit.erpFile
                     activeAliveTex = cachedHit.aliveTex
                     activeSkyTex = cachedHit.skyTex
                     activeSkyBand = cachedHit.skyBand
@@ -10760,6 +10823,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     activeOutsideInf = cachedHit.outsideInf
                     activeFull3dArch = cachedHit.full3dArch
                 } else {
+                    // Immediately clear previous room's pano/vista/sky/alive textures so the old room can NEVER bleed through!
+                    activePanoTex = nil
+                    activePanoKey = ""
+                    activePanoRev = ""
+                    activePanoErpFile = ""
                     activeAliveTex = nil
                     activeSkyTex = nil
                     activeSkyBand = instantEntry?.skyBand ?? .zero
@@ -10779,10 +10847,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
-        if !forceReload && !pendingCustomLookup && activeRoomLoadSettledEnvId == targetKey {
+        let activePanoMatchesManifest = (activePanoKey == targetKey)
+            && (activePanoRev == targetExpectedRev)
+            && (activePanoErpFile == targetExpectedErp)
+        if !forceReload && !pendingCustomLookup && activeRoomLoadSettledEnvId == targetKey && (targetExpectedErp.isEmpty || activePanoMatchesManifest) {
             return
         }
-        if !forceReload && !pendingCustomLookup && activePanoKey == targetKey && activePanoTex != nil && activeRoomHasDepthMesh && activeRoomMeshesEnvId == targetKey {
+        if !forceReload && !pendingCustomLookup && activePanoMatchesManifest && activePanoTex != nil && activeRoomHasDepthMesh && activeRoomMeshesEnvId == targetKey {
             return
         }
         if !forceReload && loadingPanoKey == targetKey {
@@ -10815,6 +10886,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     uploadQueue: uploadQueue,
                     budget: budget,
                     forceReload: forceReload,
+                    manifestAlreadyFresh: manifestAlreadyFresh,
                     pendingCustomLookup: pendingCustomLookup,
                     remoteBases: remoteBases,
                     baseSig: baseSig,
@@ -10835,6 +10907,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         uploadQueue: MTLCommandQueue?,
         budget: SpatialResourceBudget,
         forceReload: Bool,
+        manifestAlreadyFresh: Bool = false,
         pendingCustomLookup: Bool,
         remoteBases: [String],
         baseSig: String,
@@ -10844,7 +10917,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             // 1. Stale-While-Revalidate manifest loading:
             //    - Cold start / normal room switch (!forceReload && !pendingCustomLookup): load local-only manifest
             //      in <2ms (ZERO network wait!) and trigger a throttled non-blocking background remote check.
-            //    - Explicit forceReload or unknown custom room lookup: fetch online-first synchronously.
+            //    - Explicit forceReload (unless manifestAlreadyFresh) or unknown custom room lookup: fetch online-first synchronously.
             self.roomAssetLock.lock()
             let manifestEmpty = self.parsedRoomManifest.isEmpty
             let baseChanged = (self.loadedManifestBaseSig != baseSig && !remoteBases.isEmpty)
@@ -10852,7 +10925,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             var manifestRev = self.activeRoomManifestRev
             self.roomAssetLock.unlock()
 
-            if forceReload || pendingCustomLookup {
+            if (forceReload && !manifestAlreadyFresh) || pendingCustomLookup {
                 let loaded = SpzCodec.loadRoomManifestSync(remoteBaseUrls: remoteBases, session: assetSession)
                 self.roomAssetLock.lock()
                 if !loaded.rooms.isEmpty {
@@ -10884,7 +10957,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     manifestRev = self.activeRoomManifestRev
                     self.roomAssetLock.unlock()
                 }
-                if !remoteBases.isEmpty && (manifestEmpty || baseChanged) {
+                if !manifestAlreadyFresh && !remoteBases.isEmpty && (manifestEmpty || baseChanged) {
                     self.scheduleBackgroundManifestRefresh(
                         remoteBases: remoteBases,
                         baseSig: baseSig,
@@ -10899,7 +10972,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let entry = cachedManifest[canonicalId]
                 ?? SpzCodec.bundledRoomEntry(canonicalId)
                 ?? SpzCodec.defaultRoomManifestEntries()[canonicalId]
-            let erpFile = entry?.erpFile.isEmpty == false ? entry!.erpFile : (resolvedSpec.panoName ?? "")
+            let full3dArch = entry?.full3dArch ?? false
+            // For full3dArch rooms, strictly honor the manifest's declared erp/vista filename — NEVER silently fall back to stale *_erp.jpg!
+            let erpFile: String = full3dArch
+                ? (entry?.erpFile ?? "")
+                : (entry?.erpFile.isEmpty == false ? entry!.erpFile : (resolvedSpec.panoName ?? ""))
             let depthFile = entry?.depthFile ?? resolvedSpec.depthName
             let aliveFile = entry?.aliveFile ?? ""
             let skyFile = entry?.skyFile ?? ""
@@ -10908,7 +10985,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let rainAmt = entry?.rainAmt ?? 0.0
             let snowAmt = entry?.snowAmt ?? 0.0
             let outsideInf = entry?.outsideInf ?? false
-            let full3dArch = entry?.full3dArch ?? false
             let dMinM = entry?.dMinM ?? resolvedSpec.dMinM
             let dMaxM = entry?.dMaxM ?? resolvedSpec.dMaxM
             let floorY = entry?.floorY ?? resolvedSpec.defaultFloorY
@@ -10917,12 +10993,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let meshSpecs = entry?.meshes ?? []
             let propSpecs = entry?.props ?? []
             let roomCacheRev = (entry?.version.isEmpty == false) ? entry!.version : manifestRev
+            let allowStaleDiskForRoom = !full3dArch
 
             self.roomAssetLock.lock()
             let asyncRbOverride = self.v2RoomBoxOverrides[canonicalId]
             let cachedPanoRec = (!forceReload) ? self.roomPanoCache[canonicalId] : nil
             self.roomAssetLock.unlock()
-            let reuseCachedPano = (cachedPanoRec != nil && (cachedPanoRec!.rev == roomCacheRev || roomCacheRev.isEmpty))
+            let reuseCachedPano = (cachedPanoRec != nil
+                && cachedPanoRec!.rev == roomCacheRev
+                && cachedPanoRec!.erpFile == erpFile
+                && cachedPanoRec!.full3dArch == full3dArch)
             let hasAnalyticalRoomBox = ((asyncRbOverride ?? entry?.roomBox) != nil)
 
             // 2. Concurrent prefetch of 4K ERP JPG + 8-bit Depth PNG + Living Alive PNG + Sky Plate JPG (up to 4-way parallel)
@@ -10959,7 +11039,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             defaultExt: job.defaultExt,
                             remoteBaseUrls: remoteBases,
                             session: assetSession,
-                            cacheRev: roomCacheRev
+                            cacheRev: roomCacheRev,
+                            allowStaleDiskFallback: allowStaleDiskForRoom
                         )
                         erpDepthAssets.set(job.key, data: data)
                     }
@@ -10973,6 +11054,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     guard self.roomLoadGeneration == myGen else { return }
                     self.activePanoTex = hit.tex
                     self.activePanoKey = canonicalId
+                    self.activePanoRev = hit.rev
+                    self.activePanoErpFile = hit.erpFile
                     self.activeAliveTex = hit.aliveTex
                     self.activeSkyTex = hit.skyTex
                     self.activeSkyBand = hit.skyBand
@@ -10999,7 +11082,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         defaultExt: "jpg",
                         remoteBaseUrls: remoteBases,
                         session: assetSession,
-                        cacheRev: roomCacheRev
+                        cacheRev: roomCacheRev,
+                        allowStaleDiskFallback: allowStaleDiskForRoom
                     )
                 var loadedAlive: MTLTexture? = nil
                 if hasAliveFile {
@@ -11011,7 +11095,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             defaultExt: "png",
                             remoteBaseUrls: remoteBases,
                             session: assetSession,
-                            cacheRev: roomCacheRev
+                            cacheRev: roomCacheRev,
+                            allowStaleDiskFallback: allowStaleDiskForRoom
                         )
                     if let aliveData = aliveDataOpt {
                         loadedAlive = SpzCodec.loadTextureFromDataSync(
@@ -11034,7 +11119,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             defaultExt: "jpg",
                             remoteBaseUrls: remoteBases,
                             session: assetSession,
-                            cacheRev: roomCacheRev
+                            cacheRev: roomCacheRev,
+                            allowStaleDiskFallback: allowStaleDiskForRoom
                         )
                     if let skyData = skyDataOpt {
                         loadedSky = SpzCodec.loadTextureFromDataSync(
@@ -11063,6 +11149,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         guard self.roomLoadGeneration == myGen else { return }
                         self.activePanoTex = loadedErp
                         self.activePanoKey = canonicalId
+                        self.activePanoRev = roomCacheRev
+                        self.activePanoErpFile = erpFile
                         self.activeAliveTex = finalAliveTex
                         self.activeSkyTex = finalSkyTex
                         self.activeSkyBand = skyBand
@@ -11079,6 +11167,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         self.roomPanoCache[canonicalId] = RoomPanoCacheEntry(
                             tex: loadedErp,
                             rev: roomCacheRev,
+                            erpFile: erpFile,
                             aliveTex: finalAliveTex,
                             skyTex: finalSkyTex,
                             skyBand: skyBand,
@@ -11097,6 +11186,32 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         }
                         self.roomAssetLock.unlock()
                     }
+                } else {
+                    DispatchQueue.main.async {
+                        guard self.roomLoadGeneration == myGen else { return }
+                        self.activePanoTex = nil
+                        self.activePanoKey = ""
+                        self.activePanoRev = ""
+                        self.activePanoErpFile = ""
+                        self.activeAliveTex = nil
+                        self.activeSkyTex = nil
+                        self.activeOutsideInf = false
+                        self.activeFull3dArch = full3dArch
+                        self.activeRoomShellEnvId = canonicalId
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    guard self.roomLoadGeneration == myGen else { return }
+                    self.activePanoTex = nil
+                    self.activePanoKey = ""
+                    self.activePanoRev = ""
+                    self.activePanoErpFile = ""
+                    self.activeAliveTex = nil
+                    self.activeSkyTex = nil
+                    self.activeOutsideInf = false
+                    self.activeFull3dArch = full3dArch
+                    self.activeRoomShellEnvId = canonicalId
                 }
             }
 
@@ -11224,7 +11339,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             defaultExt: job.defaultExt,
                             remoteBaseUrls: remoteBases,
                             session: assetSession,
-                            cacheRev: roomCacheRev
+                            cacheRev: roomCacheRev,
+                            allowStaleDiskFallback: allowStaleDiskForRoom
                         )
                         prefetchedData.set(job.key, data: data)
                     }
@@ -11243,7 +11359,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     defaultExt: defaultExt,
                     remoteBaseUrls: remoteBases,
                     session: assetSession,
-                    cacheRev: roomCacheRev
+                    cacheRev: roomCacheRev,
+                    allowStaleDiskFallback: allowStaleDiskForRoom
                 )
             }
 
@@ -11466,6 +11583,23 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 self.activeRoomManifestRev = remoteLoaded.rev
                 self.activeRoomManifestHash = remoteLoaded.contentHash
                 self.attemptedUnknownCustomRoomIds.removeAll()
+                // Evict stale RAM GPU pano & mesh caches whose rev/erpFile/full3dArch no longer match the updated manifest!
+                for (rk, cachedPano) in self.roomPanoCache {
+                    let nextEntry = remoteLoaded.rooms[rk]
+                    let nextRev = (nextEntry?.version.isEmpty == false) ? nextEntry!.version : remoteLoaded.rev
+                    let nextErp = nextEntry?.erpFile ?? ""
+                    let nextFull3d = nextEntry?.full3dArch ?? false
+                    if cachedPano.rev != nextRev || cachedPano.erpFile != nextErp || cachedPano.full3dArch != nextFull3d {
+                        self.roomPanoCache.removeValue(forKey: rk)
+                        self.roomPanoCacheOrder.removeAll(where: { $0 == rk })
+                    }
+                }
+                self.roomMeshCache = self.roomMeshCache.filter { (cacheKey, cachedMesh) in
+                    let rk = String(cacheKey.split(separator: "|", maxSplits: 1).first ?? "")
+                    guard !rk.isEmpty, let nextEntry = remoteLoaded.rooms[rk] else { return false }
+                    let nextRev = (nextEntry.version.isEmpty == false) ? nextEntry.version : remoteLoaded.rev
+                    return cachedMesh.cacheRev == nextRev
+                }
             }
             self.roomAssetLock.unlock()
 
@@ -11475,7 +11609,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     self.activeRoomLoadSettledEnvId = ""
                     let targetEnv = self.v2EnvId.isEmpty ? activeEnvId : self.v2EnvId
                     if !targetEnv.isEmpty {
-                        self.ensurePanoTextureForEnv(targetEnv, forceReload: false)
+                        let targetSpec = self.resolveEnvSpec(targetEnv)
+                        let targetCanon = targetSpec.canonicalId
+                        let nextEntry = remoteLoaded.rooms[targetCanon]
+                        let nextRev = (nextEntry?.version.isEmpty == false) ? nextEntry!.version : remoteLoaded.rev
+                        let nextErp = nextEntry?.erpFile ?? ""
+                        if self.activePanoKey == targetCanon && (self.activePanoRev != nextRev || self.activePanoErpFile != nextErp) {
+                            self.activePanoTex = nil
+                            self.activePanoKey = ""
+                            self.activePanoRev = ""
+                            self.activePanoErpFile = ""
+                            self.activeAliveTex = nil
+                            self.activeSkyTex = nil
+                        }
+                        self.ensurePanoTextureForEnv(targetEnv, forceReload: true, manifestAlreadyFresh: true)
                     }
                 }
             }
@@ -12275,7 +12422,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let envSpec = resolveEnvSpec(envStr)
         ensurePanoTextureForEnv(envStr)
-        let hasPano = (envSpec.panoName != nil) && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
+        let activeManifestEntry3d = currentManifestEntryForEnv(envSpec.canonicalId)
+        let expectedPanoFile3d: String? = (activeManifestEntry3d?.full3dArch == true)
+            ? (activeManifestEntry3d?.erpFile.isEmpty == false ? activeManifestEntry3d?.erpFile : nil)
+            : (activeManifestEntry3d?.erpFile.isEmpty == false ? activeManifestEntry3d?.erpFile : envSpec.panoName)
+        let panoMatchesManifest3d = (expectedPanoFile3d != nil) && (activePanoErpFile.isEmpty || activePanoErpFile == expectedPanoFile3d)
+        let hasPano = panoMatchesManifest3d && (activePanoKey == envSpec.canonicalId) && (activePanoTex != nil)
         let boundPanoTex = hasPano ? (activePanoTex ?? dummyPano) : dummyPano
         let use3dRoomShell = envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
@@ -12725,7 +12877,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     /// Universal ~15-microsecond 16x12 Y-plane luma percentile meter on the top-half RGB quadrants (L1 + L0).
     /// Measures linear p50 (midtone anchor) and p96 (specular highlight anchor) so soft/low-key clips automatically
     /// unlock crisp Super Retina XDR EDR highlights while bright clips stay cleanly balanced without clipping.
-    private func updateSceneLumaMeter(pb: CVPixelBuffer, is10Bit: Bool, isFullRange: Bool) {
+    private func updateSceneLumaMeter(pb: CVPixelBuffer, is10Bit: Bool, isFullRange: Bool, effectiveIsHlg: Bool? = nil) {
+        let meterIsHlg = effectiveIsHlg ?? isHlgStream
         let w = CVPixelBufferGetWidthOfPlane(pb, 0)
         let h = CVPixelBufferGetHeightOfPlane(pb, 0)
         guard w >= 32, h >= 32 else { return }
@@ -12787,7 +12940,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     continue
                 }
                 let linY: Float
-                if isHlgStream {
+                if meterIsHlg {
                     let e: Float = yNorm <= 0.5
                         ? (yNorm * yNorm) / 3.0
                         : (expf((yNorm - 0.55991073) / 0.17883277) + 0.28466892) / 12.0
@@ -12809,7 +12962,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let p96 = sceneLumaScratch[p96Idx]
 
         let clampedMid = min(max(p50, 0.02), 0.60)
-        let clampedHi = min(max(p96, 0.20), isHlgStream ? 1.80 : 1.20)
+        let clampedHi = min(max(p96, 0.20), meterIsHlg ? 1.80 : 1.20)
         let jumpFrac = abs(clampedHi - sceneHiSmooth) / max(sceneHiSmooth, 0.08)
         if !sceneMeterInitialized || jumpFrac > 0.35 {
             sceneHiSmooth = clampedHi
@@ -12829,7 +12982,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             yH: h,
             yBpr: bpr,
             is10Bit: is10Bit,
-            isFullRange: isFullRange
+            isFullRange: isFullRange,
+            meterIsHlg: meterIsHlg
         )
     }
 
@@ -12840,7 +12994,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         yH: Int,
         yBpr: Int,
         is10Bit: Bool,
-        isFullRange: Bool
+        isFullRange: Bool,
+        meterIsHlg: Bool = false
     ) {
         let fallbackLuma = min(max(sceneMidSmooth * 0.80 + sceneHiSmooth * 0.20, 0.06), 0.85)
         guard CVPixelBufferGetPlaneCount(pb) >= 2,
@@ -12912,7 +13067,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     let linR: Float
                     let linG: Float
                     let linB: Float
-                    if isHlgStream {
+                    if meterIsHlg {
                         let rp = min(max(yNorm + 1.47460 * cr, 0.0), 1.0)
                         let gp = min(max(yNorm - 0.164553 * cb - 0.571353 * cr, 0.0), 1.0)
                         let bp = min(max(yNorm + 1.88140 * cb, 0.0), 1.0)
@@ -13611,44 +13766,56 @@ private enum SpzCodec {
     ) -> SplatEnvSpec {
         let s = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let builtinId = canonicalBuiltinEnvId(s) {
+            let mEntry = manifest?[builtinId] ?? (useBundledFallback ? cachedBundledManifestInfo.rooms[builtinId] : nil)
+            let manifestPano: (String) -> String? = { defaultName in
+                if let me = mEntry {
+                    if me.full3dArch {
+                        return me.erpFile.isEmpty ? nil : me.erpFile
+                    }
+                    if !me.erpFile.isEmpty {
+                        return me.erpFile
+                    }
+                }
+                return defaultName
+            }
             switch builtinId {
             case "cozy_pink_bedroom":
                 return SplatEnvSpec(
                     canonicalId: "cozy_pink_bedroom",
                     envKind: 4,
-                    panoName: "cozy_pink_bedroom_erp.jpg",
-                    depthName: "cozy_pink_bedroom_depth.png",
-                    dMinM: 1.05,
-                    dMaxM: 32.0,
-                    uCenterOffset: 0.75,
-                    exposure: 0.98,
-                    defaultFloorY: -1.80,
+                    panoName: manifestPano("cozy_pink_bedroom_vista_v3.jpg"),
+                    depthName: mEntry?.depthFile ?? "cozy_pink_bedroom_depth.png",
+                    dMinM: mEntry?.dMinM ?? 1.05,
+                    dMaxM: mEntry?.dMaxM ?? 32.0,
+                    uCenterOffset: mEntry?.uCenterOffset ?? 0.75,
+                    exposure: mEntry?.exposure ?? 0.98,
+                    defaultFloorY: mEntry?.floorY ?? -1.80,
                     defaultDaylight: 1.0
                 )
             case "seaside_villa_suite":
                 return SplatEnvSpec(
                     canonicalId: "seaside_villa_suite",
                     envKind: 5,
-                    panoName: "seaside_villa_suite_erp.jpg",
-                    depthName: "seaside_villa_suite_depth.png",
-                    dMinM: 1.20,
-                    dMaxM: 32.0,
-                    uCenterOffset: 0.75,
-                    exposure: 1.0,
-                    defaultFloorY: -1.80,
+                    panoName: manifestPano("seaside_villa_suite_vista_v3.jpg"),
+                    depthName: mEntry?.depthFile ?? "seaside_villa_suite_depth.png",
+                    dMinM: mEntry?.dMinM ?? 1.20,
+                    dMaxM: mEntry?.dMaxM ?? 32.0,
+                    uCenterOffset: mEntry?.uCenterOffset ?? 0.75,
+                    exposure: mEntry?.exposure ?? 1.0,
+                    defaultFloorY: mEntry?.floorY ?? -1.80,
                     defaultDaylight: 1.0
                 )
             case "sky_lounge":
                 return SplatEnvSpec(
                     canonicalId: "sky_lounge",
                     envKind: 1,
-                    panoName: "sky_lounge_vista.jpg",
-                    depthName: "sky_lounge_depth.png",
-                    dMinM: 1.15,
-                    dMaxM: 48.0,
-                    uCenterOffset: 0.72,
-                    exposure: 0.96,
-                    defaultFloorY: -1.35,
+                    panoName: manifestPano("sky_lounge_vista.jpg"),
+                    depthName: mEntry?.depthFile ?? "sky_lounge_depth.png",
+                    dMinM: mEntry?.dMinM ?? 1.15,
+                    dMaxM: mEntry?.dMaxM ?? 48.0,
+                    uCenterOffset: mEntry?.uCenterOffset ?? 0.72,
+                    exposure: mEntry?.exposure ?? 0.96,
+                    defaultFloorY: mEntry?.floorY ?? -1.35,
                     defaultDaylight: 1.0
                 )
             case "vision_cinema":
@@ -14331,17 +14498,17 @@ private enum SpzCodec {
         return target
     }
 
-    private static func readCachedAssetData(fileUrl: URL, expectedRev: String) -> (exactHit: Data?, fallbackData: Data?) {
+    private static func readCachedAssetData(fileUrl: URL, expectedRev: String) -> (exactHit: Data?, fallbackData: Data?, storedRev: String) {
         guard let data = try? Data(contentsOf: fileUrl), !data.isEmpty else {
-            return (nil, nil)
+            return (nil, nil, "")
         }
         let revUrl = fileUrl.appendingPathExtension("rev")
         let storedRev = (try? String(contentsOf: revUrl, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let cleanExpected = sanitizeCacheRev(expectedRev)
         if !cleanExpected.isEmpty && storedRev == cleanExpected {
-            return (data, data)
+            return (data, data, storedRev)
         }
-        return (nil, data)
+        return (nil, data, storedRev)
     }
 
     private static func writeCachedAssetData(fileUrl: URL, data: Data, rev: String) {
@@ -14395,7 +14562,8 @@ private enum SpzCodec {
         defaultExt: String? = nil,
         remoteBaseUrls: [String],
         session: URLSession?,
-        cacheRev: String = ""
+        cacheRev: String = "",
+        allowStaleDiskFallback: Bool = true
     ) -> Data? {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -14412,12 +14580,14 @@ private enum SpzCodec {
 
         // 1. Check persistent disk cache (Library/Caches/SpatialRooms/<assetRelPath>) keyed by manifest rev / room version
         var staleDiskFallback: Data? = nil
+        var staleDiskStoredRev = ""
         if let dUrl = diskUrl {
             let cached = readCachedAssetData(fileUrl: dUrl, expectedRev: cacheRev)
             if let exact = cached.exactHit {
                 return exact
             }
             staleDiskFallback = cached.fallbackData
+            staleDiskStoredRev = cached.storedRev
         }
 
         // 2. Bundled same-revision fast path: zero network downloads for bundled rooms & PBR meshes at matching rev
@@ -14521,8 +14691,20 @@ private enum SpzCodec {
             }
         }
 
-        // 3. Offline / remote unreachable fallback: reuse previously cached disk asset first, then Bundle.main
-        if let diskData = staleDiskFallback, !diskData.isEmpty {
+        // 3. Offline / remote unreachable fallback:
+        //    - Prefer bundled app asset over an older stale disk-cached file when bundled rev >= disk rev (or when stale disk fallback is blocked for full3dArch).
+        //    - Block stale mismatched-rev disk cache completely when allowStaleDiskFallback == false (prevents old *_erp.jpg bleed in full3dArch rooms!).
+        let bundledInfoFallback = bundledRoomManifestInfo()
+        let bundledNewerOrEqualDisk = !bundledInfoFallback.rev.isEmpty
+            && compareManifestRev(bundledInfoFallback.rev, staleDiskStoredRev) >= 0
+        if !isAbsoluteHttp,
+           (!allowStaleDiskFallback || staleDiskFallback == nil || bundledNewerOrEqualDisk),
+           let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt),
+           let data = try? Data(contentsOf: localUrl),
+           !data.isEmpty {
+            return data
+        }
+        if allowStaleDiskFallback, let diskData = staleDiskFallback, !diskData.isEmpty {
             return diskData
         }
         if !isAbsoluteHttp,
@@ -14901,7 +15083,16 @@ private enum SpzCodec {
             let defaultUOffset: Float = isCustomRoom ? 0.50 : norm.uCenterOffset
             let defaultExposure: Float = isCustomRoom ? 1.0 : norm.exposure
 
-            let erpFile = manifestString(rd, ["erp", "erpFile", "pano", "panoFile", "erpUrl", "image"]) ?? defaultErp
+            let full3dArch = manifestBool(rd, ["full3dArch", "full_3d_arch", "skyBackdropOnly"]) ?? false
+            let hasExplicitErpKey = rd["erp"] != nil || rd["erpFile"] != nil || rd["vista"] != nil || rd["vistaFile"] != nil || rd["vistaUrl"] != nil || rd["windowVista"] != nil || rd["pano"] != nil || rd["panoFile"] != nil || rd["erpUrl"] != nil || rd["image"] != nil
+            let explicitErp = manifestString(rd, ["erp", "erpFile", "vista", "vistaFile", "vistaUrl", "windowVista", "pano", "panoFile", "erpUrl", "image"])
+            let erpFile: String
+            if full3dArch {
+                // For full3dArch rooms, never inject hardcoded *_erp.jpg when manifest explicitly omits/overrides erp or provides a dedicated vista
+                erpFile = explicitErp ?? (hasExplicitErpKey ? "" : defaultErp)
+            } else {
+                erpFile = explicitErp ?? defaultErp
+            }
             let depthFile = manifestString(rd, ["depth", "depthFile", "depthMap", "depthUrl", "depthPng"]) ?? defaultDepth
             let dMinM = max(0.35, manifestFloat(rd, ["dMinM", "d_min_m", "depthMinM", "dMin"], defaultDMin))
             let dMaxM = max(dMinM + 0.5, manifestFloat(rd, ["dMaxM", "d_max_m", "depthMaxM", "dMax"], defaultDMax))
@@ -15082,7 +15273,6 @@ private enum SpzCodec {
             let rainAmt = min(max(manifestFloat(rd, ["rain", "rainAmt", "rain_amt"], 0.0), 0.0), 1.5)
             let snowAmt = min(max(manifestFloat(rd, ["snow", "snowAmt", "snow_amt"], 0.0), 0.0), 1.5)
             let outsideInf = (manifestBool(rd, ["outsideInf", "outside_inf"]) ?? false) && (aliveFile != nil)
-            let full3dArch = manifestBool(rd, ["full3dArch", "full_3d_arch", "skyBackdropOnly"]) ?? false
 
             result[roomId] = RoomManifestEntry(
                 id: roomId,
@@ -15154,6 +15344,120 @@ private enum SpzCodec {
         }
     }
 
+    /// Strips synthetic trailing `_<8-hex-hash>` suffixes (added by `parseRoomManifestPayload`) and treats
+    /// hash-only `h_<hex>` tokens as unversioned so semantic revisions (e.g. `20261214-v2348` vs `20261214-v2347`)
+    /// compare cleanly with natural numeric ordering.
+    static func semanticManifestRev(_ raw: String) -> String {
+        let s = sanitizeCacheRev(raw)
+        guard !s.isEmpty else { return "" }
+        if s.hasPrefix("h_") && s.count == 18 {
+            return ""
+        }
+        if let underIdx = s.lastIndex(of: "_") {
+            let suffix = s[s.index(after: underIdx)...]
+            if suffix.count == 8 && suffix.allSatisfy({ ch in
+                (ch >= "0" && ch <= "9") || (ch >= "a" && ch <= "f") || (ch >= "A" && ch <= "F")
+            }) {
+                return String(s[..<underIdx])
+            }
+        }
+        return s
+    }
+
+    /// Natural numeric comparison of manifest/room revision tokens (`> 0` => lhs newer, `< 0` => lhs older, `0` => equal).
+    static func compareManifestRev(_ lhsRaw: String, _ rhsRaw: String) -> Int {
+        let a = semanticManifestRev(lhsRaw)
+        let b = semanticManifestRev(rhsRaw)
+        if a.isEmpty && b.isEmpty { return 0 }
+        if a.isEmpty { return -1 }
+        if b.isEmpty { return 1 }
+        if a == b { return 0 }
+
+        func tokenize(_ str: String) -> [(isNum: Bool, num: UInt64, text: String)] {
+            var out: [(isNum: Bool, num: UInt64, text: String)] = []
+            let bytes = Array(str.utf8)
+            var i = 0
+            while i < bytes.count {
+                let isDigit = (bytes[i] >= 0x30 && bytes[i] <= 0x39)
+                let start = i
+                var numVal: UInt64 = 0
+                while i < bytes.count && ((bytes[i] >= 0x30 && bytes[i] <= 0x39) == isDigit) {
+                    if isDigit {
+                        numVal = numVal &* 10 &+ UInt64(bytes[i] - 0x30)
+                    }
+                    i += 1
+                }
+                let seg = String(decoding: bytes[start..<i], as: UTF8.self).lowercased()
+                out.append((isNum: isDigit, num: numVal, text: seg))
+            }
+            return out
+        }
+
+        let ta = tokenize(a)
+        let tb = tokenize(b)
+        let n = min(ta.count, tb.count)
+        for idx in 0..<n {
+            if ta[idx].isNum && tb[idx].isNum {
+                if ta[idx].num != tb[idx].num {
+                    return ta[idx].num > tb[idx].num ? 1 : -1
+                }
+            } else if ta[idx].text != tb[idx].text {
+                return ta[idx].text > tb[idx].text ? 1 : -1
+            }
+        }
+        if ta.count != tb.count {
+            return ta.count > tb.count ? 1 : -1
+        }
+        return 0
+    }
+
+    private static func invalidateStaleCachedManifestAndAssets(
+        cacheDir: URL,
+        staleDiskParsed: ParsedRoomManifest?,
+        newerBundled: BundledRoomManifestInfo
+    ) {
+        let fm = FileManager.default
+        let cmUrl = cacheDir.appendingPathComponent("rooms_manifest.json", isDirectory: false)
+        let metaUrl = cacheDir.appendingPathComponent("rooms_manifest.meta", isDirectory: false)
+        try? fm.removeItem(at: cmUrl)
+        try? fm.removeItem(at: metaUrl)
+
+        guard let staleRooms = staleDiskParsed?.rooms else { return }
+        for (roomId, staleRoom) in staleRooms {
+            guard let bundledRoom = newerBundled.rooms[roomId] else { continue }
+            let staleVer = staleRoom.version.isEmpty ? (staleDiskParsed?.rev ?? "") : staleRoom.version
+            let bundledVer = bundledRoom.version.isEmpty ? newerBundled.rev : bundledRoom.version
+            let needsPurge = compareManifestRev(staleVer, bundledVer) < 0
+                || staleRoom.erpFile != bundledRoom.erpFile
+                || staleRoom.skyFile != bundledRoom.skyFile
+                || staleRoom.aliveFile != bundledRoom.aliveFile
+            guard needsPurge else { continue }
+            var pathsToPurge: [(String, String?)] = [
+                (staleRoom.erpFile, "jpg"),
+                (bundledRoom.erpFile, "jpg")
+            ]
+            if let d = staleRoom.depthFile { pathsToPurge.append((d, "png")) }
+            if let a = staleRoom.aliveFile { pathsToPurge.append((a, "png")) }
+            if let s = staleRoom.skyFile { pathsToPurge.append((s, "jpg")) }
+            for m in staleRoom.meshes {
+                pathsToPurge.append((m.mesh, "sm3d"))
+                pathsToPurge.append((m.texture, "jpg"))
+                if let n = m.normal { pathsToPurge.append((n, "jpg")) }
+                if let o = m.orm { pathsToPurge.append((o, "jpg")) }
+            }
+            for (rel, defExt) in pathsToPurge where !rel.isEmpty {
+                if let fileUrl = cachedAssetFileUrl(relativePath: rel, defaultExt: defExt) {
+                    let revUrl = fileUrl.appendingPathExtension("rev")
+                    let storedRev = (try? String(contentsOf: revUrl, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if storedRev.isEmpty || compareManifestRev(storedRev, bundledVer) < 0 {
+                        try? fm.removeItem(at: fileUrl)
+                        try? fm.removeItem(at: revUrl)
+                    }
+                }
+            }
+        }
+    }
+
     static func loadRoomManifestLocalOnly() -> ParsedRoomManifest {
         var merged: [String: RoomManifestEntry] = defaultRoomManifestEntries()
         var activeRev = cachedBundledManifestInfo.rev
@@ -15168,11 +15472,39 @@ private enum SpzCodec {
                !cmData.isEmpty,
                let diskParsed = parseRoomManifestPayload(cmData),
                !diskParsed.rooms.isEmpty {
-                for (k, v) in diskParsed.rooms {
-                    merged[k] = v
+                let rootCmp = compareManifestRev(diskParsed.rev, cachedBundledManifestInfo.rev)
+                if rootCmp < 0 {
+                    // Newer bundled app manifest wins! Invalidate stale disk-cached manifest & mismatched room assets.
+                    invalidateStaleCachedManifestAndAssets(
+                        cacheDir: cacheDir,
+                        staleDiskParsed: diskParsed,
+                        newerBundled: cachedBundledManifestInfo
+                    )
+                } else {
+                    for (k, diskEntry) in diskParsed.rooms {
+                        if let bundledEntry = cachedBundledManifestInfo.rooms[k] {
+                            let diskVer = diskEntry.version.isEmpty ? diskParsed.rev : diskEntry.version
+                            let bundledVer = bundledEntry.version.isEmpty ? cachedBundledManifestInfo.rev : bundledEntry.version
+                            let roomCmp = compareManifestRev(diskVer, bundledVer)
+                            if roomCmp > 0 || (roomCmp == 0 && rootCmp > 0) {
+                                merged[k] = diskEntry
+                            }
+                        } else {
+                            merged[k] = diskEntry
+                        }
+                    }
+                    if rootCmp > 0 {
+                        activeRev = diskParsed.rev
+                        activeHash = diskParsed.contentHash
+                    } else if diskParsed.contentHash != cachedBundledManifestInfo.contentHash {
+                        // Same semantic rev but app bundle content updated -> keep newer bundled manifest and purge stale disk copy
+                        invalidateStaleCachedManifestAndAssets(
+                            cacheDir: cacheDir,
+                            staleDiskParsed: diskParsed,
+                            newerBundled: cachedBundledManifestInfo
+                        )
+                    }
                 }
-                activeRev = diskParsed.rev
-                activeHash = diskParsed.contentHash
             }
         }
         overlayLocalUserScannedRooms(&merged)
@@ -15184,7 +15516,7 @@ private enum SpzCodec {
         let activeRev = cachedBundledManifestInfo.rev
         let activeHash = cachedBundledManifestInfo.contentHash
 
-        // Baseline: bundled rooms_manifest.json (fallback only when online & disk cache unavailable)
+        // Baseline: bundled rooms_manifest.json (always protected against older stale disk/remote manifests)
         for (k, v) in cachedBundledManifestInfo.rooms {
             merged[k] = v
         }
@@ -15245,39 +15577,86 @@ private enum SpzCodec {
                 if let remoteData = outcome.data,
                    let remoteParsed = parseRoomManifestPayload(remoteData),
                    !remoteParsed.rooms.isEmpty {
-                    for (k, v) in remoteParsed.rooms {
-                        merged[k] = v
+                    let remoteRootCmp = compareManifestRev(remoteParsed.rev, cachedBundledManifestInfo.rev)
+                    for (k, remoteEntry) in remoteParsed.rooms {
+                        if let bundledEntry = cachedBundledManifestInfo.rooms[k] {
+                            let remoteVer = remoteEntry.version.isEmpty ? remoteParsed.rev : remoteEntry.version
+                            let bundledVer = bundledEntry.version.isEmpty ? cachedBundledManifestInfo.rev : bundledEntry.version
+                            if compareManifestRev(remoteVer, bundledVer) >= 0 {
+                                merged[k] = remoteEntry
+                            }
+                        } else {
+                            merged[k] = remoteEntry
+                        }
                     }
-                    // Persist updated manifest + meta to Library/Caches/SpatialRooms/ when rev or hash changed
+                    // Persist updated manifest + meta to Library/Caches/SpatialRooms/ ONLY when remote rev >= bundled rev!
                     if let dir = cacheDir, let cmUrl = cachedManifestUrl, let metaUrl = cachedMetaUrl {
-                        let changedOnDisk = (diskParsed == nil)
-                            || (remoteParsed.rev != diskMetaRev)
-                            || (remoteParsed.contentHash != diskMetaHash)
-                        if changedOnDisk {
-                            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
-                            try? remoteData.write(to: cmUrl, options: .atomic)
-                            let metaObj: [String: String] = [
-                                "rev": remoteParsed.rev,
-                                "contentHash": remoteParsed.contentHash
-                            ]
-                            if let metaBytes = try? JSONSerialization.data(withJSONObject: metaObj, options: []) {
-                                try? metaBytes.write(to: metaUrl, options: .atomic)
+                        if remoteRootCmp < 0 {
+                            invalidateStaleCachedManifestAndAssets(
+                                cacheDir: dir,
+                                staleDiskParsed: diskParsed,
+                                newerBundled: cachedBundledManifestInfo
+                            )
+                        } else {
+                            let changedOnDisk = (diskParsed == nil)
+                                || (remoteParsed.rev != diskMetaRev)
+                                || (remoteParsed.contentHash != diskMetaHash)
+                            if changedOnDisk {
+                                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+                                try? remoteData.write(to: cmUrl, options: .atomic)
+                                let metaObj: [String: String] = [
+                                    "rev": remoteParsed.rev,
+                                    "contentHash": remoteParsed.contentHash
+                                ]
+                                if let metaBytes = try? JSONSerialization.data(withJSONObject: metaObj, options: []) {
+                                    try? metaBytes.write(to: metaUrl, options: .atomic)
+                                }
                             }
                         }
                     }
                     overlayLocalUserScannedRooms(&merged)
-                    return ParsedRoomManifest(rev: remoteParsed.rev, contentHash: remoteParsed.contentHash, rooms: merged)
+                    let finalRev = (remoteRootCmp >= 0) ? remoteParsed.rev : activeRev
+                    let finalHash = (remoteRootCmp >= 0) ? remoteParsed.contentHash : activeHash
+                    return ParsedRoomManifest(rev: finalRev, contentHash: finalHash, rooms: merged)
                 }
             }
         }
 
-        // 2. Offline / remote unreachable: overlay persistent disk-cached manifest (retains previously downloaded custom rooms!)
+        // 2. Offline / remote unreachable: overlay persistent disk-cached manifest ONLY when disk rev >= bundled rev!
         if let dp = diskParsed, !dp.rooms.isEmpty {
-            for (k, v) in dp.rooms {
-                merged[k] = v
+            let rootCmp = compareManifestRev(dp.rev, cachedBundledManifestInfo.rev)
+            if rootCmp < 0 {
+                if let dir = cacheDir {
+                    invalidateStaleCachedManifestAndAssets(
+                        cacheDir: dir,
+                        staleDiskParsed: dp,
+                        newerBundled: cachedBundledManifestInfo
+                    )
+                }
+            } else {
+                for (k, diskEntry) in dp.rooms {
+                    if let bundledEntry = cachedBundledManifestInfo.rooms[k] {
+                        let diskVer = diskEntry.version.isEmpty ? dp.rev : diskEntry.version
+                        let bundledVer = bundledEntry.version.isEmpty ? cachedBundledManifestInfo.rev : bundledEntry.version
+                        let roomCmp = compareManifestRev(diskVer, bundledVer)
+                        if roomCmp > 0 || (roomCmp == 0 && rootCmp > 0) {
+                            merged[k] = diskEntry
+                        }
+                    } else {
+                        merged[k] = diskEntry
+                    }
+                }
+                if rootCmp > 0 {
+                    overlayLocalUserScannedRooms(&merged)
+                    return ParsedRoomManifest(rev: dp.rev, contentHash: dp.contentHash, rooms: merged)
+                } else if dp.contentHash != cachedBundledManifestInfo.contentHash, let dir = cacheDir {
+                    invalidateStaleCachedManifestAndAssets(
+                        cacheDir: dir,
+                        staleDiskParsed: dp,
+                        newerBundled: cachedBundledManifestInfo
+                    )
+                }
             }
-            overlayLocalUserScannedRooms(&merged)
-            return ParsedRoomManifest(rev: dp.rev, contentHash: dp.contentHash, rooms: merged)
         }
 
         overlayLocalUserScannedRooms(&merged)
@@ -15702,14 +16081,16 @@ private enum SpzCodec {
         remoteBaseUrls: [String] = [],
         session: URLSession? = nil,
         cacheRev: String = "",
-        commandQueue: MTLCommandQueue? = nil
+        commandQueue: MTLCommandQueue? = nil,
+        allowStaleDiskFallback: Bool = true
     ) -> MTLTexture? {
         guard let data = loadAssetDataSync(
             relativePath: resourceName,
             defaultExt: "jpg",
             remoteBaseUrls: remoteBaseUrls,
             session: session,
-            cacheRev: cacheRev
+            cacheRev: cacheRev,
+            allowStaleDiskFallback: allowStaleDiskFallback
         ) else {
             return nil
         }

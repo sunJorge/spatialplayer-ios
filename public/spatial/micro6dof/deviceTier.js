@@ -31,7 +31,7 @@ export const SOFTWARE_RESOURCE_BUDGETS = Object.freeze({
     maxMeshAlbedoSide: 1024,
     maxMeshNormalSide: 1024,
     maxMeshOrmSide: 512,
-    maxDecodeLongSide: 2560,
+    maxDecodeLongSide: 3840,
     forwardBufferSec: 0.15,
     softMemoryCeilingMb: 420,
   }),

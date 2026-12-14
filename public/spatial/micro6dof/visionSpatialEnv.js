@@ -255,51 +255,51 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       id: 'cozy_pink_bedroom',
       label: '温馨粉调卧室',
       full3dArch: true,
-      erp: 'cozy_pink_bedroom_erp.jpg',
+      erp: 'cozy_pink_bedroom_vista_v3.jpg',
       depth: 'cozy_pink_bedroom_depth.png',
-      alive: 'cozy_pink_bedroom_alive.png',
-      sky: 'cozy_pink_bedroom_sky.jpg',
-      skyBand: [0.04, 0.492],
-      skyTurnsPerHour: 14,
+      alive: 'cozy_pink_bedroom_vista_v3_alive.png',
+      sky: 'cozy_pink_bedroom_vista_v3_sky.jpg',
+      skyBand: [0.02, 0.56],
+      skyTurnsPerHour: 34,
       dMinM: 1.15,
-      dMaxM: 5.8,
+      dMaxM: 6.0,
       floorY: -1.8,
-      ceilY: 1.15,
-      rx: 2.7,
-      rz: 3.05,
+      ceilY: 1.25,
+      rx: 2.75,
+      rz: 2.68,
       yawOffsetDeg: 0,
       exposure: 0.98,
       fallbackTheme: 2,
       roomBox: {
-        front: 2.52,
-        back: 2.98,
-        left: 2.65,
-        right: 2.65,
+        front: 3.58,
+        back: 2.7,
+        left: 2.72,
+        right: 2.72,
         floorY: -1.8,
-        ceilY: 1.15,
+        ceilY: 1.25,
         yawDeg: 0.0,
         polygon: [
-          [-2.65, 2.98],
-          [-2.65, -2.44],
-          [-1.7, -2.44],
-          [-1.7, -2.52],
-          [1.7, -2.52],
-          [1.7, -2.44],
-          [2.65, -2.44],
-          [2.65, 2.98],
+          [-2.72, 2.7],
+          [-2.72, -2.18],
+          [-1.75, -2.18],
+          [-1.75, -3.58],
+          [1.75, -3.58],
+          [1.75, -2.18],
+          [2.72, -2.18],
+          [2.72, 2.7],
         ],
       },
       roomMetrics: {
         floorY: -1.8,
-        ceilY: 1.15,
-        roomHeightM: 2.95,
-        frontWallDistM: 2.55,
-        leftWallDistM: 2.7,
-        rightWallDistM: 2.7,
-        backWallDistM: 3.05,
-        minWallDistM: 2.55,
-        safeStageDistM: 1.68,
-        safeWalkRadiusM: 0.72,
+        ceilY: 1.25,
+        roomHeightM: 3.05,
+        frontWallDistM: 2.2,
+        leftWallDistM: 2.75,
+        rightWallDistM: 2.75,
+        backWallDistM: 2.68,
+        minWallDistM: 2.2,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 0.78,
         isOutdoor: false,
       },
       lighting: {
@@ -320,55 +320,51 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       id: 'seaside_villa_suite',
       label: '海景别墅套房',
       full3dArch: true,
-      erp: 'seaside_villa_suite_erp.jpg',
+      erp: 'seaside_villa_suite_vista_v3.jpg',
       depth: 'seaside_villa_suite_depth.png',
-      alive: 'seaside_villa_suite_alive.png',
-      sky: 'seaside_villa_suite_sky.jpg',
-      skyBand: [0.04, 0.492],
+      alive: 'seaside_villa_suite_vista_v3_alive.png',
+      sky: 'seaside_villa_suite_vista_v3_sky.jpg',
+      skyBand: [0.02, 0.492],
       skyTurnsPerHour: 16,
-      dMinM: 1.2,
-      dMaxM: 5.8,
+      dMinM: 1.15,
+      dMaxM: 6.0,
       floorY: -1.8,
-      ceilY: 1.4,
-      rx: 3.25,
-      rz: 2.85,
+      ceilY: 1.35,
+      rx: 2.82,
+      rz: 2.68,
       yawOffsetDeg: 0,
       exposure: 1.0,
       fallbackTheme: 3,
       roomBox: {
-        front: 4.5,
-        back: 2.8,
-        left: 3.2,
-        right: 3.2,
+        front: 3.58,
+        back: 2.7,
+        left: 2.78,
+        right: 2.78,
         floorY: -1.8,
-        ceilY: 1.4,
+        ceilY: 1.35,
         yawDeg: 0.0,
         polygon: [
-          [-3.2, 2.8],
-          [-3.2, -2.58],
-          [-2.42, -2.58],
-          [-2.42, -2.74],
-          [-3.28, -2.74],
-          [-3.28, -4.5],
-          [3.28, -4.5],
-          [3.28, -2.74],
-          [2.42, -2.74],
-          [2.42, -2.58],
-          [3.2, -2.58],
-          [3.2, 2.8],
+          [-2.78, 2.7],
+          [-2.78, -2.14],
+          [-1.98, -2.14],
+          [-1.98, -3.58],
+          [1.98, -3.58],
+          [1.98, -2.14],
+          [2.78, -2.14],
+          [2.78, 2.7],
         ],
       },
       roomMetrics: {
         floorY: -1.8,
-        ceilY: 1.4,
-        roomHeightM: 3.2,
-        frontWallDistM: 2.65,
-        leftWallDistM: 3.25,
-        rightWallDistM: 3.25,
-        backWallDistM: 2.85,
-        minWallDistM: 2.65,
-        safeStageDistM: 1.68,
-        safeWalkRadiusM: 1.5,
+        ceilY: 1.35,
+        roomHeightM: 3.15,
+        frontWallDistM: 2.16,
+        leftWallDistM: 2.82,
+        rightWallDistM: 2.82,
+        backWallDistM: 2.68,
+        minWallDistM: 2.16,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 1.15,
         isOutdoor: false,
       },
       lighting: {
@@ -1589,15 +1585,31 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
       yawDeg: Number(p?.yawDeg ?? p?.yaw_deg ?? p?.yaw ?? 0) || 0,
     };
   });
-  const panoRaw = src.erp || src.pano || src.panoUrl || src.pano_url || src.image || fb.erp || fb.pano || '';
+  const full3dArch = Boolean(src.full3dArch ?? src.full_3d_arch ?? src.skyBackdropOnly ?? fb.full3dArch ?? false);
+  const hasExplicitPanoField = (
+    ('erp' in src) || ('erpFile' in src) || ('vista' in src) || ('vistaFile' in src) || ('vistaUrl' in src) ||
+    ('windowVista' in src) || ('pano' in src) || ('panoUrl' in src) || ('pano_url' in src) || ('image' in src)
+  );
+  const explicitPanoRaw = src.erp || src.erpFile || src.vista || src.vistaFile || src.vistaUrl || src.windowVista || src.pano || src.panoUrl || src.pano_url || src.image || '';
+  const panoRaw = full3dArch
+    ? (hasExplicitPanoField ? explicitPanoRaw : (fb.erp || fb.pano || ''))
+    : (explicitPanoRaw || fb.erp || fb.pano || '');
   const depthRaw = src.depth || src.depthUrl || src.depth_url || src.depthMap || fb.depth || '';
   const resolvedPanoUrl = resolveRoomAssetUrl(panoRaw, urlOpts);
   const resolvedDepthUrl = resolveRoomAssetUrl(depthRaw, urlOpts);
   // Claude branch: optional living-environment mask (R = water, G = sky) for subtle water ripples / glints.
-  const aliveRaw = src.alive || src.aliveMask || fb.alive || '';
+  // Never inherit stale fallback alive/sky assets when the manifest swaps erp/vista to a different asset!
+  const panoChangedFromFallback = Boolean(explicitPanoRaw && fb.erp && explicitPanoRaw !== fb.erp);
+  const hasExplicitAliveField = ('alive' in src) || ('aliveMask' in src);
+  const hasExplicitSkyField = ('sky' in src) || ('skyPlate' in src);
+  const aliveRaw = (hasExplicitAliveField || panoChangedFromFallback)
+    ? (src.alive || src.aliveMask || '')
+    : (fb.alive || '');
   const resolvedAliveUrl = aliveRaw ? resolveRoomAssetUrl(aliveRaw, urlOpts) : '';
   // Claude branch: optional living-sky plate (the ERP's sky band, non-sky filled) turned slowly inside the sky mask.
-  const skyRaw = src.sky || src.skyPlate || fb.sky || '';
+  const skyRaw = (hasExplicitSkyField || panoChangedFromFallback)
+    ? (src.sky || src.skyPlate || '')
+    : (fb.sky || '');
   const skyBandRaw = Array.isArray(src.skyBand) ? src.skyBand : null;
   const skyBand = (skyBandRaw && skyBandRaw.length === 2 && Number(skyBandRaw[1]) > Number(skyBandRaw[0]))
     ? [Math.max(0, Number(skyBandRaw[0])), Math.min(1, Number(skyBandRaw[1]))]
@@ -1608,7 +1620,6 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
   const rainAmt = Number.isFinite(Number(src.rain)) ? Math.max(0, Math.min(1.5, Number(src.rain))) : 0;
   const snowAmt = Number.isFinite(Number(src.snow)) ? Math.max(0, Math.min(1.5, Number(src.snow))) : 0;
   const outsideInf = Boolean(src.outsideInf) && Boolean(aliveRaw);
-  const full3dArch = Boolean(src.full3dArch ?? src.full_3d_arch ?? src.skyBackdropOnly ?? fb.full3dArch ?? false);
   const rawYaw = src.yawOffsetDeg ?? src.yaw_offset_deg;
   const yawOffsetDeg = (Number.isFinite(Number(rawYaw)) && (Number(rawYaw) !== 0 || !(id === 'alpine_terrace' || id === 'sky_lounge')))
     ? Number(rawYaw)
@@ -3919,6 +3930,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._onCatalogUpdated = typeof opts.onCatalogUpdated === 'function' ? opts.onCatalogUpdated : null;
     this._remoteServerResolver = typeof opts.remoteServerResolver === 'function' ? opts.remoteServerResolver : null;
     this._deferRoomAssetLoad = Boolean(opts.deferRoomAssetLoad);
+    this._externalGpuManaged = Boolean(opts.externalGpuManaged);
     this._cacheStorage = opts.cacheStorage;
     this._roomCacheStats = { hits: 0, puts: 0, networkFetches: 0 };
     this._serverEpoch = 0;
@@ -4091,7 +4103,6 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._cachedMeshRoomOrder = [];
     this._cachedMeshUrlsByRoom = new Map();
     this._immersiveTheater = false;
-    this._externalGpuManaged = false;
     this._disposed = false;
     this._autoLoadManifest = opts.autoLoadManifest !== false;
     this._disposables.push(this._roomMeshPlaceholderGeom, this._roomMeshShadowMat);
@@ -4618,9 +4629,45 @@ export class VisionSpatialEnvironment extends THREE.Group {
         || prevEntry.floorY !== nextEntry.floorY
         || prevEntry.rx !== nextEntry.rx
         || prevEntry.rz !== nextEntry.rz;
+      const prevCanonicalPano = prevEntry
+        ? buildRoomAssetCacheKeyUrl(prevEntry.erp || prevEntry.panoUrl || '', prevEntry.version || '')
+        : '';
+      const nextCanonicalPano = buildRoomAssetCacheKeyUrl(nextEntry.erp || nextEntry.panoUrl || '', nextEntry.version || '');
+      const panoAssetsChanged = Boolean(prevEntry) && (
+        prevEntry.version !== nextEntry.version
+        || prevEntry.erp !== nextEntry.erp
+        || prevCanonicalPano !== nextCanonicalPano
+        || prevEntry.alive !== nextEntry.alive
+        || prevEntry.sky !== nextEntry.sky
+        || Boolean(prevEntry.full3dArch) !== Boolean(nextEntry.full3dArch)
+      );
       this._roomManifest.set(id, nextEntry);
       if (depthChanged) {
         this._depthShellCache.delete(id);
+      }
+      if (panoAssetsChanged) {
+        const prefix = `${id}::`;
+        for (const [k, rec] of Array.from(this._panoCache.entries())) {
+          if (k.startsWith(prefix)) {
+            this._panoCache.delete(k);
+            if (rec?.tex && typeof rec.tex.dispose === 'function') {
+              try { rec.tex.dispose(); } catch (_) {}
+            }
+          }
+        }
+        if (this.envId === id && this._panoMat?.uniforms) {
+          if (this._panoMat.uniforms.uPanoTex) this._panoMat.uniforms.uPanoTex.value = null;
+          if (this._panoMat.uniforms.uTexReady) this._panoMat.uniforms.uTexReady.value = 0;
+          if (this._panoMat.uniforms.uAliveTex) this._panoMat.uniforms.uAliveTex.value = null;
+          if (this._panoMat.uniforms.uHasAlive) this._panoMat.uniforms.uHasAlive.value = 0.0;
+          if (this._panoMat.uniforms.uSkyTex) this._panoMat.uniforms.uSkyTex.value = null;
+          if (this._panoMat.uniforms.uHasSky) this._panoMat.uniforms.uHasSky.value = 0.0;
+          if (this._skyTex) {
+            try { this._skyTex.dispose(); } catch (_) {}
+            this._skyTex = null;
+            this._skyTexUrl = '';
+          }
+        }
       }
       updated++;
     }
@@ -5370,6 +5417,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._externalGpuManaged = next;
     if (next) {
       // Native Metal V2 owns 100% of 3D room rendering -> evict duplicate WebGL2 4K panos & PBR mesh textures!
+      if (this._panoBoxMesh) this._panoBoxMesh.visible = false;
+      if (this._panoSkyMesh) this._panoSkyMesh.visible = false;
       this._clearActiveRoomMeshes();
       this._clearActiveProps();
       if (this._panoMat?.uniforms?.uPanoTex) {
@@ -5423,6 +5472,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
       Number.isFinite(Number(rb.left)) &&
       Number.isFinite(Number(rb.right))
     );
+    if (this._panoMat?.uniforms?.uRainAmt) this._panoMat.uniforms.uRainAmt.value = Number(entry?.rainAmt) || 0;
+    if (this._panoMat?.uniforms?.uSnowAmt) this._panoMat.uniforms.uSnowAmt.value = Number(entry?.snowAmt) || 0;
+    if (this._panoMat?.uniforms?.uOutsideInf) this._panoMat.uniforms.uOutsideInf.value = entry?.outsideInf ? 1.0 : 0.0;
     if (this._externalGpuManaged) {
       this._activeRoomBox = useExactBox ? rb : null;
       this._activeShellHasDepth = Boolean(useExactBox || entry.depthUrl);
@@ -5460,16 +5512,16 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._ensurePanoTexture(envId, entry.panoUrl);
     this._ensureAliveTexture(envId, entry);
     this._ensureSkyTexture(envId, entry);
-    if (this._panoMat?.uniforms?.uRainAmt) this._panoMat.uniforms.uRainAmt.value = Number(entry?.rainAmt) || 0;
-    if (this._panoMat?.uniforms?.uSnowAmt) this._panoMat.uniforms.uSnowAmt.value = Number(entry?.snowAmt) || 0;
-    if (this._panoMat?.uniforms?.uOutsideInf) this._panoMat.uniforms.uOutsideInf.value = entry?.outsideInf ? 1.0 : 0.0;
     this._syncRoomMeshes(envId, entry);
     this._syncRoomProps(envId, entry);
   }
 
   _ensurePanoTexture(envId, explicitUrl = '') {
     if (typeof Image === 'undefined' || typeof document === 'undefined') {
-      if (this.envId === envId) this._panoMat.uniforms.uTexReady.value = 0;
+      if (this.envId === envId) {
+        if (this._panoMat?.uniforms?.uPanoTex) this._panoMat.uniforms.uPanoTex.value = null;
+        this._panoMat.uniforms.uTexReady.value = 0;
+      }
       return;
     }
     const entryCfg = this.getRoomManifestEntry(envId);
@@ -5481,7 +5533,10 @@ export class VisionSpatialEnvironment extends THREE.Group {
     );
     const specKey = panoSpec.cacheKeyUrl || panoSpec.primaryUrl;
     if (!specKey) {
-      if (this.envId === envId) this._panoMat.uniforms.uTexReady.value = 0;
+      if (this.envId === envId) {
+        if (this._panoMat?.uniforms?.uPanoTex) this._panoMat.uniforms.uPanoTex.value = null;
+        this._panoMat.uniforms.uTexReady.value = 0;
+      }
       return;
     }
     const cacheKey = `${envId}::${specKey}`;
@@ -5497,6 +5552,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
           }
         }
       } else if (this.envId === envId) {
+        this._panoMat.uniforms.uPanoTex.value = null;
         this._panoMat.uniforms.uTexReady.value = 0;
       }
       return;
@@ -5514,6 +5570,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         try { oldEntry.tex.dispose(); } catch (_) {}
       }
     }
+    this._panoMat.uniforms.uPanoTex.value = null;
     this._panoMat.uniforms.uTexReady.value = 0;
 
     this._loadTextureWithCache(
@@ -6152,7 +6209,17 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   setEnvironment(rawEnvId) {
     const id = normalizeSpatialEnvId(rawEnvId);
+    const envChanged = id !== this.envId;
     this.envId = id;
+    if (envChanged && this._panoMat?.uniforms) {
+      // Immediately clear previous room's pano/alive/sky texture bindings so old vistas can NEVER bleed on switch!
+      if (this._panoMat.uniforms.uPanoTex) this._panoMat.uniforms.uPanoTex.value = null;
+      if (this._panoMat.uniforms.uTexReady) this._panoMat.uniforms.uTexReady.value = 0;
+      if (this._panoMat.uniforms.uAliveTex) this._panoMat.uniforms.uAliveTex.value = null;
+      if (this._panoMat.uniforms.uHasAlive) this._panoMat.uniforms.uHasAlive.value = 0.0;
+      if (this._panoMat.uniforms.uSkyTex) this._panoMat.uniforms.uSkyTex.value = null;
+      if (this._panoMat.uniforms.uHasSky) this._panoMat.uniforms.uHasSky.value = 0.0;
+    }
     if (id !== this._lastSwitchEnvId) {
       this._lastSwitchEnvId = id;
       if (this.switchFadeEnabled && isReal6DofRoomId(id)) {
@@ -6294,6 +6361,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const hit = this._aliveCache.get(cacheKey);
     if (hit?.ready) { u.uAliveTex.value = hit.tex; u.uHasAlive.value = 1.0; return; }
     u.uHasAlive.value = 0.0;
+    u.uAliveTex.value = null;
     if (hit) return;
     const rec = { tex: null, ready: false };
     this._aliveCache.set(cacheKey, rec);

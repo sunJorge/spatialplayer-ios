@@ -1,34 +1,34 @@
 {
   "schema": "spatial_rooms_manifest/2",
-  "rev": "20261214-v2347",
+  "rev": "20261214-v2348",
   "rooms": [
     {
       "id": "cozy_pink_bedroom",
-      "version": "20261214-v2347",
+      "version": "20261214-v2348",
       "label": "温馨粉调卧室",
       "shortLabel": "粉色卧室",
-      "erp": "cozy_pink_bedroom_erp.jpg",
+      "erp": "cozy_pink_bedroom_vista_v3.jpg",
       "depth": "cozy_pink_bedroom_depth.png",
-      "alive": "cozy_pink_bedroom_alive.png",
-      "sky": "cozy_pink_bedroom_sky.jpg",
+      "alive": "cozy_pink_bedroom_vista_v3_alive.png",
+      "sky": "cozy_pink_bedroom_vista_v3_sky.jpg",
       "skyBand": [
-        0.04,
-        0.492
+        0.02,
+        0.56
       ],
-      "skyTurnsPerHour": 14,
+      "skyTurnsPerHour": 34,
       "full3dArch": true,
       "dMinM": 1.15,
-      "dMaxM": 5.8,
+      "dMaxM": 6.0,
       "floorY": -1.8,
       "yawOffsetDeg": 0,
       "props": [],
       "meshes": [
         {
-          "id": "pink3d_floor_rug",
-          "mesh": "meshes/pink3d_floor_rug.sm3d",
-          "texture": "meshes/pink3d_floor_rug_albedo.jpg",
-          "normal": "meshes/pink3d_floor_rug_normal.jpg",
-          "orm": "meshes/pink3d_floor_rug_orm.jpg",
+          "id": "pink_v3_floor",
+          "mesh": "meshes/pink_v3_floor.sm3d",
+          "texture": "meshes/pink_v3_floor_albedo.jpg",
+          "normal": "meshes/pink_v3_floor_normal.jpg",
+          "orm": "meshes/pink_v3_floor_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -41,11 +41,11 @@
           "archShell": true
         },
         {
-          "id": "pink3d_walls_ceil",
-          "mesh": "meshes/pink3d_walls_ceil.sm3d",
-          "texture": "meshes/pink3d_walls_ceil_albedo.jpg",
-          "normal": "meshes/pink3d_walls_ceil_normal.jpg",
-          "orm": "meshes/pink3d_walls_ceil_orm.jpg",
+          "id": "pink_v3_walls",
+          "mesh": "meshes/pink_v3_walls.sm3d",
+          "texture": "meshes/pink_v3_walls_albedo.jpg",
+          "normal": "meshes/pink_v3_walls_normal.jpg",
+          "orm": "meshes/pink_v3_walls_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -58,11 +58,11 @@
           "archShell": true
         },
         {
-          "id": "pink3d_trim_window",
-          "mesh": "meshes/pink3d_trim_window.sm3d",
-          "texture": "meshes/pink3d_trim_window_albedo.jpg",
-          "normal": "meshes/pink3d_trim_window_normal.jpg",
-          "orm": "meshes/pink3d_trim_window_orm.jpg",
+          "id": "pink_v3_ceil",
+          "mesh": "meshes/pink_v3_ceil.sm3d",
+          "texture": "meshes/pink_v3_ceil_albedo.jpg",
+          "normal": "meshes/pink_v3_ceil_normal.jpg",
+          "orm": "meshes/pink_v3_ceil_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -75,15 +75,15 @@
           "archShell": true
         },
         {
-          "id": "pink_master_bed",
-          "mesh": "meshes/pink_master_bed.sm3d",
-          "texture": "meshes/pink_master_bed_albedo.jpg",
-          "normal": "meshes/pink_master_bed_normal.jpg",
-          "orm": "meshes/pink_master_bed_orm.jpg",
+          "id": "pink_v3_bed_frame",
+          "mesh": "meshes/furn_v3_bed_frame.sm3d",
+          "texture": "meshes/pink_v3_bed_frame_albedo.jpg",
+          "normal": "meshes/pink_v3_bed_frame_normal.jpg",
+          "orm": "meshes/furn_v3_bed_frame_orm.jpg",
           "pos": [
-            0.05,
+            0.0,
             -1.8,
-            1.9
+            1.56
           ],
           "yawDeg": 0,
           "scale": 1.0,
@@ -91,15 +91,32 @@
           "bakedGi": true
         },
         {
-          "id": "pink3d_foot_ottoman",
-          "mesh": "meshes/pink3d_foot_ottoman.sm3d",
-          "texture": "meshes/pink3d_foot_ottoman_albedo.jpg",
-          "normal": "meshes/pink3d_foot_ottoman_normal.jpg",
-          "orm": "meshes/pink3d_foot_ottoman_orm.jpg",
+          "id": "pink_v3_bed_linens",
+          "mesh": "meshes/furn_v3_bed_linens.sm3d",
+          "texture": "meshes/pink_v3_bed_linens_albedo.jpg",
+          "normal": "meshes/pink_v3_bed_linens_normal.jpg",
+          "orm": "meshes/furn_v3_bed_linens_orm.jpg",
           "pos": [
-            0.05,
+            0.0004,
             -1.8,
-            0.62
+            1.4735
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "archShell": true
+        },
+        {
+          "id": "pink_v3_nightstand_L",
+          "mesh": "meshes/furn_v3_nightstand.sm3d",
+          "texture": "meshes/pink_v3_nightstand_albedo.jpg",
+          "normal": "meshes/pink_v3_nightstand_normal.jpg",
+          "orm": "meshes/furn_v3_nightstand_orm.jpg",
+          "pos": [
+            -1.47,
+            -1.8,
+            2.28
           ],
           "yawDeg": 0,
           "scale": 1.0,
@@ -107,112 +124,132 @@
           "bakedGi": true
         },
         {
-          "id": "pink3d_nightstand_l",
-          "mesh": "meshes/pink3d_nightstand.sm3d",
-          "texture": "meshes/pink3d_nightstand_albedo.jpg",
-          "normal": "meshes/pink3d_nightstand_normal.jpg",
-          "orm": "meshes/pink3d_nightstand_orm.jpg",
+          "id": "pink_v3_lamp_L",
+          "mesh": "meshes/furn_v3_lamp.sm3d",
+          "texture": "meshes/pink_v3_lamp_albedo.jpg",
+          "normal": "meshes/pink_v3_lamp_normal.jpg",
+          "orm": "meshes/furn_v3_lamp_orm.jpg",
           "pos": [
-            -1.36,
+            -1.47,
             -1.8,
-            2.7
+            2.3
           ],
-          "yawDeg": 180,
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "doubleSided": true,
+          "archShell": true
+        },
+        {
+          "id": "pink_v3_nightstand_R",
+          "mesh": "meshes/furn_v3_nightstand.sm3d",
+          "texture": "meshes/pink_v3_nightstand_albedo.jpg",
+          "normal": "meshes/pink_v3_nightstand_normal.jpg",
+          "orm": "meshes/furn_v3_nightstand_orm.jpg",
+          "pos": [
+            1.47,
+            -1.8,
+            2.28
+          ],
+          "yawDeg": 0,
           "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true
         },
         {
-          "id": "pink3d_nightstand_r",
-          "mesh": "meshes/pink3d_nightstand.sm3d",
-          "texture": "meshes/pink3d_nightstand_albedo.jpg",
-          "normal": "meshes/pink3d_nightstand_normal.jpg",
-          "orm": "meshes/pink3d_nightstand_orm.jpg",
+          "id": "pink_v3_lamp_R",
+          "mesh": "meshes/furn_v3_lamp.sm3d",
+          "texture": "meshes/pink_v3_lamp_albedo.jpg",
+          "normal": "meshes/pink_v3_lamp_normal.jpg",
+          "orm": "meshes/furn_v3_lamp_orm.jpg",
           "pos": [
-            1.46,
+            1.47,
             -1.8,
-            2.7
+            2.3
           ],
-          "yawDeg": 180,
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "doubleSided": true,
+          "archShell": true
+        },
+        {
+          "id": "pink_v3_woven_rug",
+          "mesh": "meshes/furn_v3_woven_rug.sm3d",
+          "texture": "meshes/pink_v3_woven_rug_albedo.jpg",
+          "normal": "meshes/pink_v3_woven_rug_normal.jpg",
+          "orm": "meshes/furn_v3_woven_rug_orm.jpg",
+          "pos": [
+            0.0,
+            -1.8,
+            1.08
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "archShell": true
+        },
+        {
+          "id": "pink_v3_lounge_chair_1",
+          "mesh": "meshes/furn_v3_lounge_chair.sm3d",
+          "texture": "meshes/pink_v3_lounge_chair_albedo.jpg",
+          "normal": "meshes/pink_v3_lounge_chair_normal.jpg",
+          "orm": "meshes/furn_v3_lounge_chair_orm.jpg",
+          "pos": [
+            -2.02,
+            -1.8,
+            -0.52
+          ],
+          "yawDeg": 50,
           "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true
         },
         {
-          "id": "pink3d_vanity_console",
-          "mesh": "meshes/pink3d_vanity_console.sm3d",
-          "texture": "meshes/pink3d_vanity_console_albedo.jpg",
-          "normal": "meshes/pink3d_vanity_console_normal.jpg",
-          "orm": "meshes/pink3d_vanity_console_orm.jpg",
+          "id": "pink_v3_lounge_chair_2",
+          "mesh": "meshes/furn_v3_lounge_chair.sm3d",
+          "texture": "meshes/pink_v3_lounge_chair_albedo.jpg",
+          "normal": "meshes/pink_v3_lounge_chair_normal.jpg",
+          "orm": "meshes/furn_v3_lounge_chair_orm.jpg",
           "pos": [
-            -2.32,
+            1.9,
+            -1.8,
+            -0.88
+          ],
+          "yawDeg": -42,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true
+        },
+        {
+          "id": "pink_v3_coffee_table",
+          "mesh": "meshes/furn_v3_coffee_table.sm3d",
+          "texture": "meshes/pink_v3_coffee_table_albedo.jpg",
+          "normal": "meshes/pink_v3_coffee_table_normal.jpg",
+          "orm": "meshes/furn_v3_coffee_table_orm.jpg",
+          "pos": [
+            -0.96,
             -1.8,
             -0.58
           ],
-          "yawDeg": 90,
-          "scale": 1.0,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "pink3d_vanity_mirror",
-          "mesh": "meshes/pink3d_vanity_mirror.sm3d",
-          "texture": "meshes/pink3d_vanity_mirror_albedo.jpg",
-          "normal": "meshes/pink3d_vanity_mirror_normal.jpg",
-          "orm": "meshes/pink3d_vanity_mirror_orm.jpg",
-          "pos": [
-            -2.64,
-            -1.8,
-            -0.58
-          ],
-          "yawDeg": 90,
-          "scale": 1.0,
-          "shadowRadiusM": 0,
-          "bakedGi": true,
-          "archShell": true
-        },
-        {
-          "id": "pink3d_armchair",
-          "mesh": "meshes/pink3d_armchair.sm3d",
-          "texture": "meshes/pink3d_armchair_albedo.jpg",
-          "normal": "meshes/pink3d_armchair_normal.jpg",
-          "orm": "meshes/pink3d_armchair_orm.jpg",
-          "pos": [
-            1.98,
-            -1.8,
-            -1.12
-          ],
-          "yawDeg": -132,
-          "scale": 0.88,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "pink3d_side_table",
-          "mesh": "meshes/pink3d_side_table.sm3d",
-          "texture": "meshes/pink3d_side_table_albedo.jpg",
-          "normal": "meshes/pink3d_side_table_normal.jpg",
-          "orm": "meshes/pink3d_side_table_orm.jpg",
-          "pos": [
-            1.02,
-            -1.8,
-            -1.86
-          ],
           "yawDeg": 0,
           "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true
         },
         {
-          "id": "pink3d_decor_props",
-          "mesh": "meshes/pink3d_decor_props.sm3d",
-          "texture": "meshes/pink3d_decor_props_albedo.jpg",
-          "normal": "meshes/pink3d_decor_props_normal.jpg",
-          "orm": "meshes/pink3d_decor_props_orm.jpg",
+          "id": "pink_v3_ceramic_vase",
+          "mesh": "meshes/furn_v3_ceramic_vase.sm3d",
+          "texture": "meshes/pink_v3_ceramic_vase_albedo.jpg",
+          "normal": "meshes/pink_v3_ceramic_vase_normal.jpg",
+          "orm": "meshes/furn_v3_ceramic_vase_orm.jpg",
           "pos": [
-            0.0,
+            -0.92,
             -1.8,
-            0.0
+            -0.72
           ],
           "yawDeg": 0,
           "scale": 1.0,
@@ -221,34 +258,52 @@
           "archShell": true
         },
         {
-          "id": "pink3d_plants",
-          "mesh": "meshes/pink3d_plants.sm3d",
-          "texture": "meshes/pink3d_plants_albedo.jpg",
-          "normal": "meshes/pink3d_plants_normal.jpg",
-          "orm": "meshes/pink3d_plants_orm.jpg",
+          "id": "pink_v3_planter_pot",
+          "mesh": "meshes/furn_v3_planter_pot.sm3d",
+          "texture": "meshes/pink_v3_planter_pot_albedo.jpg",
+          "normal": "meshes/pink_v3_planter_pot_normal.jpg",
+          "orm": "meshes/furn_v3_planter_pot_orm.jpg",
           "pos": [
-            -1.98,
+            -2.08,
             -1.8,
-            -1.94
+            -1.56
           ],
-          "yawDeg": 35,
-          "scale": 1.02,
+          "yawDeg": 0,
+          "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true,
-          "doubleSided": true
+          "archShell": true
+        },
+        {
+          "id": "pink_v3_planter_leaves",
+          "mesh": "meshes/furn_v3_planter_leaves.sm3d",
+          "texture": "meshes/pink_v3_planter_leaves_albedo.jpg",
+          "normal": "meshes/pink_v3_planter_leaves_normal.jpg",
+          "orm": "meshes/furn_v3_planter_leaves_orm.jpg",
+          "pos": [
+            -2.08,
+            -1.8,
+            -1.56
+          ],
+          "yawDeg": 25,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "doubleSided": true,
+          "archShell": true
         }
       ],
       "roomMetrics": {
         "floorY": -1.8,
-        "ceilY": 1.15,
-        "roomHeightM": 2.95,
-        "frontWallDistM": 2.55,
-        "leftWallDistM": 2.7,
-        "rightWallDistM": 2.7,
-        "backWallDistM": 3.05,
-        "minWallDistM": 2.55,
-        "safeStageDistM": 1.68,
-        "safeWalkRadiusM": 0.72,
+        "ceilY": 1.25,
+        "roomHeightM": 3.05,
+        "frontWallDistM": 2.2,
+        "leftWallDistM": 2.75,
+        "rightWallDistM": 2.75,
+        "backWallDistM": 2.68,
+        "minWallDistM": 2.2,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 0.78,
         "isOutdoor": false
       },
       "lighting": {
@@ -330,76 +385,76 @@
         "offsetZ": 0.0
       },
       "roomBox": {
-        "front": 2.52,
-        "back": 2.98,
-        "left": 2.65,
-        "right": 2.65,
+        "front": 3.58,
+        "back": 2.7,
+        "left": 2.72,
+        "right": 2.72,
         "floorY": -1.8,
-        "ceilY": 1.15,
+        "ceilY": 1.25,
         "yawDeg": 0.0,
         "polygon": [
           [
-            -2.65,
-            2.98
+            -2.72,
+            2.7
           ],
           [
-            -2.65,
-            -2.44
+            -2.72,
+            -2.18
           ],
           [
-            -1.7,
-            -2.44
+            -1.75,
+            -2.18
           ],
           [
-            -1.7,
-            -2.52
+            -1.75,
+            -3.58
           ],
           [
-            1.7,
-            -2.52
+            1.75,
+            -3.58
           ],
           [
-            1.7,
-            -2.44
+            1.75,
+            -2.18
           ],
           [
-            2.65,
-            -2.44
+            2.72,
+            -2.18
           ],
           [
-            2.65,
-            2.98
+            2.72,
+            2.7
           ]
         ]
       }
     },
     {
       "id": "seaside_villa_suite",
-      "version": "20261214-v2347",
+      "version": "20261214-v2348",
       "label": "海景别墅套房",
       "shortLabel": "海景别墅",
-      "erp": "seaside_villa_suite_erp.jpg",
+      "erp": "seaside_villa_suite_vista_v3.jpg",
       "depth": "seaside_villa_suite_depth.png",
-      "alive": "seaside_villa_suite_alive.png",
-      "sky": "seaside_villa_suite_sky.jpg",
+      "alive": "seaside_villa_suite_vista_v3_alive.png",
+      "sky": "seaside_villa_suite_vista_v3_sky.jpg",
       "skyBand": [
-        0.04,
+        0.02,
         0.492
       ],
       "skyTurnsPerHour": 16,
       "full3dArch": true,
-      "dMinM": 1.2,
-      "dMaxM": 5.8,
+      "dMinM": 1.15,
+      "dMaxM": 6.0,
       "floorY": -1.8,
       "yawOffsetDeg": 0,
       "props": [],
       "meshes": [
         {
-          "id": "villa3d_floor_deck",
-          "mesh": "meshes/villa3d_floor_deck.sm3d",
-          "texture": "meshes/villa3d_floor_deck_albedo.jpg",
-          "normal": "meshes/villa3d_floor_deck_normal.jpg",
-          "orm": "meshes/villa3d_floor_deck_orm.jpg",
+          "id": "villa_v3_floor",
+          "mesh": "meshes/villa_v3_floor.sm3d",
+          "texture": "meshes/villa_v3_floor_albedo.jpg",
+          "normal": "meshes/villa_v3_floor_normal.jpg",
+          "orm": "meshes/villa_v3_floor_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -412,11 +467,11 @@
           "archShell": true
         },
         {
-          "id": "villa3d_walls_ceil",
-          "mesh": "meshes/villa3d_walls_ceil.sm3d",
-          "texture": "meshes/villa3d_walls_ceil_albedo.jpg",
-          "normal": "meshes/villa3d_walls_ceil_normal.jpg",
-          "orm": "meshes/villa3d_walls_ceil_orm.jpg",
+          "id": "villa_v3_walls",
+          "mesh": "meshes/villa_v3_walls.sm3d",
+          "texture": "meshes/villa_v3_walls_albedo.jpg",
+          "normal": "meshes/villa_v3_walls_normal.jpg",
+          "orm": "meshes/villa_v3_walls_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -429,11 +484,11 @@
           "archShell": true
         },
         {
-          "id": "villa3d_trim_balcony",
-          "mesh": "meshes/villa3d_trim_balcony.sm3d",
-          "texture": "meshes/villa3d_trim_balcony_albedo.jpg",
-          "normal": "meshes/villa3d_trim_balcony_normal.jpg",
-          "orm": "meshes/villa3d_trim_balcony_orm.jpg",
+          "id": "villa_v3_ceil",
+          "mesh": "meshes/villa_v3_ceil.sm3d",
+          "texture": "meshes/villa_v3_ceil_albedo.jpg",
+          "normal": "meshes/villa_v3_ceil_normal.jpg",
+          "orm": "meshes/villa_v3_ceil_orm.jpg",
           "pos": [
             0.0,
             -1.8,
@@ -446,15 +501,15 @@
           "archShell": true
         },
         {
-          "id": "villa_white_bed",
-          "mesh": "meshes/villa_white_bed.sm3d",
-          "texture": "meshes/villa_white_bed_albedo.jpg",
-          "normal": "meshes/villa_white_bed_normal.jpg",
-          "orm": "meshes/villa_white_bed_orm.jpg",
+          "id": "villa_v3_bed_frame",
+          "mesh": "meshes/furn_v3_bed_frame.sm3d",
+          "texture": "meshes/villa_v3_bed_frame_albedo.jpg",
+          "normal": "meshes/villa_v3_bed_frame_normal.jpg",
+          "orm": "meshes/furn_v3_bed_frame_orm.jpg",
           "pos": [
-            -0.7,
+            0.0,
             -1.8,
-            1.68
+            1.56
           ],
           "yawDeg": 0,
           "scale": 1.0,
@@ -462,111 +517,165 @@
           "bakedGi": true
         },
         {
-          "id": "teak_coffee_table",
-          "mesh": "meshes/teak_coffee_table.sm3d",
-          "texture": "meshes/teak_coffee_table_albedo.jpg",
-          "normal": "meshes/teak_coffee_table_normal.jpg",
-          "orm": "meshes/teak_coffee_table_orm.jpg",
+          "id": "villa_v3_bed_linens",
+          "mesh": "meshes/furn_v3_bed_linens.sm3d",
+          "texture": "meshes/villa_v3_bed_linens_albedo.jpg",
+          "normal": "meshes/villa_v3_bed_linens_normal.jpg",
+          "orm": "meshes/furn_v3_bed_linens_orm.jpg",
           "pos": [
-            1.46,
+            0.0004,
+            -1.8,
+            1.4735
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "archShell": true
+        },
+        {
+          "id": "villa_v3_nightstand_L",
+          "mesh": "meshes/furn_v3_nightstand.sm3d",
+          "texture": "meshes/villa_v3_nightstand_albedo.jpg",
+          "normal": "meshes/villa_v3_nightstand_normal.jpg",
+          "orm": "meshes/furn_v3_nightstand_orm.jpg",
+          "pos": [
+            -1.47,
+            -1.8,
+            2.28
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true
+        },
+        {
+          "id": "villa_v3_lamp_L",
+          "mesh": "meshes/furn_v3_lamp.sm3d",
+          "texture": "meshes/villa_v3_lamp_albedo.jpg",
+          "normal": "meshes/villa_v3_lamp_normal.jpg",
+          "orm": "meshes/furn_v3_lamp_orm.jpg",
+          "pos": [
+            -1.47,
+            -1.8,
+            2.3
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "doubleSided": true,
+          "archShell": true
+        },
+        {
+          "id": "villa_v3_nightstand_R",
+          "mesh": "meshes/furn_v3_nightstand.sm3d",
+          "texture": "meshes/villa_v3_nightstand_albedo.jpg",
+          "normal": "meshes/villa_v3_nightstand_normal.jpg",
+          "orm": "meshes/furn_v3_nightstand_orm.jpg",
+          "pos": [
+            1.47,
+            -1.8,
+            2.28
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true
+        },
+        {
+          "id": "villa_v3_lamp_R",
+          "mesh": "meshes/furn_v3_lamp.sm3d",
+          "texture": "meshes/villa_v3_lamp_albedo.jpg",
+          "normal": "meshes/villa_v3_lamp_normal.jpg",
+          "orm": "meshes/furn_v3_lamp_orm.jpg",
+          "pos": [
+            1.47,
+            -1.8,
+            2.3
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "doubleSided": true,
+          "archShell": true
+        },
+        {
+          "id": "villa_v3_woven_rug",
+          "mesh": "meshes/furn_v3_woven_rug.sm3d",
+          "texture": "meshes/villa_v3_woven_rug_albedo.jpg",
+          "normal": "meshes/villa_v3_woven_rug_normal.jpg",
+          "orm": "meshes/furn_v3_woven_rug_orm.jpg",
+          "pos": [
+            0.0,
+            -1.8,
+            1.08
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true,
+          "archShell": true
+        },
+        {
+          "id": "villa_v3_lounge_chair_1",
+          "mesh": "meshes/furn_v3_lounge_chair.sm3d",
+          "texture": "meshes/villa_v3_lounge_chair_albedo.jpg",
+          "normal": "meshes/villa_v3_lounge_chair_normal.jpg",
+          "orm": "meshes/furn_v3_lounge_chair_orm.jpg",
+          "pos": [
+            -1.92,
+            -1.8,
+            -0.88
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true
+        },
+        {
+          "id": "villa_v3_lounge_chair_2",
+          "mesh": "meshes/furn_v3_lounge_chair.sm3d",
+          "texture": "meshes/villa_v3_lounge_chair_albedo.jpg",
+          "normal": "meshes/villa_v3_lounge_chair_normal.jpg",
+          "orm": "meshes/furn_v3_lounge_chair_orm.jpg",
+          "pos": [
+            -2.06,
+            -1.8,
+            0.42
+          ],
+          "yawDeg": 0,
+          "scale": 1.0,
+          "shadowRadiusM": 0,
+          "bakedGi": true
+        },
+        {
+          "id": "villa_v3_coffee_table",
+          "mesh": "meshes/furn_v3_coffee_table.sm3d",
+          "texture": "meshes/villa_v3_coffee_table_albedo.jpg",
+          "normal": "meshes/villa_v3_coffee_table_normal.jpg",
+          "orm": "meshes/furn_v3_coffee_table_orm.jpg",
+          "pos": [
+            -1.12,
             -1.8,
             -0.3
           ],
-          "yawDeg": 90,
-          "scale": 1.0,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "villa3d_cabinet",
-          "mesh": "meshes/villa3d_cabinet.sm3d",
-          "texture": "meshes/villa3d_cabinet_albedo.jpg",
-          "normal": "meshes/villa3d_cabinet_normal.jpg",
-          "orm": "meshes/villa3d_cabinet_orm.jpg",
-          "pos": [
-            -2.9,
-            -1.8,
-            -0.42
-          ],
-          "yawDeg": 90,
-          "scale": 0.84,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "villa3d_nightstand_l",
-          "mesh": "meshes/villa3d_nightstand.sm3d",
-          "texture": "meshes/villa3d_nightstand_albedo.jpg",
-          "normal": "meshes/villa3d_nightstand_normal.jpg",
-          "orm": "meshes/villa3d_nightstand_orm.jpg",
-          "pos": [
-            -2.14,
-            -1.8,
-            2.4
-          ],
           "yawDeg": 0,
           "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true
         },
         {
-          "id": "villa3d_nightstand_r",
-          "mesh": "meshes/villa3d_nightstand.sm3d",
-          "texture": "meshes/villa3d_nightstand_albedo.jpg",
-          "normal": "meshes/villa3d_nightstand_normal.jpg",
-          "orm": "meshes/villa3d_nightstand_orm.jpg",
+          "id": "villa_v3_ceramic_vase",
+          "mesh": "meshes/furn_v3_ceramic_vase.sm3d",
+          "texture": "meshes/villa_v3_ceramic_vase_albedo.jpg",
+          "normal": "meshes/villa_v3_ceramic_vase_normal.jpg",
+          "orm": "meshes/furn_v3_ceramic_vase_orm.jpg",
           "pos": [
-            0.74,
+            -1.08,
             -1.8,
-            2.4
-          ],
-          "yawDeg": 0,
-          "scale": 1.0,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "villa3d_armchair_1",
-          "mesh": "meshes/villa3d_armchair.sm3d",
-          "texture": "meshes/villa3d_armchair_albedo.jpg",
-          "normal": "meshes/villa3d_armchair_normal.jpg",
-          "orm": "meshes/villa3d_armchair_orm.jpg",
-          "pos": [
-            2.5,
-            -1.8,
-            0.48
-          ],
-          "yawDeg": -58,
-          "scale": 0.88,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "villa3d_armchair_2",
-          "mesh": "meshes/villa3d_armchair.sm3d",
-          "texture": "meshes/villa3d_armchair_albedo.jpg",
-          "normal": "meshes/villa3d_armchair_normal.jpg",
-          "orm": "meshes/villa3d_armchair_orm.jpg",
-          "pos": [
-            2.5,
-            -1.8,
-            -0.96
-          ],
-          "yawDeg": -125,
-          "scale": 0.88,
-          "shadowRadiusM": 0,
-          "bakedGi": true
-        },
-        {
-          "id": "villa3d_decor_props",
-          "mesh": "meshes/villa3d_decor_props.sm3d",
-          "texture": "meshes/villa3d_decor_props_albedo.jpg",
-          "normal": "meshes/villa3d_decor_props_normal.jpg",
-          "orm": "meshes/villa3d_decor_props_orm.jpg",
-          "pos": [
-            0.0,
-            -1.8,
-            0.0
+            -0.44
           ],
           "yawDeg": 0,
           "scale": 1.0,
@@ -575,51 +684,52 @@
           "archShell": true
         },
         {
-          "id": "villa3d_plant_terrace",
-          "mesh": "meshes/villa3d_plant_terrace.sm3d",
-          "texture": "meshes/villa3d_plant_terrace_albedo.jpg",
-          "normal": "meshes/villa3d_plant_terrace_normal.jpg",
-          "orm": "meshes/villa3d_plant_terrace_orm.jpg",
+          "id": "villa_v3_planter_pot",
+          "mesh": "meshes/furn_v3_planter_pot.sm3d",
+          "texture": "meshes/villa_v3_planter_pot_albedo.jpg",
+          "normal": "meshes/villa_v3_planter_pot_normal.jpg",
+          "orm": "meshes/furn_v3_planter_pot_orm.jpg",
           "pos": [
-            2.36,
+            2.14,
             -1.8,
-            -3.76
+            -1.48
           ],
-          "yawDeg": -35,
-          "scale": 1.22,
+          "yawDeg": 0,
+          "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true,
-          "doubleSided": true
+          "archShell": true
         },
         {
-          "id": "villa3d_plant_interior",
-          "mesh": "meshes/villa3d_plant_interior.sm3d",
-          "texture": "meshes/villa3d_plant_interior_albedo.jpg",
-          "normal": "meshes/villa3d_plant_interior_normal.jpg",
-          "orm": "meshes/villa3d_plant_interior_orm.jpg",
+          "id": "villa_v3_planter_leaves",
+          "mesh": "meshes/furn_v3_planter_leaves.sm3d",
+          "texture": "meshes/villa_v3_planter_leaves_albedo.jpg",
+          "normal": "meshes/villa_v3_planter_leaves_normal.jpg",
+          "orm": "meshes/furn_v3_planter_leaves_orm.jpg",
           "pos": [
-            2.44,
+            2.14,
             -1.8,
-            -2.02
+            -1.48
           ],
-          "yawDeg": 42,
-          "scale": 0.88,
+          "yawDeg": 0,
+          "scale": 1.0,
           "shadowRadiusM": 0,
           "bakedGi": true,
-          "doubleSided": true
+          "doubleSided": true,
+          "archShell": true
         }
       ],
       "roomMetrics": {
         "floorY": -1.8,
-        "ceilY": 1.4,
-        "roomHeightM": 3.2,
-        "frontWallDistM": 2.65,
-        "leftWallDistM": 3.25,
-        "rightWallDistM": 3.25,
-        "backWallDistM": 2.85,
-        "minWallDistM": 2.65,
-        "safeStageDistM": 1.72,
-        "safeWalkRadiusM": 1.5,
+        "ceilY": 1.35,
+        "roomHeightM": 3.15,
+        "frontWallDistM": 2.16,
+        "leftWallDistM": 2.82,
+        "rightWallDistM": 2.82,
+        "backWallDistM": 2.68,
+        "minWallDistM": 2.16,
+        "safeStageDistM": 1.62,
+        "safeWalkRadiusM": 1.15,
         "isOutdoor": false
       },
       "lighting": {
@@ -701,61 +811,45 @@
         "offsetZ": 0.0
       },
       "roomBox": {
-        "front": 4.52,
-        "back": 2.82,
-        "left": 3.22,
-        "right": 3.22,
+        "front": 3.58,
+        "back": 2.7,
+        "left": 2.78,
+        "right": 2.78,
         "floorY": -1.8,
-        "ceilY": 1.4,
+        "ceilY": 1.35,
         "yawDeg": 0.0,
         "polygon": [
           [
-            -3.22,
-            2.82
+            -2.78,
+            2.7
           ],
           [
-            -3.22,
-            -2.58
+            -2.78,
+            -2.14
           ],
           [
-            -2.44,
-            -2.58
+            -1.98,
+            -2.14
           ],
           [
-            -2.44,
-            -2.8
+            -1.98,
+            -3.58
           ],
           [
-            -3.2,
-            -2.8
+            1.98,
+            -3.58
           ],
           [
-            -3.2,
-            -4.52
+            1.98,
+            -2.14
           ],
           [
-            3.2,
-            -4.52
+            2.78,
+            -2.14
           ],
           [
-            3.2,
-            -2.8
-          ],
-          [
-            2.44,
-            -2.8
-          ],
-          [
-            2.44,
-            -2.58
-          ],
-          [
-            3.22,
-            -2.58
-          ],
-          [
-            3.22,
-            2.82
+            2.78,
+            2.7
           ]
         ]
       }
