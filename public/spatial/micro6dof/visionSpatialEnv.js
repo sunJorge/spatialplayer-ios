@@ -313,57 +313,63 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
     seaside_villa_suite: {
       id: 'seaside_villa_suite',
       label: '海景别墅套房',
+      full3dArch: true,
       erp: 'seaside_villa_suite_erp.jpg',
       depth: 'seaside_villa_suite_depth.png',
-      dMinM: 1.23,
-      dMaxM: 4.93,
+      alive: 'seaside_villa_suite_alive.png',
+      dMinM: 1.2,
+      dMaxM: 5.8,
       floorY: -1.35,
-      ceilY: 1.817,
-      rx: 3.93,
-      rz: 1.97,
+      ceilY: 1.75,
+      rx: 3.2,
+      rz: 2.8,
       yawOffsetDeg: -90,
-      exposure: 0.98,
+      exposure: 1.0,
       fallbackTheme: 3,
       roomBox: {
-        front: 1.28,
-        back: 1.97,
-        left: 3.93,
-        right: 2.319,
+        front: 4.52,
+        back: 2.78,
+        left: 3.18,
+        right: 3.18,
         floorY: -1.35,
-        ceilY: 1.817,
+        ceilY: 1.75,
         yawDeg: 0.0,
         polygon: [
-          [-3.93, -0.762],
-          [-1.635, -0.762],
-          [-1.635, -1.28],
-          [2.319, -1.28],
-          [2.319, 0.767],
-          [1.314, 0.767],
-          [1.314, 1.97],
-          [-3.93, 1.97],
+          [-3.18, 2.78],
+          [-3.18, -2.54],
+          [-2.4, -2.54],
+          [-2.4, -2.76],
+          [-3.16, -2.76],
+          [-3.16, -4.48],
+          [3.16, -4.48],
+          [3.16, -2.76],
+          [2.4, -2.76],
+          [2.4, -2.54],
+          [3.18, -2.54],
+          [3.18, 2.78],
         ],
       },
       roomMetrics: {
         floorY: -1.35,
-        ceilY: 1.817,
-        roomHeightM: 3.167,
-        frontWallDistM: 1.312,
-        leftWallDistM: 3.981,
-        rightWallDistM: 2.376,
-        backWallDistM: 2.02,
-        minWallDistM: 1.296,
-        safeStageDistM: 1.12,
-        safeWalkRadiusM: 0.713,
+        ceilY: 1.75,
+        roomHeightM: 3.1,
+        frontWallDistM: 2.6,
+        leftWallDistM: 3.2,
+        rightWallDistM: 3.2,
+        backWallDistM: 2.8,
+        minWallDistM: 2.6,
+        safeStageDistM: 1.62,
+        safeWalkRadiusM: 1.45,
         isOutdoor: false,
       },
       lighting: {
-        ambientRgb: [1.1728, 1.005, 0.8222],
-        keyRgb: [0.9094, 1.0024, 1.0882],
-        keyDir: [0.168, 0.25, -0.954],
-        colorTempK: 5318,
-        meanLumaLin: 0.384,
-        contrast: 4.072,
-        saturation: 0.1961,
+        ambientRgb: [1.08, 1.01, 0.92],
+        keyRgb: [1.06, 1.01, 0.93],
+        keyDir: [0.24, 0.5, -0.832],
+        colorTempK: 5550,
+        meanLumaLin: 0.42,
+        contrast: 3.45,
+        saturation: 0.2,
         daylight: true,
       },
       defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
@@ -1514,22 +1520,25 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
       const meshUrlOpts = meshVer === roomVersion ? urlOpts : { ...urlOpts, version: meshVer };
       const pos = Array.isArray(m.pos) && m.pos.length >= 3
         ? [
-          Number(m.pos[0]) || 0,
+          Number.isFinite(Number(m.pos[0])) ? Number(m.pos[0]) : 0,
           Number.isFinite(Number(m.pos[1])) ? Number(m.pos[1]) : floorY,
-          Number(m.pos[2]) || -1.6,
+          Number.isFinite(Number(m.pos[2])) ? Number(m.pos[2]) : -1.6,
         ]
         : [
-          Number(m.x) || 0,
+          Number.isFinite(Number(m.x)) ? Number(m.x) : 0,
           Number.isFinite(Number(m.y)) ? Number(m.y) : floorY,
-          Number(m.z) || -1.6,
+          Number.isFinite(Number(m.z)) ? Number(m.z) : -1.6,
         ];
       const rawScale = Number(m.scale ?? m.scaleM ?? 1.0);
       const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 1.0;
-      const rawShadow = Number(m.shadowRadiusM ?? m.shadow_radius_m ?? m.shadowRadius ?? 0.55);
-      const shadowRadiusM = Number.isFinite(rawShadow) && rawShadow > 0 ? rawShadow : 0.55;
+      const hasExplicitShadow =
+        m.shadowRadiusM !== undefined || m.shadow_radius_m !== undefined || m.shadowRadius !== undefined;
+      const rawShadow = hasExplicitShadow ? Number(m.shadowRadiusM ?? m.shadow_radius_m ?? m.shadowRadius) : 0.55;
+      const shadowRadiusM = Number.isFinite(rawShadow) && rawShadow >= 0 ? rawShadow : 0.55;
       const doubleSided = Boolean(
         m.doubleSided ?? m.double_sided ?? m.twoSided ?? m.two_sided ?? false
       );
+      const bakedGi = Boolean(m.bakedGi ?? m.baked_gi ?? false);
       return {
         id: String(m.id || `${id}_mesh_${idx}`),
         mesh: meshFile,
@@ -1545,6 +1554,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
         scale,
         shadowRadiusM,
         doubleSided,
+        bakedGi,
       };
     })
     .filter(Boolean);
@@ -1589,6 +1599,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
   const rainAmt = Number.isFinite(Number(src.rain)) ? Math.max(0, Math.min(1.5, Number(src.rain))) : 0;
   const snowAmt = Number.isFinite(Number(src.snow)) ? Math.max(0, Math.min(1.5, Number(src.snow))) : 0;
   const outsideInf = Boolean(src.outsideInf) && Boolean(aliveRaw);
+  const full3dArch = Boolean(src.full3dArch ?? src.full_3d_arch ?? src.skyBackdropOnly ?? fb.full3dArch ?? false);
   const rawYaw = src.yawOffsetDeg ?? src.yaw_offset_deg;
   const yawOffsetDeg = (Number.isFinite(Number(rawYaw)) && (Number(rawYaw) !== 0 || !(id === 'alpine_terrace' || id === 'sky_lounge')))
     ? Number(rawYaw)
@@ -1623,6 +1634,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     rainAmt,
     snowAmt,
     outsideInf,
+    full3dArch,
     dMinM: Math.max(0.35, Number(src.dMinM ?? src.d_min_m ?? src.depthMinM ?? fb.dMinM ?? 1.15) || 1.15),
     dMaxM: Math.max(2.0, Number(src.dMaxM ?? src.d_max_m ?? src.depthMaxM ?? fb.dMaxM ?? 28.0) || 28.0),
     floorY,
@@ -2120,6 +2132,7 @@ uniform vec3 uSkyBand; // (top row fraction, bottom row fraction, rotation phase
 uniform float uRainAmt; // Claude branch: falling rain strength inside the alive B (window glass) mask
 uniform float uSnowAmt; // Claude branch: falling snow strength inside the alive B (window glass) mask
 uniform float uOutsideInf; // Claude branch: 1 = sample the alive B (window) view at infinity
+uniform float uFull3dSkyOnly; // Full-3D architectural room: 1 = infinite view-ray exterior sky dome (depthWrite=false)
 out vec4 outColor;
 
 vec3 srgbToLinear(vec3 c) {
@@ -2134,6 +2147,29 @@ vec3 linearToSrgb(vec3 lin) {
   vec3 lo = c * 12.92;
   vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
   return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+}
+
+vec3 srgbToLinearMesh(vec3 c) {
+  vec3 cc = clamp(c, 0.0, 1.0);
+  vec3 lo = cc / 12.92;
+  vec3 hi = pow(max((cc + 0.055) / 1.055, vec3(1e-6)), vec3(2.4));
+  return mix(lo, hi, step(vec3(0.04045), cc));
+}
+
+vec3 linearToSrgbMesh(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+}
+
+vec3 softShoulderSdrMesh(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  if (y <= 0.82) return clamp(c, 0.0, 1.0);
+  float head = 0.18;
+  float yOut = 0.82 + head * ((y - 0.82) / ((y - 0.82) + head));
+  return clamp(c * (yOut / max(y, 1e-6)), 0.0, 1.0);
 }
 
 vec3 linearToSrgbExtended(vec3 lin) {
@@ -2164,8 +2200,10 @@ vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
   vec3 wbTint = mix(vec3(1.0), safeTint, uHdrActive > 0.5 ? 0.22 : 0.08);
   lin *= wbTint;
   float dist = length(vWorldPos - uWinCenterW);
-  vec3 bounce = safeTint * clamp(uVideoLuma, 0.0, 0.85) * 0.14 * exp(-(dist * dist) / 3.2) * (0.4 + 0.6 * uHdrActive);
-  lin += bounce;
+  if (uFull3dSkyOnly < 0.5) {
+    vec3 bounce = safeTint * clamp(uVideoLuma, 0.0, 0.85) * 0.14 * exp(-(dist * dist) / 3.2) * (0.4 + 0.6 * uHdrActive);
+    lin += bounce;
+  }
   if (uRoomHdrPeak > 1.02) {
     float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
     float hiT = smoothstep(0.58, 1.0, max(preDimLuma, y));
@@ -2254,7 +2292,7 @@ void main() {
   vec3 baseSrgb;
   if (uTexReady == 1) {
     if (uUseAnalyticalErp > 0.5) {
-      vec3 d = normalize(vWorldPos);
+      vec3 d = uFull3dSkyOnly > 0.5 ? normalize(vWorldPos - cameraPosition) : normalize(vWorldPos);
       float uRaw = atan(d.x, -d.z) / 6.28318530718 + uCenterOffset;
       float u1 = fract(uRaw);
       float u2 = fract(uRaw + 0.5);
@@ -2265,7 +2303,7 @@ void main() {
       vec2 ddy2 = vec2(dFdy(u2), dFdy(vErp));
       vec2 ddx = (abs(ddx1.x) < abs(ddx2.x)) ? ddx1 : ddx2;
       vec2 ddy = (abs(ddy1.x) < abs(ddy2.x)) ? ddy1 : ddy2;
-      if (uOutsideInf > 0.5 && uHasAlive > 0.5) {
+      if (uFull3dSkyOnly < 0.5 && uOutsideInf > 0.5 && uHasAlive > 0.5) {
         // Claude branch: the view through the window (alive B) is far away, so sample it by the eye's view direction
         // (no head-motion parallax, zero stereo disparity) while the frame and walls stay on the room box. At the
         // capture point both mappings coincide, so the neutral view is unchanged.
@@ -2506,6 +2544,7 @@ uniform vec3 uWinCenterW;
 uniform float uScRgbOutput;
 uniform float uHasSh9;
 uniform vec3 uSh9[9];
+uniform float uBakedGi;
 out vec4 outColor;
 
 vec2 dirToErpUvFlipY(vec3 d) {
@@ -2551,6 +2590,29 @@ vec3 F_Schlick(float cosTheta, vec3 F0) {
 
 vec3 F_SchlickRoughness(float cosTheta, vec3 F0, float r) {
   return F0 + (max(vec3(1.0 - r), F0) - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+vec3 srgbToLinearMesh(vec3 c) {
+  vec3 cc = clamp(c, 0.0, 1.0);
+  vec3 lo = cc / 12.92;
+  vec3 hi = pow(max((cc + 0.055) / 1.055, vec3(1e-6)), vec3(2.4));
+  return mix(lo, hi, step(vec3(0.04045), cc));
+}
+
+vec3 linearToSrgbMesh(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  vec3 lo = c * 12.92;
+  vec3 hi = 1.055 * pow(max(c, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  return clamp(mix(lo, hi, step(vec3(0.0031308), c)), 0.0, 1.0);
+}
+
+vec3 softShoulderSdrMesh(vec3 lin) {
+  vec3 c = max(lin, vec3(0.0));
+  float y = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  if (y <= 0.82) return clamp(c, 0.0, 1.0);
+  float head = 0.18;
+  float yOut = 0.82 + head * ((y - 0.82) / ((y - 0.82) + head));
+  return clamp(c * (yOut / max(y, 1e-6)), 0.0, 1.0);
 }
 
 vec3 linearToSrgbExtended(vec3 lin) {
@@ -2600,6 +2662,30 @@ void main() {
 
   // Backward-compatible v1 diffuse path for meshes without PBR normal/ORM maps
   if (uHasNormal < 0.5 && uHasOrm < 0.5) {
+    if (uBakedGi > 0.5) {
+      vec3 bakedLin = srgbToLinearMesh(albedoSrgb);
+      float preDimLuma = dot(bakedLin, vec3(0.2126, 0.7152, 0.0722));
+      float expAdapt = uHdrActive > 0.5
+        ? (uExposure * mix(0.86, 1.06, smoothstep(0.08, 0.45, safeVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35))
+        : uExposure;
+      vec3 wbTint = mix(vec3(1.0), safeTint, uHdrActive > 0.5 ? 0.22 : 0.08);
+      vec3 toWinB = uWinCenterW - vWorldPos;
+      float distB = length(toWinB);
+      float nWinB = max(dot(N, distB > 1e-4 ? (toWinB / distB) : vec3(0.0, 0.0, 1.0)), 0.0);
+      vec3 bounceB = safeTint * safeVideoLuma * 0.24 * nWinB / (1.0 + 0.45 * distB * distB);
+      vec3 linB = bakedLin * expAdapt * wbTint + bakedLin * bounceB;
+      if (uRoomHdrPeak > 1.02) {
+        float y = dot(linB, vec3(0.2126, 0.7152, 0.0722));
+        float hiT = smoothstep(0.58, 1.0, max(preDimLuma, y));
+        linB *= 1.0 + (uRoomHdrPeak - 1.0) * hiT * hiT * 0.92;
+      }
+      if (uScRgbOutput > 0.5) {
+        outColor = vec4(linearToSrgbExtended(linB), 1.0);
+      } else {
+        outColor = vec4(linearToSrgbMesh(softShoulderSdrMesh(linB)), 1.0);
+      }
+      return;
+    }
     float hemi = 0.5 + 0.5 * N.y;
     float keyDot = max(dot(N, normalize(vec3(0.25, 0.72, 0.65))), 0.0);
     float rimDot = max(dot(N, normalize(vec3(-0.35, 0.35, -0.86))), 0.0);
@@ -2629,7 +2715,9 @@ void main() {
     return;
   }
 
-  vec3 albedo = pow(max(albedoSrgb, vec3(1e-6)), vec3(2.2)) * step(vec3(1e-6), albedoSrgb);
+  vec3 albedo = uBakedGi > 0.5
+    ? srgbToLinearMesh(albedoSrgb)
+    : (pow(max(albedoSrgb, vec3(1e-6)), vec3(2.2)) * step(vec3(1e-6), albedoSrgb));
   if (uHasNormal > 0.5) {
     vec3 T = vWorldTangent - N * dot(N, vWorldTangent);
     float tLen = length(T);
@@ -2662,6 +2750,7 @@ void main() {
   float HdotV = max(dot(H, V), 0.0);
 
   vec3 direct = vec3(0.0);
+  vec3 directSpec = vec3(0.0);
   if (NdotL > 0.0) {
     float D = D_GGX(NdotH, roughness);
     float G = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
@@ -2669,6 +2758,7 @@ void main() {
     vec3 spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
     direct = (kD * albedo / PI + spec) * uKeyColor * NdotL;
+    directSpec = spec * uKeyColor * NdotL * 0.38 * ao;
   }
 
   // Soft 2nd fill light from spatial video window illuminating nearby 3D PBR furniture
@@ -2728,6 +2818,23 @@ void main() {
   float expAdapt = uHdrActive > 0.5
     ? (uExposure * mix(0.86, 1.06, smoothstep(0.08, 0.45, safeVideoLuma)) * pow(2.0, clamp(uUserBright, -0.35, 0.35) * 0.35))
     : uExposure;
+  if (uBakedGi > 0.5) {
+    vec3 wbTint = mix(vec3(1.0), safeTint, uHdrActive > 0.5 ? 0.22 : 0.08);
+    vec3 bakedDiff = kD_env * albedo * mix(0.88, 1.0, ao);
+    float preDimLuma = dot(bakedDiff, vec3(0.2126, 0.7152, 0.0722));
+    vec3 linBaked = (bakedDiff + specularIBL * 0.55 + directSpec) * expAdapt * wbTint + winFill * mix(0.50, 1.0, ao);
+    if (uRoomHdrPeak > 1.02) {
+      float y = dot(linBaked, vec3(0.2126, 0.7152, 0.0722));
+      float hiT = smoothstep(0.58, 1.0, max(preDimLuma, y));
+      linBaked *= 1.0 + (uRoomHdrPeak - 1.0) * hiT * hiT * 0.92;
+    }
+    if (uScRgbOutput > 0.5) {
+      outColor = vec4(linearToSrgbExtended(linBaked), 1.0);
+    } else {
+      outColor = vec4(linearToSrgbMesh(softShoulderSdrMesh(linBaked)), 1.0);
+    }
+    return;
+  }
   vec3 color = (direct + winFill) * mix(0.45, 1.0, ao) + diffuseIBL + specularIBL;
   vec3 mapped = acesToneMapHdr(color * expAdapt * 0.96, uRoomHdrPeak);
   if (uScRgbOutput > 0.5) {
@@ -3876,6 +3983,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         uRainAmt: { value: 0.0 },
         uSnowAmt: { value: 0.0 },
         uOutsideInf: { value: 0.0 },
+        uFull3dSkyOnly: { value: 0.0 },
       },
       side: THREE.FrontSide,
       depthWrite: true,
@@ -3903,8 +4011,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._disposables.push(panoGeom, this._panoBoxMesh.geometry, this._panoMat);
 
     // 0b. Layered Photorealistic Foreground Reference Props Group (legacy manifest props[] + grounded radial contact shadow discs)
+    // Keep group renderOrder=0 so child leaf renderOrders (-9/-8/-7/-6) sort cleanly AFTER _panoBoxMesh/_panoSkyMesh (-22)!
     this._propsGroup = new THREE.Group();
-    this._propsGroup.renderOrder = -7;
+    this._propsGroup.renderOrder = 0;
     this._propUnitQuadGeom = new THREE.PlaneGeometry(1, 1);
     this._propShadowGeom = new THREE.PlaneGeometry(1, 1);
     this._propShadowGeom.rotateX(-Math.PI * 0.5);
@@ -3921,8 +4030,9 @@ export class VisionSpatialEnvironment extends THREE.Group {
     this._disposables.push(this._propUnitQuadGeom, this._propShadowGeom, this._propShadowMat);
 
     // 0c. Real 3D Volumetric Furniture Meshes Group (`spatial_rooms_manifest/2` meshes[] .sm3d + _albedo.jpg + oriented footprint contact shadow)
+    // Keep group renderOrder=0 so child mesh renderOrder=-8 sorts strictly AFTER _panoBoxMesh/_panoSkyMesh (-22)!
     this._roomMeshesGroup = new THREE.Group();
-    this._roomMeshesGroup.renderOrder = -8;
+    this._roomMeshesGroup.renderOrder = 0;
     this._roomMeshPlaceholderGeom = new THREE.BufferGeometry();
     this._roomMeshShadowMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
@@ -4600,6 +4710,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
       isRealRoom: isReal6DofRoomId(this.envId),
       hasDepthDisplaced: Boolean(this._activeShellHasDepth),
       exactRoomBox: Boolean(this._activeRoomBox),
+      full3dArch: Boolean(entry?.full3dArch),
       shellVertexCount: this._panoGeom ? this._panoGeom.getAttribute('position').count : 0,
       meshGrid: [ROOM_SHELL_SEGMENTS_W, ROOM_SHELL_SEGMENTS_H],
       activePropsCount: this._activePropEntries.length,
@@ -4991,6 +5102,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
           uScRgbOutput: { value: h.scRgbOutput },
           uHasSh9: { value: hasSh9 ? 1.0 : 0.0 },
           uSh9: { value: sh9Vecs.map((v) => v.clone()) },
+          uBakedGi: { value: spec.bakedGi ? 1.0 : 0.0 },
         },
         side: isThinFoliage ? THREE.DoubleSide : THREE.FrontSide,
         depthTest: true,
@@ -5005,18 +5117,22 @@ export class VisionSpatialEnvironment extends THREE.Group {
       meshObj.renderOrder = -8;
       meshObj.visible = false;
 
-      const shadowRadius = (Number.isFinite(spec.shadowRadiusM) && spec.shadowRadiusM > 0)
-        ? spec.shadowRadiusM
-        : 0.55;
-      const shadowMesh = new THREE.Mesh(this._propShadowGeom, this._roomMeshShadowMat);
-      shadowMesh.name = `${spec.id}_shadow`;
-      shadowMesh.position.set(px, py + 0.004, pz);
-      shadowMesh.rotation.y = (spec.yawDeg * Math.PI) / 180;
-      shadowMesh.scale.set(shadowRadius * 2, 1, shadowRadius * 2);
-      shadowMesh.renderOrder = -9;
-      shadowMesh.visible = false;
-
-      this._roomMeshesGroup.add(shadowMesh, meshObj);
+      const hasShadowDisc = Number.isFinite(spec.shadowRadiusM) && spec.shadowRadiusM > 0.01;
+      const shadowRadius = hasShadowDisc ? spec.shadowRadiusM : 0.0;
+      const shadowMesh = hasShadowDisc
+        ? new THREE.Mesh(this._propShadowGeom, this._roomMeshShadowMat)
+        : null;
+      if (shadowMesh) {
+        shadowMesh.name = `${spec.id}_shadow`;
+        shadowMesh.position.set(px, py + 0.004, pz);
+        shadowMesh.rotation.y = (spec.yawDeg * Math.PI) / 180;
+        shadowMesh.scale.set(shadowRadius * 2, 1, shadowRadius * 2);
+        shadowMesh.renderOrder = -9;
+        shadowMesh.visible = false;
+        this._roomMeshesGroup.add(shadowMesh, meshObj);
+      } else {
+        this._roomMeshesGroup.add(meshObj);
+      }
 
       const skipHeavyPbrMaps = Boolean(this._mobilePerf);
       const hasTexSpec = Boolean(texFetch && (texFetch.cacheKeyUrl || texFetch.primaryUrl));
@@ -5043,7 +5159,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         if (this._disposed || this.envId !== envId || !this._activeMeshEntries.includes(rec)) return;
         if (rec.geomLoaded && rec.texSettled && rec.normalSettled && rec.ormSettled) {
           meshObj.visible = true;
-          shadowMesh.visible = true;
+          if (shadowMesh) shadowMesh.visible = true;
           rec.loaded = true;
           if (this._onAssetLoaded) this._onAssetLoaded(envId);
         }
@@ -5058,7 +5174,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
         // Fit oriented contact AO shadow to real parsed .sm3d mesh footprint bbox + yawDeg when elongated or larger than shadowRadiusM
         const bMin = geomEntry.parsed?.bboxMin;
         const bMax = geomEntry.parsed?.bboxMax;
-        if (Array.isArray(bMin) && Array.isArray(bMax) && bMin.length >= 3 && bMax.length >= 3) {
+        if (shadowMesh && Array.isArray(bMin) && Array.isArray(bMax) && bMin.length >= 3 && bMax.length >= 3) {
           const sc = Math.max(0.1, Number(spec.scale) || 1.0);
           const spanX = Math.max(0, (bMax[0] - bMin[0]) * 0.5 * sc);
           const spanZ = Math.max(0, (bMax[2] - bMin[2]) * 0.5 * sc);
@@ -5268,7 +5384,12 @@ export class VisionSpatialEnvironment extends THREE.Group {
     // spatial video subject depth-test cleanly; alpine_terrace/sky_lounge keep depthWrite=false so their 1:1
     // architectural cedar deck / oak lounge overlays never Z-fight against the outer shell.
     const hasProceduralDeck = envId === 'alpine_terrace' || envId === 'sky_lounge';
-    this._panoMat.depthWrite = !hasProceduralDeck;
+    const isFull3dArch = Boolean(entry.full3dArch);
+    this._panoMat.depthWrite = !hasProceduralDeck && !isFull3dArch;
+    this._panoMat.depthTest = !isFull3dArch;
+    if (this._panoMat?.uniforms?.uFull3dSkyOnly) {
+      this._panoMat.uniforms.uFull3dSkyOnly.value = isFull3dArch ? 1.0 : 0.0;
+    }
 
     const rb = entry.roomBox;
     const useExactBox = Boolean(
