@@ -7045,6 +7045,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         volume: Float = 1.0,
         playbackRate: Float? = nil,
         videoBgRemoved: Bool? = nil,
+        showAvatarsInVr: Bool? = nil,
         localFileUrl: URL? = nil
     ) -> Double {
         guard isMetalReady else { return 0.0 }
@@ -12772,7 +12773,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeResPipe: MTLRenderPipelineState = useFloat16Pipes ? (splatResolveFloat16Pipeline ?? resPipe) : resPipe
         let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
         let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
-        let activeAvatarPipe: MTLRenderPipelineState? = useFloat16Pipes ? (avatarMeshFloat16Pipeline ?? avatarMeshPipeline) : avatarMeshPipeline
         let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
         let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
         let activeVrQuadPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrOverlayQuadFloat16Pipeline ?? vrOverlayQuadPipeline) : vrOverlayQuadPipeline
@@ -18580,7 +18580,7 @@ extension SpatialHdrMetalView {
                         let dstB = bBuf.contents().bindMemory(to: simd_float4x4.self, capacity: 64)
                         boneMats.withUnsafeBufferPointer { srcB in
                             if let base = srcB.baseAddress {
-                                dstB.assign(from: base, count: min(64, boneMats.count))
+                                dstB.update(from: base, count: min(64, boneMats.count))
                             }
                         }
                     }
@@ -18615,7 +18615,7 @@ extension SpatialHdrMetalView {
                             let dst = dynBuf.contents().bindMemory(to: Float.self, capacity: sm.baseVertexFloats.count)
                             sm.baseVertexFloats.withUnsafeBufferPointer { src in
                                 if let base = src.baseAddress {
-                                    dst.assign(from: base, count: sm.baseVertexFloats.count)
+                                    dst.update(from: base, count: sm.baseVertexFloats.count)
                                 }
                             }
                             for m in sm.morphs {
