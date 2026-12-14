@@ -12462,7 +12462,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, splatProbeLuma, hdrTuningVec.x)
         let roomHdrHarmony1 = SIMD4<Float>(splatAvgTint.x, splatAvgTint.y, splatAvgTint.z, 0.0)
         _ = SIMD4<Float>(anchorPos.x, anchorPos.y, anchorPos.z, bounceStrengthEff)
-        let activeManifestEntry3d = currentManifestEntryForEnv(envSpec.canonicalId)
         let roomAmbientTintVec = SpatialHdrMetalView.smartClipSceneHarmonyTint(
             envSpec: envSpec,
             spatialMeta: v2SpatialMeta,
