@@ -39,6 +39,7 @@ import { VrStatusNotices } from './vrStatusNotices.js';
 import { ScreenWakeLock } from './screenWakeLock.js';
 import { VrRemoteInput } from './vrRemoteInput.js';
 import { MonoToast } from './monoToast.js';
+import { createAvatarPanelUi } from './avatarPanelUi.js';
 import { AUDIO_ASSET_CACHE_NAME, SpatialAudioEngine } from './spatialAudio.js';
 import { initUpdaterAtBoot } from '../v2/appUpdater.js';
 import {
@@ -2024,6 +2025,8 @@ vrBoxUi.setServerModalState(
   state.serverBaseUrl ? `当前服务器: ${state.serverBaseUrl}` : '当前使用同源服务器'
 );
 
+let avatarPanelUi = null;
+
 try {
   const targetBootEnv = pendingInitialEnvParam || state.envId;
   // Native iOS/Android/Qiyu shells render the 3D spatial environment on Native Metal/GLES — mark spatialEnv
@@ -2074,6 +2077,20 @@ try {
       token: !state.usingNativeProxy ? (state.serverToken || '') : '',
       isClientBundleShell: isSlimClientBundleShell(),
     }),
+    avatarAssetUrlResolver: (relPath) => apiUrl(relPath),
+    onAvatarsChange(snap) {
+      if (avatarPanelUi) avatarPanelUi.render(snap);
+      syncNativePlayerV2Avatars();
+      if (snap && typeof snap.showAvatarsInVr === 'boolean' && snap.showAvatarsInVr !== state._lastSyncedShowAvatarsInVr) {
+        state._lastSyncedShowAvatarsInVr = snap.showAvatarsInVr;
+        syncNativePlayerV2ViewConfig();
+      }
+      if (state.ready) renderCurrentFrame(false);
+      else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+    },
+    onAvatarSpeechSync(ev) {
+      pushNativePlayerV2AvatarSpeech(ev);
+    },
     onEnvAssetLoaded() {
       if (state.ready) renderCurrentFrame(false);
       else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
@@ -2103,6 +2120,23 @@ try {
   }
   if (vrBoxUi.capsuleCanvas) {
     renderer.bindCapsuleCanvas(vrBoxUi.capsuleCanvas);
+  }
+  avatarPanelUi = createAvatarPanelUi({
+    getManager: () => renderer?.avatarManager || null,
+    getHeadPose: () => getHeadPose(),
+    onToast: (msg) => vrBoxUi.showToast(msg),
+    onSyncNative: () => syncNativePlayerV2Avatars(),
+  });
+  if (renderer?.avatarManager) {
+    renderer.avatarManager.loadManifest().then(() => {
+      if (!captureMode && qs.get('simSmoke') !== '1') {
+        return renderer.avatarManager.restorePersistedState();
+      }
+      return null;
+    }).then(() => {
+      if (avatarPanelUi) avatarPanelUi.render();
+      syncNativePlayerV2Avatars();
+    }).catch(() => {});
   }
   if (vrBoxUi.drawerCanvas) {
     renderer.bindDrawerCanvas(vrBoxUi.drawerCanvas);
@@ -3916,7 +3950,34 @@ function buildNativeV2ViewConfigPayload() {
     lockHalfScreen: Boolean(calib.lockHalfScreen),
     roomBox: roomMeta?.roomBox || null,
     leverArm: poseController.getRecommendedLeverArm(state.viewMode),
+    showAvatarsInVr: Boolean(renderer?.avatarManager ? renderer.avatarManager.showAvatarsInVr : true),
   };
+}
+
+function syncNativePlayerV2Avatars() {
+  if (!renderer?.avatarManager) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.setSceneAvatars === 'function') {
+      const payload = renderer.avatarManager.getNativeSyncPayload();
+      dispPlugin.setSceneAvatars(payload).catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function pushNativePlayerV2AvatarSpeech(ev) {
+  if (!state.nativePlayerV2Active || !ev) return;
+  try {
+    const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
+    if (dispPlugin && typeof dispPlugin.updateAvatarSpeech === 'function') {
+      dispPlugin.updateAvatarSpeech({
+        active: Boolean(ev.active),
+        instanceId: String(ev.instanceId || ''),
+        progress: Number(ev.progress) || 0,
+        weights: ev.weights || {},
+      }).catch(() => {});
+    }
+  } catch (_) {}
 }
 
 function syncNativePlayerV2ViewConfig() {
@@ -4503,6 +4564,7 @@ async function configureNativePlayerV2({
     }
   }
   syncNativePlayerV2ViewConfig();
+  syncNativePlayerV2Avatars();
   updatePlayButtonHud();
   updateAudioButtonHud();
   updateHdrUi();
@@ -5313,7 +5375,8 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
   const bulletOnlyReady = Boolean(state.meta && state.bulletActive && renderer.bulletTime?.ready);
   const nativeV2Ready = Boolean(state.meta && state.nativePlayerV2Active);
   if (!state.meta || (video.readyState < 2 && !bulletOnlyReady && !nativeV2Ready)) {
-    if (state.viewMode === 'sbs' && !captureMode) {
+    const hasStandbyAvatars = Boolean(renderer.avatarManager && renderer.avatarManager.hasVisibleAvatars(state.viewMode === 'sbs'));
+    if ((state.viewMode === 'sbs' || hasStandbyAvatars) && !captureMode) {
       renderStandbyFrame(dtSec);
     }
     return null;
@@ -6146,6 +6209,7 @@ async function setViewMode(mode) {
     if (state.dragPlaceMode) setDragPlaceMode(false);
     if (state.monoMoreOpen) toggleMonoMoreMenu(false);
     if (state.bulletMoreOpen) toggleBulletMoreMenu(false);
+    if (avatarPanelUi && avatarPanelUi.isOpen()) avatarPanelUi.setOpen(false);
   }
   setHudHidden(false);
   syncPoseTranslationGain(vrBoxUi.getCalib());
@@ -6163,6 +6227,7 @@ async function setViewMode(mode) {
     pushNativeV2ManualOffset(preservedHomePose);
   }
   syncNativePlayerV2ViewConfig();
+  syncNativePlayerV2Avatars();
   updateVrButton();
 
   if (next === 'sbs') {
@@ -7793,8 +7858,8 @@ function rafLoop(now) {
         updateSpatialAudioFrame();
         updateTheaterDim(dtSec);
         renderer?.spatialEnv?.tickAlive?.(now / 1000);
-      } else if (state.viewMode === 'sbs' && !captureMode) {
-        // Deadlock-free 60fps SBS standby rendering while connecting, switching clips, or offline!
+      } else if ((state.viewMode === 'sbs' || Boolean(renderer?.avatarManager?.hasVisibleAvatars?.(false))) && !captureMode) {
+        // Deadlock-free 60fps standby rendering for VR SBS & active spatial digital humans!
         renderStandbyFrame(dtSec);
       }
     }
@@ -7867,6 +7932,19 @@ window.__MICRO6DOF_TEST__ = {
   getRoomVantagePresets: (envId = state.envId) => getRoomVantagePresets(envId),
   getSpatialEnvCatalog: () => getSpatialEnvCatalog(),
   refreshRoomsManifest: (opts = {}) => refreshOnlineSpatialRooms(opts),
+  getAvatarState: () => renderer?.avatarManager?.getStateSnapshot?.() || null,
+  addAvatar: (avatarId, opts = {}) => renderer?.avatarManager?.addAvatar?.(avatarId, opts),
+  removeAvatar: (instanceId) => renderer?.avatarManager?.removeAvatar?.(instanceId),
+  clearAvatars: () => renderer?.avatarManager?.clearAvatars?.(),
+  updateAvatar: (instanceId, patch = {}) => renderer?.avatarManager?.updateAvatar?.(instanceId, patch),
+  speakAvatar: (instanceId, text, opts = {}) => renderer?.avatarManager?.speakAvatar?.(instanceId, text, opts),
+  stopAvatarSpeech: () => renderer?.avatarManager?.stopSpeech?.(),
+  setShowAvatarsInVr: (enabled) => {
+    const res = renderer?.avatarManager?.setShowAvatarsInVr?.(enabled);
+    syncNativePlayerV2ViewConfig();
+    syncNativePlayerV2Avatars();
+    return res;
+  },
   getNativeVrOverlayState: () => ({
     supported: Boolean(state.supportsNativeVrOverlay),
     active: isNativeVrOverlayActive(),

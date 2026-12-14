@@ -125,6 +125,7 @@
       <button id="btn-bullet-time" class="pill-btn cta-bullet-btn" type="button" aria-pressed="false" title="进入高画质 3DGS 子弹时间 (T)">3DGS</button>
       <button id="btn-view-exp" class="pill-btn" type="button" aria-pressed="false" title="HDR 模式 · 体位视角 · 摆放视角一体化面板">✦ 观影</button>
       <button id="btn-drag-place" class="pill-btn" type="button" aria-pressed="false" title="单眼模式下自由拖拽摆放并记忆到当前体位">✋ 摆位</button>
+      <button id="btn-avatars" class="pill-btn cta-avatar-btn" type="button" aria-expanded="false" title="在空间场景中添加/管理多个数字人（与 1 个空间视频同时显示，进入 VR 默认显示）">🧑 数字人</button>
       <button id="btn-mono-more" class="pill-btn" type="button" aria-expanded="false" title="展开更多控制选项">⋯</button>
     </div>
   </nav>
@@ -179,6 +180,7 @@
     <button id="btn-vr-next-clip" class="pill-btn frosted-pill" type="button">下一部 ▶</button>
     <button id="btn-vr-bullet" class="pill-btn frosted-pill" type="button">3DGS子弹</button>
     <button id="btn-vr-immersive" class="pill-btn frosted-pill" type="button">无框空间</button>
+    <button id="btn-vr-avatars" class="pill-btn frosted-pill is-active" type="button" aria-pressed="true">🧑 数字人: 开</button>
     <button id="btn-vr-env" class="pill-btn frosted-pill" type="button">切换场景</button>
     <button id="btn-vr-recenter" class="pill-btn frosted-pill" type="button">◎ 居中</button>
     <button id="btn-vr-calib" class="pill-btn frosted-pill" type="button">⚙ VR 校准</button>
@@ -558,6 +560,84 @@
       <div class="vts-title">本机已保存的真实房间（🔒 仅存本机沙盒）</div>
       <div id="room-scan-list" class="room-scan-list"></div>
     </div>
+  </section>
+
+  <!-- Spatial Digital Human Manager Modal (Multi-Avatar + 1 Spatial Video, Web + iOS Metal, VR Default ON) -->
+  <section id="avatar-modal" class="modal-panel avatar-modal frosted-pill hud-chrome" hidden aria-label="空间数字人管理">
+    <div class="modal-header">
+      <h3>空间数字人（多数字人 + 1 空间视频同框）</h3>
+      <button id="btn-avatar-close" class="pill-btn" type="button">完成</button>
+    </div>
+    <div id="avatar-scene-summary" class="modal-status">当前场景：1 个空间视频 + 0 个数字人（进入 VR 默认显示）</div>
+    <label class="avatar-vr-toggle-row">
+      <input id="chk-avatar-vr-default" type="checkbox" checked />
+      <span>🥽 进入 VR 模式后默认显示已添加的数字人</span>
+    </label>
+
+    <div class="vts-section">
+      <div class="vts-title-row">
+        <span class="vts-title">添加数字人到当前空间</span>
+        <button id="btn-avatar-import-glb" class="pill-btn" type="button" title="直接从本机导入 Blender 导出的 .glb 数字人">📂 导入本地 GLB</button>
+        <input id="input-avatar-local-glb" type="file" accept=".glb,.gltf" hidden />
+      </div>
+      <div id="avatar-catalog-list" class="avatar-catalog-list"></div>
+    </div>
+
+    <div class="vts-section">
+      <div class="vts-title-row">
+        <span class="vts-title">场景中已添加的数字人</span>
+        <button id="btn-avatar-clear-all" class="pill-btn" type="button" hidden>清空全部</button>
+      </div>
+      <div id="avatar-instance-list" class="avatar-instance-list"></div>
+    </div>
+
+    <div id="avatar-inspector" class="vts-section avatar-inspector" hidden>
+      <div class="vts-title-row">
+        <span class="vts-title">选中控制：<strong id="avatar-inspector-title"></strong></span>
+        <div class="preset-chip-row">
+          <button id="btn-avatar-place-here" class="pill-btn" type="button">◎ 放眼前</button>
+          <button id="btn-avatar-reset-pos" class="pill-btn" type="button">↺ 重置</button>
+        </div>
+      </div>
+      <div id="avatar-inspector-caps" class="modal-status"></div>
+      <div class="avatar-sliders-grid">
+        <label class="calib-row">
+          <span>左右 X <em id="avatar-pos-x-val">0.00 m</em></span>
+          <input id="avatar-pos-x" type="range" min="-2.60" max="2.60" step="0.02" value="-0.92" />
+        </label>
+        <label class="calib-row">
+          <span>前后 Z <em id="avatar-pos-z-val">-1.78 m</em></span>
+          <input id="avatar-pos-z" type="range" min="-3.40" max="2.00" step="0.02" value="-1.78" />
+        </label>
+        <label class="calib-row">
+          <span>朝向 Yaw <em id="avatar-yaw-val">22°</em></span>
+          <input id="avatar-yaw" type="range" min="-180" max="180" step="1" value="22" />
+        </label>
+        <label class="calib-row">
+          <span>比例 Scale <em id="avatar-scale-val">1.00×</em></span>
+          <input id="avatar-scale" type="range" min="0.50" max="1.60" step="0.02" value="1.00" />
+        </label>
+      </div>
+      <div class="calib-row">
+        <span>骨骼动画</span>
+        <div id="avatar-anim-row" class="preset-chip-row"></div>
+      </div>
+      <div class="calib-row">
+        <span>面部表情</span>
+        <div id="avatar-expr-row" class="preset-chip-row"></div>
+      </div>
+      <div id="avatar-speech-section" class="avatar-speech-section">
+        <div class="vts-title">说话与口型驱动（Viseme Lip-Sync）</div>
+        <div class="avatar-speech-row">
+          <input id="avatar-speech-input" class="text-input" type="text" maxlength="160" placeholder="输入台词让数字人开口说话…" value="你好，欢迎来到我的空间场景，我现在正在进行骨骼、表情和说话口型测试。" />
+          <button id="btn-avatar-speak" class="pill-btn cta-vr-btn" type="button">🗣 开始说话</button>
+          <button id="btn-avatar-stop-speak" class="pill-btn" type="button" hidden>⏹ 停止</button>
+        </div>
+        <div id="avatar-speech-presets" class="preset-chip-row"></div>
+      </div>
+    </div>
+
+    <div id="avatar-modal-status" class="modal-status"></div>
   </section>
 
   <div id="error-banner" role="alert" hidden></div>

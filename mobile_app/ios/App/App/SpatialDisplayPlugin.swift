@@ -47,7 +47,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "roomScanSaveLocal", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "roomScanListLocal", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "roomScanRenameLocal", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "roomScanDeleteLocal", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "roomScanDeleteLocal", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setSceneAvatars", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "updateAvatarSpeech", returnType: CAPPluginReturnPromise)
     ]
 
     private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
@@ -1186,6 +1188,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let roomBoxObj = call.getObject("roomBox")
         let envDim = call.getFloat("envDim")
         let showFrustumWalls = call.getBool("showFrustumWalls")
+        let showAvatarsInVr = call.getBool("showAvatarsInVr")
 
         DispatchQueue.main.async { [weak self] in
             let vc = self?.bridge?.viewController as? SpatialBridgeViewController
@@ -1230,7 +1233,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 leverArm: (leverArmNums != nil && leverArmNums!.count >= 3) ? leverArmNums : nil,
                 roomBox: roomBoxObj,
                 envDim: envDim,
-                showFrustumWalls: showFrustumWalls
+                showFrustumWalls: showFrustumWalls,
+                showAvatarsInVr: showAvatarsInVr
             )
             call.resolve([
                 "ok": true,
@@ -1261,6 +1265,48 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "ok": true,
                 "active": enabled
             ])
+        }
+    }
+
+    @objc func setSceneAvatars(_ call: CAPPluginCall) {
+        let showInVr = call.getBool("showInVr") ?? true
+        let manifestRev = call.getString("manifestRev") ?? "20261214-v2349"
+        let rawAvatars = call.getArray("avatars") ?? []
+        let avatars = rawAvatars.compactMap { $0 as? [String: Any] }
+
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false, "count": 0])
+                return
+            }
+            metalView.updateSceneAvatars(showInVr: showInVr, manifestRev: manifestRev, avatars: avatars)
+            call.resolve([
+                "ok": true,
+                "count": avatars.count,
+                "showInVr": showInVr
+            ])
+        }
+    }
+
+    @objc func updateAvatarSpeech(_ call: CAPPluginCall) {
+        let active = call.getBool("active", false)
+        let instanceId = call.getString("instanceId") ?? ""
+        let rawWeights = call.getObject("weights") ?? [:]
+        var weights: [String: Float] = [:]
+        for (k, v) in rawWeights {
+            if let num = v as? NSNumber {
+                weights[k] = num.floatValue
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            let vc = self?.bridge?.viewController as? SpatialBridgeViewController
+            guard let metalView = vc?.hdrMetalView ?? self?.boundMetalView else {
+                call.resolve(["ok": false])
+                return
+            }
+            metalView.updateAvatarSpeech(active: active, instanceId: instanceId, weights: weights)
+            call.resolve(["ok": true])
         }
     }
 

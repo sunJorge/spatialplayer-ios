@@ -259,8 +259,8 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       depth: 'cozy_pink_bedroom_depth.png',
       alive: 'cozy_pink_bedroom_vista_v3_alive.png',
       sky: 'cozy_pink_bedroom_vista_v3_sky.jpg',
-      skyBand: [0.02, 0.56],
-      skyTurnsPerHour: 34,
+      skyBand: [0.0, 0.56],
+      skyTurnsPerHour: 2.6,
       dMinM: 1.15,
       dMaxM: 6.0,
       floorY: -1.8,
@@ -324,8 +324,8 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       depth: 'seaside_villa_suite_depth.png',
       alive: 'seaside_villa_suite_vista_v3_alive.png',
       sky: 'seaside_villa_suite_vista_v3_sky.jpg',
-      skyBand: [0.02, 0.492],
-      skyTurnsPerHour: 16,
+      skyBand: [0.0, 0.495],
+      skyTurnsPerHour: 2.0,
       dMinM: 1.15,
       dMaxM: 6.0,
       floorY: -1.8,
@@ -1615,7 +1615,7 @@ export function normalizeRoomManifestEntry(roomId, raw = {}, fallback = {}, opts
     ? [Math.max(0, Number(skyBandRaw[0])), Math.min(1, Number(skyBandRaw[1]))]
     : null;
   const resolvedSkyUrl = (skyRaw && aliveRaw && skyBand) ? resolveRoomAssetUrl(skyRaw, urlOpts) : '';
-  const skyTurnsPerHour = Number.isFinite(Number(src.skyTurnsPerHour)) ? Math.max(0, Math.min(12, Number(src.skyTurnsPerHour))) : 2;
+  const skyTurnsPerHour = Number.isFinite(Number(src.skyTurnsPerHour)) ? Math.max(0, Math.min(6, Number(src.skyTurnsPerHour))) : 2;
   // Claude branch: falling rain drawn inside the alive mask's B channel (the view through the window glass).
   const rainAmt = Number.isFinite(Number(src.rain)) ? Math.max(0, Math.min(1.5, Number(src.rain))) : 0;
   const snowAmt = Number.isFinite(Number(src.snow)) ? Math.max(0, Math.min(1.5, Number(src.snow))) : 0;
@@ -2254,9 +2254,9 @@ vec2 aliveBreezeUv(vec2 uv, float bw, out float sunPulse) {
   sunPulse = 0.0;
   if (uFull3dSkyOnly < 0.5 || uRainAmt > 0.001 || uSnowAmt > 0.001 || bw <= 0.02) return uv;
   float t = uAliveTime;
-  float sway = sin(t * 1.15 + uv.y * 92.0 + uv.x * 135.0) * 0.65 + cos(t * 0.68 - uv.x * 62.0) * 0.35;
-  sunPulse = bw * sin(t * 0.78 + uv.x * 48.0 + uv.y * 28.0);
-  return uv + bw * vec2(0.00082 * sway, 0.00024 * sway);
+  float sway = sin(t * 0.95 + uv.y * 64.0 + uv.x * 96.0) * 0.65 + cos(t * 0.58 - uv.x * 48.0) * 0.35;
+  sunPulse = bw * sin(t * 0.65 + uv.x * 36.0 + uv.y * 24.0) * 0.65;
+  return uv + bw * vec2(0.00068 * sway, 0.00022 * sway);
 }
 // Sky (alive G): the sky plate turns slowly around the zenith and shows only inside the eroded sky mask, so ridges,
 // roofs and window frames never move. uv = ERP uv (v = 1 at the zenith).
@@ -2265,9 +2265,10 @@ vec3 aliveSkyMix(vec3 base, vec2 uv, float sw, vec2 dx, vec2 dy) {
   float span = max(uSkyBand.y - uSkyBand.x, 1e-4);
   float pv = ((1.0 - uv.y) - uSkyBand.x) / span;
   if (pv <= 0.0 || pv >= 1.0) return base;
+  float bandFade = smoothstep(0.0, 0.025, pv) * (1.0 - smoothstep(0.955, 1.0, pv));
   vec2 suv = vec2(fract(uv.x - uSkyBand.z), 1.0 - pv);
   vec3 sky = textureGrad(uSkyTex, suv, vec2(dx.x, dx.y / span), vec2(dy.x, dy.y / span)).rgb;
-  return mix(base, sky, sw);
+  return mix(base, sky, sw * bandFade);
 }
 // Rain (alive B): thin streaks falling outside the window, one random phase/speed per column, two depth layers,
 // slight wind slant; they only lighten the view a little, like backlit rain against an overcast sky.
@@ -2363,7 +2364,7 @@ void main() {
       vec2 uvErp = aliveWaterUv(vec2(u1, vErp), aliveM.r, aliveGlint);
       uvErp = aliveBreezeUv(uvErp, aliveM.b, breezePulse);
       baseSrgb = textureGrad(uPanoTex, uvErp, ddx, ddy).rgb;
-      baseSrgb *= 1.0 + 0.085 * aliveGlint * smoothstep(0.28, 0.84, dot(baseSrgb, vec3(0.333))) + 0.024 * breezePulse;
+      baseSrgb *= 1.0 + 0.085 * aliveGlint * smoothstep(0.28, 0.84, dot(baseSrgb, vec3(0.333))) + 0.036 * breezePulse;
       baseSrgb = aliveSkyMix(baseSrgb, vec2(u1, vErp), aliveM.g, ddx, ddy);
       baseSrgb = aliveRainMix(baseSrgb, vec2(u1, vErp), aliveM.b);
       baseSrgb = aliveSnowMix(baseSrgb, vec2(u1, vErp), aliveM.b);

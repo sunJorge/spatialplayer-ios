@@ -39,8 +39,10 @@ import {
   isReal6DofRoomId,
   getRoomAmbientTint,
   getRoomMetadata,
+  getRoomWalkableBounds,
   clampHeadPosToRoomAirWall,
 } from './visionSpatialEnv.js';
+import { SpatialAvatarManager } from './spatialAvatarManager.js';
 import { computeOpticalLensShiftLeft } from './sixDofPoseController.js';
 import {
   DEFAULT_VR_CALIB,
@@ -1678,6 +1680,21 @@ export class VisionWindowRenderer {
     this.worldScene.add(this.spatialEnv);
     this._lastAirWallState = { clamped: false, intensity: 0, wall: null, distToWallM: Infinity, pos: [0, 0, 0] };
 
+    // Multi-Digital-Human PBR Scene (coexists with 1 Spatial Video in Mono & VR SBS modes!)
+    this.avatarScene = new THREE.Scene();
+    this.avatarShadowGroup = new THREE.Group();
+    this.avatarShadowGroup.name = 'SpatialAvatarShadows';
+    this.worldScene.add(this.avatarShadowGroup);
+    this.avatarManager = new SpatialAvatarManager({
+      avatarScene: this.avatarScene,
+      shadowGroup: this.avatarShadowGroup,
+      externalGpuManaged: initialExternalGpuManaged,
+      onChange: opts.onAvatarsChange || null,
+      onSpeechSync: opts.onAvatarSpeechSync || null,
+      resolveAssetUrl: opts.avatarAssetUrlResolver || null,
+    });
+    this._syncAvatarRoomContext();
+
     this.windowGroup = new THREE.Group();
     this.windowGroup.position.set(0, 0, -1.20);
     this.worldScene.add(this.windowGroup);
@@ -2340,12 +2357,28 @@ export class VisionWindowRenderer {
     this._captureImgData = null;
   }
 
+  _syncAvatarRoomContext() {
+    if (!this.avatarManager) return;
+    const envId = this.spatialEnv?.envId || 'cl_alpine_deck';
+    const meta = getRoomMetadata(envId);
+    const bounds = getRoomWalkableBounds(meta || envId);
+    const floorY = Number.isFinite(meta?.floorY) ? meta.floorY : (Number.isFinite(this._activeEnvFloorY) ? this._activeEnvFloorY : -1.8);
+    this.avatarManager.setRoomContext({
+      floorY,
+      bounds,
+      keyDir: meta?.lighting?.keyDir || null,
+      keyRgb: meta?.lighting?.keyRgb || null,
+      envDim: this.spatialEnv?._envDim ?? 1.0,
+    });
+  }
+
   setEnvironment(envId) {
     const res = this.spatialEnv.setEnvironment(envId);
     if (this.meta) {
       this._syncWindowWorldMetrics();
     }
     this._syncLdiRoomAmbientUniforms();
+    this._syncAvatarRoomContext();
     if (this.bulletTime && this.bulletTime.ready) {
       this.bulletTime.applyPlacementLayout(this.humanWinMetrics || this.winMetrics, this.spatialEnv.envId);
     }
@@ -2581,6 +2614,9 @@ export class VisionWindowRenderer {
     ));
     if (this.spatialEnv && typeof this.spatialEnv.setExternalGpuManaged === 'function') {
       this.spatialEnv.setExternalGpuManaged(next && isRealNativeHost);
+    }
+    if (this.avatarManager && typeof this.avatarManager.setExternalGpuManaged === 'function') {
+      this.avatarManager.setExternalGpuManaged(next && isRealNativeHost);
     }
     if (next && this.hdrEdrPresenter) {
       this.hdrEdrPresenter.setActive(false);
@@ -5124,6 +5160,10 @@ export class VisionWindowRenderer {
       r.render(this.portalInteriorScene, this.worldCamera);
       }
     }
+    // Pass D2: Spatial Digital Humans (multiple avatars coexist with 1 Spatial Video with hardware depth occlusion in Mono & VR!)
+    if (!drawBullet3dgs && this.avatarManager && this.avatarManager.hasVisibleAvatars(this.viewMode === 'sbs')) {
+      r.render(this.avatarScene, this.worldCamera);
+    }
     if (drawBullet3dgs) {
       // Bullet-Time High-Quality 3DGS Pass: subject stands directly in the 3D spatial environment
       // with full hardware depth testing and locked 1.0 opacity (never bake transient fade alpha into accumulator!)
@@ -5425,10 +5465,19 @@ export class VisionWindowRenderer {
     r.setScissorTest(true);
 
     this._syncHdrLightingHarmony({ scRgbOutput: false });
+    if (this.avatarManager) {
+      const nowSbsMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const dtSbs = this._lastAvatarTickMs > 0 ? Math.min(0.1, Math.max(0.001, (nowSbsMs - this._lastAvatarTickMs) * 0.001)) : (1 / 60);
+      this._lastAvatarTickMs = nowSbsMs;
+      this.avatarManager.tick(dtSbs, nowSbsMs * 0.001, { isSbs: true });
+    }
 
     r.setViewport(0, 0, halfW, bufH);
     r.setScissor(0, 0, halfW, bufH);
     r.render(this.worldScene, this._sbsCamL);
+    if (this.avatarManager && this.avatarManager.hasVisibleAvatars(true)) {
+      r.render(this.avatarScene, this._sbsCamL);
+    }
     if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
       r.render(this.overlayScene, this._sbsCamL);
     }
@@ -5436,6 +5485,9 @@ export class VisionWindowRenderer {
     r.setViewport(halfW, 0, rightW, bufH);
     r.setScissor(halfW, 0, rightW, bufH);
     r.render(this.worldScene, this._sbsCamR);
+    if (this.avatarManager && this.avatarManager.hasVisibleAvatars(true)) {
+      r.render(this.avatarScene, this._sbsCamR);
+    }
     if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
       r.render(this.overlayScene, this._sbsCamR);
     }
@@ -5511,7 +5563,19 @@ export class VisionWindowRenderer {
     r.setClearColor(0x050507, 1.0);
     r.clear(true, true, true);
     this._syncHdrLightingHarmony({ scRgbOutput: false });
+    if (this.avatarManager) {
+      const nowMsIdle = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+      const dtIdle = this._lastAvatarTickMs > 0 ? Math.min(0.1, Math.max(0.001, (nowMsIdle - this._lastAvatarTickMs) * 0.001)) : (1 / 60);
+      this._lastAvatarTickMs = nowMsIdle;
+      this.avatarManager.tick(dtIdle, nowMsIdle * 0.001, { isSbs: false });
+    }
+    if (this.spatialEnv && typeof this.spatialEnv.tickAlive === 'function') {
+      this.spatialEnv.tickAlive(((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) * 0.001);
+    }
     r.render(this.worldScene, this.worldCamera);
+    if (this.avatarManager && this.avatarManager.hasVisibleAvatars(false)) {
+      r.render(this.avatarScene, this.worldCamera);
+    }
 
     this.windowGroup.visible = prevWinVis;
     this.capsuleMesh.visible = prevCapVis;
@@ -5629,6 +5693,12 @@ export class VisionWindowRenderer {
    * `headQuat` is unit quaternion `[qx, qy, qz, qw]`.
    */
   renderSixDofFrame(headPos, headQuat, uploadTex = false, gazeState = null) {
+    const nowAvatarMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    const dtAvatarSec = this._lastAvatarTickMs > 0 ? Math.min(0.1, Math.max(0.001, (nowAvatarMs - this._lastAvatarTickMs) * 0.001)) : (1 / 60);
+    this._lastAvatarTickMs = nowAvatarMs;
+    if (this.avatarManager) {
+      this.avatarManager.tick(dtAvatarSec, nowAvatarMs * 0.001, { isSbs: this.viewMode === 'sbs' });
+    }
     if (this._nativePlayerV2Active && !this.captureMode) {
       this._poseScratchL.vx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
       this._poseScratchL.vy = Number.isFinite(headPos?.[1]) ? headPos[1] : 0;
@@ -6789,6 +6859,9 @@ export class VisionWindowRenderer {
     }
     if (this.bulletTime) {
       this.bulletTime.dispose();
+    }
+    if (this.avatarManager) {
+      this.avatarManager.dispose();
     }
     this.spatialEnv.dispose();
     this.renderer.dispose();

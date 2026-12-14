@@ -1,10 +1,10 @@
 {
   "schema": "spatial_rooms_manifest/2",
-  "rev": "20261214-v2348",
+  "rev": "20261214-v2349",
   "rooms": [
     {
       "id": "cozy_pink_bedroom",
-      "version": "20261214-v2348",
+      "version": "20261214-v2349",
       "label": "温馨粉调卧室",
       "shortLabel": "粉色卧室",
       "erp": "cozy_pink_bedroom_vista_v3.jpg",
@@ -12,10 +12,10 @@
       "alive": "cozy_pink_bedroom_vista_v3_alive.png",
       "sky": "cozy_pink_bedroom_vista_v3_sky.jpg",
       "skyBand": [
-        0.02,
+        0.0,
         0.56
       ],
-      "skyTurnsPerHour": 34,
+      "skyTurnsPerHour": 2.6,
       "full3dArch": true,
       "dMinM": 1.15,
       "dMaxM": 6.0,
@@ -430,7 +430,7 @@
     },
     {
       "id": "seaside_villa_suite",
-      "version": "20261214-v2348",
+      "version": "20261214-v2349",
       "label": "海景别墅套房",
       "shortLabel": "海景别墅",
       "erp": "seaside_villa_suite_vista_v3.jpg",
@@ -438,10 +438,10 @@
       "alive": "seaside_villa_suite_vista_v3_alive.png",
       "sky": "seaside_villa_suite_vista_v3_sky.jpg",
       "skyBand": [
-        0.02,
-        0.492
+        0.0,
+        0.495
       ],
-      "skyTurnsPerHour": 16,
+      "skyTurnsPerHour": 2.0,
       "full3dArch": true,
       "dMinM": 1.15,
       "dMaxM": 6.0,

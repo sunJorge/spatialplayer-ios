@@ -62,7 +62,10 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-const BARE_PKG_PATTERN = Object.keys(BARE_SPECIFIER_MAP).map(escapeRegExp).join('|');
+const BARE_PKG_PATTERN = Object.keys(BARE_SPECIFIER_MAP)
+  .sort((a, b) => b.length - a.length)
+  .map(escapeRegExp)
+  .join('|');
 const FROM_BARE_RE = new RegExp(`(from\\s+['"])(${BARE_PKG_PATTERN})(['"])`, 'g');
 const DYNAMIC_IMPORT_BARE_RE = new RegExp(
   `(import\\s*\\(\\s*['"])(${BARE_PKG_PATTERN})(['"]\\s*\\))`,
@@ -89,7 +92,7 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-const DEFAULT_BUNDLE_VERSION = '2.3.48';
+const DEFAULT_BUNDLE_VERSION = '2.3.49';
 const OFFLINE_BUNDLED_ROOM_IDS = new Set([
   'cl_alpine_deck',
 ]);
@@ -166,6 +169,8 @@ function buildOfflineRoomAssetFilter(assetsDir) {
     if (!base || base.startsWith('.') || INFLIGHT_TEMP_NAME_RE.test(base)) return false;
     if (ALIVE_RAW_DEBUG_RE.test(rel)) return false;
     if (rel === 'rooms_manifest.json') return true;
+    if (rel === 'avatars/avatars_manifest.json') return true;
+    if (rel.startsWith('avatars/open_humanoid/')) return true;
     if (rel.startsWith('audio/')) return OFFLINE_BUNDLED_AUDIO_FILES.has(rel);
     if (bundledRefs) return bundledRefs.has(rel);
     return !FALLBACK_EXCLUDED_ONLINE_ASSET_RE.test(rel);
@@ -228,7 +233,7 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.48'
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.49'
 ).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'

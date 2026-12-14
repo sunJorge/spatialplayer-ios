@@ -2829,9 +2829,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         sunPulse = 0.0f;
         if (!full3dSky || rainAmt > 0.001f || snowAmt > 0.001f || bw <= 0.02f) { return uv; }
         float vW = 1.0f - uv.y;
-        float sway = sin(t * 1.15f + vW * 92.0f + uv.x * 135.0f) * 0.65f + cos(t * 0.68f - uv.x * 62.0f) * 0.35f;
-        sunPulse = bw * sin(t * 0.78f + uv.x * 48.0f + vW * 28.0f);
-        return uv + bw * float2(0.00082f * sway, -0.00024f * sway);
+        float sway = sin(t * 0.95f + vW * 64.0f + uv.x * 96.0f) * 0.65f + cos(t * 0.58f - uv.x * 48.0f) * 0.35f;
+        sunPulse = bw * sin(t * 0.65f + uv.x * 36.0f + vW * 24.0f) * 0.65f;
+        return uv + bw * float2(0.00068f * sway, -0.00022f * sway);
     }
 
     inline float3 aliveSkyMixMtl(
@@ -2850,11 +2850,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float span = max(aliveExtra.y - aliveExtra.x, 1e-4f);
         float pv = (uv.y - aliveExtra.x) / span;
         if (pv <= 0.0f || pv >= 1.0f) { return base; }
+        float bandFade = smoothstep(0.0f, 0.025f, pv) * (1.0f - smoothstep(0.955f, 1.0f, pv));
         float2 suv = float2(fract(uv.x - aliveParams.w), pv);
         float3 sky = useGrad
             ? clamp(skyTex.sample(skySamp, suv, gradient2d(float2(ddxUv.x, ddxUv.y / span), float2(ddyUv.x, ddyUv.y / span))).rgb, 0.0f, 1.0f)
             : clamp(skyTex.sample(skySamp, suv, level(0.0f)).rgb, 0.0f, 1.0f);
-        return mix(base, sky, skyW);
+        return mix(base, sky, skyW * bandFade);
     }
 
     inline float aliveRainLayerMtl(float2 uv, float cols, float period, float speed, float t, float seed, float halfW) {
@@ -2953,7 +2954,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
                 uvE = aliveBreezeUvMtl(uvE, aliveM.b, u.aliveParams.y, u.aliveSnow.y > 0.5f, u.aliveExtra.z, u.aliveSnow.x, breezePulse);
                 float3 panoSrgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
-                panoSrgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(panoSrgb, float3(0.333f))) + 0.024f * breezePulse;
+                panoSrgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(panoSrgb, float3(0.333f))) + 0.036f * breezePulse;
                 panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
                 panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
                 panoSrgb = aliveSnowMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
@@ -3734,7 +3735,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
                 uvE = aliveBreezeUvMtl(uvE, aliveM.b, u.aliveParams.y, isFull3dSkyOnly, u.aliveExtra.z, u.aliveSnow.x, breezePulse);
                 srgb = clamp(panoTex.sample(panoSamp, uvE, gradient2d(ddxUv, ddyUv)).rgb, 0.0f, 1.0f);
-                srgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(srgb, float3(0.333f))) + 0.024f * breezePulse;
+                srgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(srgb, float3(0.333f))) + 0.036f * breezePulse;
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, ddxUv, ddyUv, true);
                 srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
                 srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
@@ -3940,6 +3941,59 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 localPos = float3(v.pos);
         float3 localNormal = float3(v.normal);
         float4 localTangent = float4(v.tangent);
+        float4 worldPos4 = u.modelMat * float4(localPos, 1.0f);
+        float4 clipPos = u.mvp * float4(localPos, 1.0f);
+        clipPos.z = (clipPos.z + clipPos.w) * 0.5f;
+        float3 wn = (u.modelMat * float4(localNormal, 0.0f)).xyz;
+        float wnLen = length(wn);
+        float3 wt = (u.modelMat * float4(localTangent.xyz, 0.0f)).xyz;
+        float wtLen = length(wt);
+        RoomMeshVsOut out;
+        out.position = clipPos;
+        out.worldPos = worldPos4.xyz;
+        out.worldNormal = (wnLen > 1e-5f) ? (wn / wnLen) : float3(0.0f, 1.0f, 0.0f);
+        out.worldTangent = (wtLen > 1e-5f) ? (wt / wtLen) : float3(1.0f, 0.0f, 0.0f);
+        out.tangentW = (abs(localTangent.w) > 0.5f) ? ((localTangent.w >= 0.0f) ? 1.0f : -1.0f) : 1.0f;
+        out.uv = float2(v.uv);
+        return out;
+    }
+
+    // Spatial Digital Human (SMAV v1) GPU 4-Bone Linear Blend Skinning vertex shader.
+    // Outputs exact RoomMeshVsOut so avatars reuse roomMeshFragmentMain (GGX PBR + IBL + SH9 + Video Bounce + XDR EDR)!
+    vertex RoomMeshVsOut avatarMeshVertexMain(
+        const device RoomMeshVertex* verts [[buffer(0)]],
+        constant RoomMeshUniforms& u [[buffer(1)]],
+        const device ushort* skinJoints [[buffer(2)]],
+        const device float4* skinWeights [[buffer(3)]],
+        const device float4x4* boneMats [[buffer(4)]],
+        constant uint& isSkinned [[buffer(5)]],
+        uint vid [[vertex_id]]
+    ) {
+        RoomMeshVertex v = verts[vid];
+        float3 localPos = float3(v.pos);
+        float3 localNormal = float3(v.normal);
+        float4 localTangent = float4(v.tangent);
+
+        if (isSkinned != 0u) {
+            uint baseJ = vid * 4u;
+            uint j0 = min(uint(skinJoints[baseJ + 0u]), 63u);
+            uint j1 = min(uint(skinJoints[baseJ + 1u]), 63u);
+            uint j2 = min(uint(skinJoints[baseJ + 2u]), 63u);
+            uint j3 = min(uint(skinJoints[baseJ + 3u]), 63u);
+            float4 w = skinWeights[vid];
+            float wSum = w.x + w.y + w.z + w.w;
+            if (wSum > 1e-5f) {
+                w /= wSum;
+                float4x4 skinM = boneMats[j0] * w.x
+                               + boneMats[j1] * w.y
+                               + boneMats[j2] * w.z
+                               + boneMats[j3] * w.w;
+                localPos = (skinM * float4(localPos, 1.0f)).xyz;
+                localNormal = (skinM * float4(localNormal, 0.0f)).xyz;
+                localTangent = float4((skinM * float4(localTangent.xyz, 0.0f)).xyz, localTangent.w);
+            }
+        }
+
         float4 worldPos4 = u.modelMat * float4(localPos, 1.0f);
         float4 clipPos = u.mvp * float4(localPos, 1.0f);
         clipPos.z = (clipPos.z + clipPos.w) * 0.5f;
@@ -4392,6 +4446,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var roomShellPipeline: MTLRenderPipelineState?
     private var portalDepthClearPipeline: MTLRenderPipelineState?
     private var roomMeshPipeline: MTLRenderPipelineState?
+    private var avatarMeshPipeline: MTLRenderPipelineState?
     private var roomPropPipeline: MTLRenderPipelineState?
     private var floorShadowPipeline: MTLRenderPipelineState?
     private var vrOverlayQuadPipeline: MTLRenderPipelineState?
@@ -4403,6 +4458,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var roomShellFloat16Pipeline: MTLRenderPipelineState?
     private var portalDepthClearFloat16Pipeline: MTLRenderPipelineState?
     private var roomMeshFloat16Pipeline: MTLRenderPipelineState?
+    private var avatarMeshFloat16Pipeline: MTLRenderPipelineState?
     private var roomMeshDepthPipeline: MTLRenderPipelineState?
     private var roomPropFloat16Pipeline: MTLRenderPipelineState?
     private var floorShadowFloat16Pipeline: MTLRenderPipelineState?
@@ -4427,6 +4483,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var evalCaptureH: Int = 0
     private var evalCaptureFmt: MTLPixelFormat = .invalid
     private var evalReadbackBuf: MTLBuffer?
+
+    // Spatial Digital Humans (SMAV v1) runtime state & GPU caches (default visible in VR!)
+    private var v2ShowAvatarsInVr: Bool = true
+    private var avatarManifestRev: String = "20261214-v2349"
+    private var activeSceneAvatars: [SceneAvatarInstanceSpec] = []
+    private var loadedAvatarAssets: [String: LoadedSmavAsset] = [:]
+    private var loadingAvatarKeys: Set<String> = []
+    private var avatarMorphDynamicBufs: [String: [Int: MTLBuffer]] = [:]
+    private var avatarBoneDynamicBufs: [String: MTLBuffer] = [:]
+    private var avatarLastEvalFrameTick: UInt64 = 0
+    private var avatarFrameEvalNowSec: Double = 0.0
+    private var avatarSpeechActive: Bool = false
+    private var avatarSpeechInstanceId: String = ""
+    private var avatarSpeechWeights: [String: Float] = [:]
+    private var avatarDummyJointsBuf: MTLBuffer?
+    private var avatarDummyWeightsBuf: MTLBuffer?
+    private var avatarBoneIdentityBuf: MTLBuffer?
+    private let avatarAssetQueue = DispatchQueue(label: "com.antigravity.spatialplayer.avatar.loader", qos: .userInitiated)
     private var evalReadbackBytes: Int = 0
     private var evalReadbackBpr: Int = 0
     private var pendingCaptureCompletions: [(Bool, (Result<(pngData: Data, width: Int, height: Int, metrics: [String: Any]), Error>) -> Void)] = []
@@ -5877,6 +5951,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         meshDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomMeshPipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
 
+        if let avatarVs = lib.makeFunction(name: "avatarMeshVertexMain") {
+            let avDesc = MTLRenderPipelineDescriptor()
+            avDesc.vertexFunction = avatarVs
+            avDesc.fragmentFunction = meshFs
+            avDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+            avDesc.colorAttachments[0].isBlendingEnabled = false
+            avDesc.depthAttachmentPixelFormat = .depth32Float
+            self.avatarMeshPipeline = try dev.makeRenderPipelineState(descriptor: avDesc)
+        }
+        if self.avatarDummyJointsBuf == nil {
+            var zJ: [UInt16] = [0, 0, 0, 0]
+            self.avatarDummyJointsBuf = dev.makeBuffer(bytes: &zJ, length: MemoryLayout<UInt16>.stride * 4, options: .storageModeShared)
+        }
+        if self.avatarDummyWeightsBuf == nil {
+            var zW = SIMD4<Float>(1, 0, 0, 0)
+            self.avatarDummyWeightsBuf = dev.makeBuffer(bytes: &zW, length: MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)
+        }
+        if self.avatarBoneIdentityBuf == nil {
+            var ids = [simd_float4x4](repeating: matrix_identity_float4x4, count: 64)
+            self.avatarBoneIdentityBuf = dev.makeBuffer(bytes: &ids, length: MemoryLayout<simd_float4x4>.stride * 64, options: .storageModeShared)
+        }
+
         let propDesc = MTLRenderPipelineDescriptor()
         propDesc.vertexFunction = wQuadVs
         propDesc.fragmentFunction = propFs
@@ -6048,6 +6144,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         meshDesc.colorAttachments[0].isBlendingEnabled = false
         meshDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomMeshFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
+
+        if let avatarVs = lib.makeFunction(name: "avatarMeshVertexMain") {
+            let avDesc = MTLRenderPipelineDescriptor()
+            avDesc.vertexFunction = avatarVs
+            avDesc.fragmentFunction = meshFs
+            avDesc.colorAttachments[0].pixelFormat = .rgba16Float
+            avDesc.colorAttachments[0].isBlendingEnabled = false
+            avDesc.depthAttachmentPixelFormat = .depth32Float
+            self.avatarMeshFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: avDesc)
+        }
 
         let propDesc = MTLRenderPipelineDescriptor()
         propDesc.vertexFunction = wQuadVs
@@ -6960,6 +7066,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let vbr = videoBgRemoved {
             v2VideoBgRemoved = vbr
         }
+        if let sav = showAvatarsInVr {
+            v2ShowAvatarsInVr = sav
+        }
         if clipChanged {
             v2WindowDistOverride = nil
             v2WindowScaleOverride = nil
@@ -7174,7 +7283,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         leverArm: [NSNumber]? = nil,
         roomBox: [String: Any]? = nil,
         envDim: Float? = nil,
-        showFrustumWalls: Bool? = nil
+        showFrustumWalls: Bool? = nil,
+        showAvatarsInVr: Bool? = nil
     ) {
         if let vm = viewMode {
             let nextVm = (vm == "sbs") ? "sbs" : "mono"
@@ -7380,6 +7490,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let vbr = videoBgRemoved {
             v2VideoBgRemoved = vbr
+        }
+        if let sav = showAvatarsInVr {
+            v2ShowAvatarsInVr = sav
         }
         if let pp = placementPose {
             let pPitch = min(max(floatParam(pp, "pitchDeg", v2PlacementPitchDeg), -95.0), 95.0)
@@ -10199,6 +10312,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
         let activePortalDepthClearPipe: MTLRenderPipelineState? = useFloat16Pipes ? (portalDepthClearFloat16Pipeline ?? portalDepthClearPipeline) : portalDepthClearPipeline
         let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
+        let activeAvatarPipe: MTLRenderPipelineState? = useFloat16Pipes ? (avatarMeshFloat16Pipeline ?? avatarMeshPipeline) : avatarMeshPipeline
         let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
         let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
         let activeVrQuadPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrOverlayQuadFloat16Pipeline ?? vrOverlayQuadPipeline) : vrOverlayQuadPipeline
@@ -10349,6 +10463,27 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         isBgra8Out: preDistortBgraFlag,
                         castVecXZ: subjLight.castVecXZ
                     )
+                }
+                if !activeSceneAvatars.isEmpty && (!isSbs || v2ShowAvatarsInVr) {
+                    for av in activeSceneAvatars where av.visible {
+                        let shR = max(0.32, 0.42 * av.scale)
+                        encodeFloorContactShadow(
+                            enc: enc,
+                            shadowPipe: shPipe,
+                            dsRead: dsRead,
+                            vp: vpShell,
+                            centerX: av.pos.x,
+                            floorY: roomFloorY + 0.007,
+                            centerZ: av.pos.z,
+                            radiusX: shR,
+                            radiusZ: shR,
+                            shadowAlpha: (daylightMode > 0.5) ? 0.36 : 0.28,
+                            ringAlpha: 0.0,
+                            daylight: daylightMode,
+                            isBgra8Out: preDistortBgraFlag,
+                            castVecXZ: subjLight.castVecXZ
+                        )
+                    }
                 }
             }
 
@@ -10516,6 +10651,34 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setFragmentBytes(&wu, length: MemoryLayout<FrustumWallUniforms>.stride, index: 1)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: wallIdxCount, indexType: .uint32, indexBuffer: ibw, indexBufferOffset: 0)
                 enc.setRenderPipelineState(activeLdiPipe)
+            }
+
+            // Pass 2.9: Spatial Digital Humans (multiple static/rigged/morph-target avatars coexisting with 1 Spatial Video in Mono & VR!)
+            if !activeSceneAvatars.isEmpty && (!isSbs || v2ShowAvatarsInVr),
+               let avPipe = activeAvatarPipe {
+                encodeSceneAvatars(
+                    enc: enc,
+                    avatarPipe: avPipe,
+                    dsWrite: dsWrite,
+                    vp: vpShell,
+                    eyeW: eyeRel,
+                    roomFloorY: roomFloorY,
+                    envCanonicalId: envSpec.canonicalId,
+                    envErpTex: hasPano ? activePanoTex : nil,
+                    hasEnv: hasPano,
+                    envCenterOffset: roomUCenterOffset,
+                    exposure: roomExposure,
+                    sdrWhite: 1.0,
+                    isBgra8Out: preDistortBgraFlag,
+                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony1: roomHdrHarmony1,
+                    winCenterAndBounce: roomWinCenterAndBounceShell
+                )
+                // Restore LDI pipeline & video textures for Pass 3 L1 soft fringe!
+                enc.setRenderPipelineState(activeLdiPipe)
+                enc.setFragmentTexture(yTex, index: 0)
+                enc.setFragmentTexture(uvTex, index: 1)
+                enc.setVertexTexture(yTex, index: 0)
             }
 
             // Pass 3: L1 Foreground Soft Fringe (alpha > 0.02, zero dark fringe, depthRead only)
@@ -12609,6 +12772,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeResPipe: MTLRenderPipelineState = useFloat16Pipes ? (splatResolveFloat16Pipeline ?? resPipe) : resPipe
         let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
         let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
+        let activeAvatarPipe: MTLRenderPipelineState? = useFloat16Pipes ? (avatarMeshFloat16Pipeline ?? avatarMeshPipeline) : avatarMeshPipeline
         let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
         let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
         let activeVrQuadPipe: MTLRenderPipelineState? = useFloat16Pipes ? (vrOverlayQuadFloat16Pipeline ?? vrOverlayQuadPipeline) : vrOverlayQuadPipeline
@@ -14891,10 +15055,10 @@ private enum SpzCodec {
                         SIMD2<Float>(2.65, 2.98)
                     ]
                 ),
-                aliveFile: "cozy_pink_bedroom_alive.png",
-                skyFile: "cozy_pink_bedroom_sky.jpg",
-                skyBand: SIMD2<Float>(0.04, 0.492),
-                skyTurnsPerHour: 14.0,
+                aliveFile: "cozy_pink_bedroom_vista_v3_alive.png",
+                skyFile: "cozy_pink_bedroom_vista_v3_sky.jpg",
+                skyBand: SIMD2<Float>(0.0, 0.56),
+                skyTurnsPerHour: 2.6,
                 full3dArch: true
             ),
             "seaside_villa_suite": RoomManifestEntry(
@@ -14945,10 +15109,10 @@ private enum SpzCodec {
                         SIMD2<Float>(3.20, 2.80)
                     ]
                 ),
-                aliveFile: "seaside_villa_suite_alive.png",
-                skyFile: "seaside_villa_suite_sky.jpg",
-                skyBand: SIMD2<Float>(0.04, 0.492),
-                skyTurnsPerHour: 16.0,
+                aliveFile: "seaside_villa_suite_vista_v3_alive.png",
+                skyFile: "seaside_villa_suite_vista_v3_sky.jpg",
+                skyBand: SIMD2<Float>(0.0, 0.495),
+                skyTurnsPerHour: 2.0,
                 full3dArch: true
             ),
             "alpine_terrace": RoomManifestEntry(
@@ -15338,7 +15502,7 @@ private enum SpzCodec {
                 }
             }
             let skyFile: String? = (aliveFile != nil && skyBand.y > skyBand.x) ? rawSkyFile : nil
-            let skyTurnsPerHour = min(max(manifestFloat(rd, ["skyTurnsPerHour", "sky_turns_per_hour"], 2.0), 0.0), 12.0)
+            let skyTurnsPerHour = min(max(manifestFloat(rd, ["skyTurnsPerHour", "sky_turns_per_hour"], 2.0), 0.0), 6.0)
             let rainAmt = min(max(manifestFloat(rd, ["rain", "rainAmt", "rain_amt"], 0.0), 0.0), 1.5)
             let snowAmt = min(max(manifestFloat(rd, ["snow", "snowAmt", "snow_amt"], 0.0), 0.0), 1.5)
             let outsideInf = (manifestBool(rd, ["outsideInf", "outside_inf"]) ?? false) && (aliveFile != nil)
@@ -17571,5 +17735,942 @@ final class NativeBinauralVoiceTapProcessor {
         let rmsL = measured > 0 ? sqrt(sumSqL / Double(measured)) : 0.0
         let rmsR = measured > 0 ? sqrt(sumSqR / Double(measured)) : 0.0
         return (processed, measured, rmsL, rmsR)
+    }
+}
+
+// MARK: - Spatial Digital Humans (SMAV v1 Binary Codec, Skeletal Animation, Morph Targets & Metal Render)
+
+private struct SceneAvatarInstanceSpec {
+    var instanceId: String
+    var avatarId: String
+    var smavRelPath: String
+    var version: String
+    var pos: SIMD3<Float>
+    var yawDeg: Float
+    var scale: Float
+    var visible: Bool
+    var animation: String
+    var expression: String
+    var speaking: Bool
+}
+
+private struct SmavJoint {
+    var name: String
+    var parentIndex: Int
+    var restPos: SIMD3<Float>
+    var restRot: simd_quatf
+    var restScale: SIMD3<Float>
+    var inverseBindMatrix: simd_float4x4
+}
+
+private struct SmavClipTrack {
+    var jointIndex: Int
+    var posKeys: [SIMD3<Float>]?
+    var rotKeys: [simd_quatf]?
+}
+
+private struct SmavAnimClip {
+    var name: String
+    var durationSec: Float
+    var fps: Float
+    var frameCount: Int
+    var tracks: [SmavClipTrack]
+}
+
+private struct SmavMorphDelta {
+    var vertexIndex: UInt32
+    var dPos: SIMD3<Float>
+    var dNorm: SIMD3<Float>
+}
+
+private struct SmavSubmeshMorph {
+    var morphIndex: Int
+    var deltas: [SmavMorphDelta]
+}
+
+private struct ParsedSmavSubmesh {
+    var name: String
+    var albedoFile: String
+    var ormFile: String
+    var baseColorFactor: SIMD4<Float>
+    var roughnessFactor: Float
+    var metallicFactor: Float
+    var doubleSided: Bool
+    var skinned: Bool
+    var vertexCount: Int
+    var indexCount: Int
+    var baseVertexFloats: [Float] // vertexCount * 12 (RoomMeshVertex 48-byte layout)
+    var skinJoints: [UInt16]      // vertexCount * 4 (when skinned)
+    var skinWeights: [SIMD4<Float>] // vertexCount (when skinned)
+    var indices: [UInt32]
+    var morphs: [SmavSubmeshMorph]
+}
+
+private struct ParsedSmavAsset {
+    var heightM: Float
+    var bboxMin: SIMD3<Float>
+    var bboxMax: SIMD3<Float>
+    var morphNames: [String]
+    var joints: [SmavJoint]
+    var clips: [SmavAnimClip]
+    var submeshes: [ParsedSmavSubmesh]
+}
+
+private struct LoadedSmavSubmesh {
+    var name: String
+    var doubleSided: Bool
+    var skinned: Bool
+    var vertexCount: Int
+    var indexCount: Int
+    var baseVertexFloats: [Float]
+    var baseVertexBuffer: MTLBuffer
+    var indexBuffer: MTLBuffer
+    var skinJointsBuffer: MTLBuffer?
+    var skinWeightsBuffer: MTLBuffer?
+    var albedoTexture: MTLTexture
+    var hasAlbedo: Bool
+    var ormTexture: MTLTexture?
+    var morphs: [SmavSubmeshMorph]
+}
+
+private struct LoadedSmavAsset {
+    var avatarId: String
+    var version: String
+    var heightM: Float
+    var morphNames: [String]
+    var morphNameToIndex: [String: Int]
+    var joints: [SmavJoint]
+    var clipsByName: [String: SmavAnimClip]
+    var submeshes: [LoadedSmavSubmesh]
+}
+
+private enum SmavCodec {
+    private struct Reader {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var off: Int = 0
+
+        mutating func canRead(_ n: Int) -> Bool {
+            return n >= 0 && off + n <= bytes.count
+        }
+
+        mutating func readU8() -> UInt8? {
+            guard canRead(1) else { return nil }
+            let v = bytes[off]
+            off += 1
+            return v
+        }
+
+        mutating func readU16() -> UInt16? {
+            guard canRead(2) else { return nil }
+            let v = UInt16(bytes[off]) | (UInt16(bytes[off + 1]) << 8)
+            off += 2
+            return v
+        }
+
+        mutating func readU32() -> UInt32? {
+            guard canRead(4) else { return nil }
+            let v = UInt32(bytes[off])
+                | (UInt32(bytes[off + 1]) << 8)
+                | (UInt32(bytes[off + 2]) << 16)
+                | (UInt32(bytes[off + 3]) << 24)
+            off += 4
+            return v
+        }
+
+        mutating func readI32() -> Int32? {
+            guard let u = readU32() else { return nil }
+            return Int32(bitPattern: u)
+        }
+
+        mutating func readF32() -> Float? {
+            guard let u = readU32() else { return nil }
+            let f = Float(bitPattern: u)
+            return f.isFinite ? f : 0.0
+        }
+
+        mutating func readString() -> String? {
+            guard let lenU16 = readU16() else { return nil }
+            let len = Int(lenU16)
+            guard canRead(len) else { return nil }
+            if len == 0 { return "" }
+            let slice = UnsafeBufferPointer(rebasing: bytes[off..<(off + len)])
+            off += len
+            return String(decoding: slice, as: UTF8.self)
+        }
+
+        mutating func readVec3() -> SIMD3<Float>? {
+            guard let x = readF32(), let y = readF32(), let z = readF32() else { return nil }
+            return SIMD3<Float>(x, y, z)
+        }
+
+        mutating func readQuat() -> simd_quatf? {
+            guard let x = readF32(), let y = readF32(), let z = readF32(), let w = readF32() else { return nil }
+            let q = simd_quatf(ix: x, iy: y, iz: z, r: w)
+            let len = simd_length(q.vector)
+            return len > 1e-6 ? simd_normalize(q) : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        }
+
+        mutating func readMat4ColumnMajor() -> simd_float4x4? {
+            var c: [SIMD4<Float>] = []
+            c.reserveCapacity(4)
+            for _ in 0..<4 {
+                guard let x = readF32(), let y = readF32(), let z = readF32(), let w = readF32() else { return nil }
+                c.append(SIMD4<Float>(x, y, z, w))
+            }
+            return simd_float4x4(columns: (c[0], c[1], c[2], c[3]))
+        }
+    }
+
+    static func parseSmav(_ data: Data) -> ParsedSmavAsset? {
+        guard data.count >= 56 else { return nil }
+        return data.withUnsafeBytes { rawBuf -> ParsedSmavAsset? in
+            let u8 = rawBuf.bindMemory(to: UInt8.self)
+            guard u8.count == data.count else { return nil }
+            // Magic "SMAV"
+            guard u8[0] == 0x53 && u8[1] == 0x4D && u8[2] == 0x41 && u8[3] == 0x56 else { return nil }
+            var r = Reader(bytes: u8, off: 4)
+            guard let version = r.readU32(), version == 1,
+                  let _ = r.readU32(), // flags
+                  let submeshCountU32 = r.readU32(),
+                  let jointCountU32 = r.readU32(),
+                  let morphCountU32 = r.readU32(),
+                  let clipCountU32 = r.readU32(),
+                  let heightM = r.readF32(),
+                  let bboxMin = r.readVec3(),
+                  let bboxMax = r.readVec3() else {
+                return nil
+            }
+            let submeshCount = Int(submeshCountU32)
+            let jointCount = Int(jointCountU32)
+            let morphCount = Int(morphCountU32)
+            let clipCount = Int(clipCountU32)
+            guard submeshCount >= 1 && submeshCount <= 64,
+                  jointCount >= 0 && jointCount <= 64,
+                  morphCount >= 0 && morphCount <= 64,
+                  clipCount >= 0 && clipCount <= 32 else {
+                return nil
+            }
+
+            // Section 1: Morph names
+            var morphNames: [String] = []
+            morphNames.reserveCapacity(morphCount)
+            for _ in 0..<morphCount {
+                guard let name = r.readString() else { return nil }
+                morphNames.append(name)
+            }
+
+            // Section 2: Skeleton joints
+            var joints: [SmavJoint] = []
+            joints.reserveCapacity(jointCount)
+            for _ in 0..<jointCount {
+                guard let name = r.readString(),
+                      let parentI32 = r.readI32(),
+                      let rp = r.readVec3(),
+                      let rr = r.readQuat(),
+                      let rs = r.readVec3(),
+                      let ibm = r.readMat4ColumnMajor() else {
+                    return nil
+                }
+                joints.append(SmavJoint(
+                    name: name,
+                    parentIndex: Int(parentI32),
+                    restPos: rp,
+                    restRot: rr,
+                    restScale: rs,
+                    inverseBindMatrix: ibm
+                ))
+            }
+
+            // Section 3: Animation clips
+            var clips: [SmavAnimClip] = []
+            clips.reserveCapacity(clipCount)
+            for _ in 0..<clipCount {
+                guard let cname = r.readString(),
+                      let duration = r.readF32(),
+                      let fps = r.readF32(),
+                      let fcU32 = r.readU32(),
+                      let tcU32 = r.readU32() else {
+                    return nil
+                }
+                let frameCount = Int(fcU32)
+                let trackCount = Int(tcU32)
+                guard frameCount >= 1 && frameCount <= 3600, trackCount <= 128 else { return nil }
+                var tracks: [SmavClipTrack] = []
+                tracks.reserveCapacity(trackCount)
+                for _ in 0..<trackCount {
+                    guard let jIdx = r.readU32(),
+                          let hasPos = r.readU8(),
+                          let hasRot = r.readU8() else {
+                        return nil
+                    }
+                    var posKeys: [SIMD3<Float>]? = nil
+                    var rotKeys: [simd_quatf]? = nil
+                    if hasPos != 0 {
+                        var pk: [SIMD3<Float>] = []
+                        pk.reserveCapacity(frameCount)
+                        for _ in 0..<frameCount {
+                            guard let v = r.readVec3() else { return nil }
+                            pk.append(v)
+                        }
+                        posKeys = pk
+                    }
+                    if hasRot != 0 {
+                        var rk: [simd_quatf] = []
+                        rk.reserveCapacity(frameCount)
+                        for _ in 0..<frameCount {
+                            guard let q = r.readQuat() else { return nil }
+                            rk.append(q)
+                        }
+                        rotKeys = rk
+                    }
+                    tracks.append(SmavClipTrack(jointIndex: Int(jIdx), posKeys: posKeys, rotKeys: rotKeys))
+                }
+                clips.append(SmavAnimClip(
+                    name: cname.lowercased(),
+                    durationSec: max(0.05, duration),
+                    fps: max(1.0, fps),
+                    frameCount: frameCount,
+                    tracks: tracks
+                ))
+            }
+
+            // Section 4: Submeshes
+            var submeshes: [ParsedSmavSubmesh] = []
+            submeshes.reserveCapacity(submeshCount)
+            for _ in 0..<submeshCount {
+                guard let name = r.readString(),
+                      let albedoFile = r.readString(),
+                      let ormFile = r.readString(),
+                      let bcr = r.readF32(), let bcg = r.readF32(), let bcb = r.readF32(), let bca = r.readF32(),
+                      let rough = r.readF32(),
+                      let metal = r.readF32(),
+                      let dsU8 = r.readU8(),
+                      let skU8 = r.readU8(),
+                      let vcU32 = r.readU32(),
+                      let icU32 = r.readU32() else {
+                    return nil
+                }
+                let vc = Int(vcU32)
+                let ic = Int(icU32)
+                guard vc >= 1 && vc <= 300_000, ic >= 3 && ic <= 900_000, (ic % 3) == 0 else { return nil }
+
+                var baseFloats = [Float](repeating: 0.0, count: vc * 12)
+                for i in 0..<(vc * 12) {
+                    guard let f = r.readF32() else { return nil }
+                    baseFloats[i] = f
+                }
+
+                var skinJoints: [UInt16] = []
+                var skinWeights: [SIMD4<Float>] = []
+                if skU8 != 0 {
+                    skinJoints = [UInt16](repeating: 0, count: vc * 4)
+                    for i in 0..<(vc * 4) {
+                        guard let jv = r.readU16() else { return nil }
+                        skinJoints[i] = min(jv, 63)
+                    }
+                    skinWeights = [SIMD4<Float>](repeating: SIMD4<Float>(1, 0, 0, 0), count: vc)
+                    for i in 0..<vc {
+                        guard let w0 = r.readF32(), let w1 = r.readF32(), let w2 = r.readF32(), let w3 = r.readF32() else { return nil }
+                        skinWeights[i] = SIMD4<Float>(w0, w1, w2, w3)
+                    }
+                }
+
+                var indices = [UInt32](repeating: 0, count: ic)
+                for i in 0..<ic {
+                    guard let iv = r.readU32(), iv < vcU32 else { return nil }
+                    indices[i] = iv
+                }
+
+                guard let smMorphCountU32 = r.readU32(), smMorphCountU32 <= 64 else { return nil }
+                var morphs: [SmavSubmeshMorph] = []
+                morphs.reserveCapacity(Int(smMorphCountU32))
+                for _ in 0..<Int(smMorphCountU32) {
+                    guard let mIdx = r.readU32(), let dCntU32 = r.readU32(), dCntU32 <= vcU32 else { return nil }
+                    var deltas: [SmavMorphDelta] = []
+                    deltas.reserveCapacity(Int(dCntU32))
+                    for _ in 0..<Int(dCntU32) {
+                        guard let vi = r.readU32(), vi < vcU32,
+                              let dp = r.readVec3(),
+                              let dn = r.readVec3() else {
+                            return nil
+                        }
+                        deltas.append(SmavMorphDelta(vertexIndex: vi, dPos: dp, dNorm: dn))
+                    }
+                    morphs.append(SmavSubmeshMorph(morphIndex: Int(mIdx), deltas: deltas))
+                }
+
+                submeshes.append(ParsedSmavSubmesh(
+                    name: name,
+                    albedoFile: albedoFile,
+                    ormFile: ormFile,
+                    baseColorFactor: SIMD4<Float>(bcr, bcg, bcb, bca),
+                    roughnessFactor: rough,
+                    metallicFactor: metal,
+                    doubleSided: dsU8 != 0,
+                    skinned: skU8 != 0,
+                    vertexCount: vc,
+                    indexCount: ic,
+                    baseVertexFloats: baseFloats,
+                    skinJoints: skinJoints,
+                    skinWeights: skinWeights,
+                    indices: indices,
+                    morphs: morphs
+                ))
+            }
+
+            return ParsedSmavAsset(
+                heightM: heightM,
+                bboxMin: bboxMin,
+                bboxMax: bboxMax,
+                morphNames: morphNames,
+                joints: joints,
+                clips: clips,
+                submeshes: submeshes
+            )
+        }
+    }
+
+    static func trsMatrix(pos: SIMD3<Float>, rot: simd_quatf, scale: SIMD3<Float>) -> simd_float4x4 {
+        let rm = simd_float4x4(rot)
+        return simd_float4x4(columns: (
+            rm.columns.0 * scale.x,
+            rm.columns.1 * scale.y,
+            rm.columns.2 * scale.z,
+            SIMD4<Float>(pos.x, pos.y, pos.z, 1.0)
+        ))
+    }
+
+    static func expressionPresetWeights(_ name: String) -> [String: Float] {
+        switch name.lowercased() {
+        case "happy":
+            return ["mouthSmileLeft": 0.88, "mouthSmileRight": 0.88, "jawOpen": 0.14, "browInnerUp": 0.18]
+        case "surprised":
+            return ["jawOpen": 0.72, "mouthFunnel": 0.45, "browInnerUp": 0.92]
+        case "sad":
+            return ["mouthFrownLeft": 0.78, "mouthFrownRight": 0.78, "browInnerUp": 0.65]
+        case "angry":
+            return ["browDownLeft": 0.88, "browDownRight": 0.88, "mouthFrownLeft": 0.55, "mouthFrownRight": 0.55, "jawOpen": 0.16]
+        default:
+            return [:]
+        }
+    }
+}
+
+extension SpatialHdrMetalView {
+    public func updateSceneAvatars(showInVr: Bool, manifestRev: String, avatars: [[String: Any]]) {
+        v2ShowAvatarsInVr = showInVr
+        if !manifestRev.isEmpty {
+            avatarManifestRev = manifestRev
+        }
+        var parsed: [SceneAvatarInstanceSpec] = []
+        parsed.reserveCapacity(min(avatars.count, 6))
+        var activeIds: Set<String> = []
+        for raw in avatars.prefix(6) {
+            guard let instanceId = raw["instanceId"] as? String, !instanceId.isEmpty,
+                  let avatarId = raw["avatarId"] as? String, !avatarId.isEmpty else {
+                continue
+            }
+            let smav = (raw["smav"] as? String) ?? "\(avatarId)/\(avatarId).smav"
+            let version = (raw["version"] as? String) ?? avatarManifestRev
+            var pos = SIMD3<Float>(-0.92, activeRoomFloorY, -1.78)
+            if let arr = raw["pos"] as? [Any], arr.count >= 3 {
+                let px = SpatialHdrMetalView.numericFloat(arr[0]) ?? pos.x
+                let py = SpatialHdrMetalView.numericFloat(arr[1]) ?? pos.y
+                let pz = SpatialHdrMetalView.numericFloat(arr[2]) ?? pos.z
+                pos = SIMD3<Float>(px, py, pz)
+            }
+            let yawDeg = floatParam(raw, "yawDeg", 0.0)
+            let scale = min(max(floatParam(raw, "scale", 1.0), 0.45), 1.85)
+            let visible = boolParam(raw, "visible", true)
+            let animation = (raw["animation"] as? String) ?? "idle"
+            let expression = (raw["expression"] as? String) ?? "neutral"
+            let speaking = boolParam(raw, "speaking", false)
+            let spec = SceneAvatarInstanceSpec(
+                instanceId: instanceId,
+                avatarId: avatarId,
+                smavRelPath: smav,
+                version: version,
+                pos: pos,
+                yawDeg: yawDeg,
+                scale: scale,
+                visible: visible,
+                animation: animation,
+                expression: expression,
+                speaking: speaking
+            )
+            parsed.append(spec)
+            activeIds.insert(instanceId)
+            ensureAvatarAssetLoaded(avatarId: avatarId, smavRelPath: smav, version: version)
+        }
+        activeSceneAvatars = parsed
+        // Release morph & bone buffers for removed instances
+        for key in Array(avatarMorphDynamicBufs.keys) where !activeIds.contains(key) {
+            avatarMorphDynamicBufs.removeValue(forKey: key)
+        }
+        for key in Array(avatarBoneDynamicBufs.keys) where !activeIds.contains(key) {
+            avatarBoneDynamicBufs.removeValue(forKey: key)
+        }
+    }
+
+    public func updateAvatarSpeech(active: Bool, instanceId: String, weights: [String: Float]) {
+        avatarSpeechActive = active
+        avatarSpeechInstanceId = active ? instanceId : ""
+        avatarSpeechWeights = active ? weights : [:]
+    }
+
+    private func ensureAvatarAssetLoaded(avatarId: String, smavRelPath: String, version: String) {
+        let cacheKey = "\(avatarId)|\(version)"
+        if loadedAvatarAssets[cacheKey] != nil || loadingAvatarKeys.contains(cacheKey) {
+            return
+        }
+        guard !smavRelPath.isEmpty,
+              let dev = self.device,
+              let uploadQueue = self.commandQueue,
+              let fallbackTex = self.dummyWhiteTex ?? self.dummyPanoTex else {
+            return
+        }
+        loadingAvatarKeys.insert(cacheKey)
+        let remoteBases = currentRemoteAssetBaseUrls()
+        let assetSession = getRoomAssetSession()
+        let budget = self.resourceBudget
+        let cleanSmavRel = smavRelPath.hasPrefix("avatars/") ? smavRelPath : "avatars/\(smavRelPath)"
+        let smavDir = (cleanSmavRel as NSString).deletingLastPathComponent
+
+        avatarAssetQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard let smavData = SpzCodec.loadAssetDataSync(
+                relativePath: cleanSmavRel,
+                defaultExt: "smav",
+                remoteBaseUrls: remoteBases,
+                session: assetSession,
+                cacheRev: version,
+                allowStaleDiskFallback: true
+            ),
+            let parsed = SmavCodec.parseSmav(smavData) else {
+                DispatchQueue.main.async {
+                    self.loadingAvatarKeys.remove(cacheKey)
+                }
+                return
+            }
+
+            var loadedSubs: [LoadedSmavSubmesh] = []
+            loadedSubs.reserveCapacity(parsed.submeshes.count)
+            for sm in parsed.submeshes {
+                let vbLen = sm.baseVertexFloats.count * MemoryLayout<Float>.stride
+                let ibLen = sm.indices.count * MemoryLayout<UInt32>.stride
+                let vbOpt: MTLBuffer? = sm.baseVertexFloats.withUnsafeBytes { ptr in
+                    guard let base = ptr.baseAddress else { return nil }
+                    return dev.makeBuffer(bytes: base, length: vbLen, options: .storageModeShared)
+                }
+                let ibOpt: MTLBuffer? = sm.indices.withUnsafeBytes { ptr in
+                    guard let base = ptr.baseAddress else { return nil }
+                    return dev.makeBuffer(bytes: base, length: ibLen, options: .storageModeShared)
+                }
+                guard let vb = vbOpt, let ib = ibOpt else { continue }
+
+                var jBufOpt: MTLBuffer? = nil
+                var wBufOpt: MTLBuffer? = nil
+                if sm.skinned && !sm.skinJoints.isEmpty && !sm.skinWeights.isEmpty {
+                    let jLen = sm.skinJoints.count * MemoryLayout<UInt16>.stride
+                    jBufOpt = sm.skinJoints.withUnsafeBytes { ptr in
+                        guard let base = ptr.baseAddress else { return nil }
+                        return dev.makeBuffer(bytes: base, length: jLen, options: .storageModeShared)
+                    }
+                    let wLen = sm.skinWeights.count * MemoryLayout<SIMD4<Float>>.stride
+                    wBufOpt = sm.skinWeights.withUnsafeBytes { ptr in
+                        guard let base = ptr.baseAddress else { return nil }
+                        return dev.makeBuffer(bytes: base, length: wLen, options: .storageModeShared)
+                    }
+                }
+
+                var albedoTexOpt: MTLTexture? = nil
+                if !sm.albedoFile.isEmpty {
+                    let texRel = sm.albedoFile.contains("/") ? sm.albedoFile : "\(smavDir)/\(sm.albedoFile)"
+                    if let tData = SpzCodec.loadAssetDataSync(
+                        relativePath: texRel,
+                        defaultExt: "jpg",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: version,
+                        allowStaleDiskFallback: true
+                    ) {
+                        albedoTexOpt = SpzCodec.loadTextureFromDataSync(
+                            device: dev,
+                            data: tData,
+                            maxWidth: budget.maxMeshAlbedoSide,
+                            maxHeight: budget.maxMeshAlbedoSide,
+                            generateMipmaps: true,
+                            commandQueue: uploadQueue
+                        )
+                    }
+                }
+
+                var ormTexOpt: MTLTexture? = nil
+                if !sm.ormFile.isEmpty {
+                    let ormRel = sm.ormFile.contains("/") ? sm.ormFile : "\(smavDir)/\(sm.ormFile)"
+                    if let oData = SpzCodec.loadAssetDataSync(
+                        relativePath: ormRel,
+                        defaultExt: "jpg",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: version,
+                        allowStaleDiskFallback: true
+                    ) {
+                        ormTexOpt = SpzCodec.loadTextureFromDataSync(
+                            device: dev,
+                            data: oData,
+                            maxWidth: budget.maxMeshOrmSide,
+                            maxHeight: budget.maxMeshOrmSide,
+                            generateMipmaps: true,
+                            commandQueue: uploadQueue
+                        )
+                    }
+                }
+
+                loadedSubs.append(LoadedSmavSubmesh(
+                    name: sm.name,
+                    doubleSided: sm.doubleSided,
+                    skinned: sm.skinned && jBufOpt != nil && wBufOpt != nil,
+                    vertexCount: sm.vertexCount,
+                    indexCount: sm.indexCount,
+                    baseVertexFloats: sm.baseVertexFloats,
+                    baseVertexBuffer: vb,
+                    indexBuffer: ib,
+                    skinJointsBuffer: jBufOpt,
+                    skinWeightsBuffer: wBufOpt,
+                    albedoTexture: albedoTexOpt ?? fallbackTex,
+                    hasAlbedo: albedoTexOpt != nil,
+                    ormTexture: ormTexOpt,
+                    morphs: sm.morphs
+                ))
+            }
+
+            var morphMap: [String: Int] = [:]
+            for (i, n) in parsed.morphNames.enumerated() {
+                morphMap[n] = i
+            }
+            var clipsMap: [String: SmavAnimClip] = [:]
+            for c in parsed.clips {
+                clipsMap[c.name] = c
+            }
+
+            let asset = LoadedSmavAsset(
+                avatarId: avatarId,
+                version: version,
+                heightM: parsed.heightM,
+                morphNames: parsed.morphNames,
+                morphNameToIndex: morphMap,
+                joints: parsed.joints,
+                clipsByName: clipsMap,
+                submeshes: loadedSubs
+            )
+
+            DispatchQueue.main.async {
+                self.loadingAvatarKeys.remove(cacheKey)
+                self.loadedAvatarAssets[cacheKey] = asset
+            }
+        }
+    }
+
+    private func evaluateAvatarBones(asset: LoadedSmavAsset, animName: String, nowSec: Double) -> [simd_float4x4] {
+        var boneMats = [simd_float4x4](repeating: matrix_identity_float4x4, count: 64)
+        let nJ = min(asset.joints.count, 64)
+        guard nJ > 0 else { return boneMats }
+
+        let key = animName.lowercased()
+        let clip: SmavAnimClip? = (key == "static") ? nil : (asset.clipsByName[key] ?? asset.clipsByName["idle"] ?? asset.clipsByName.values.first)
+
+        var localPos = [SIMD3<Float>](repeating: .zero, count: nJ)
+        var localRot = [simd_quatf](repeating: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), count: nJ)
+        var localScale = [SIMD3<Float>](repeating: SIMD3<Float>(1, 1, 1), count: nJ)
+        for i in 0..<nJ {
+            localPos[i] = asset.joints[i].restPos
+            localRot[i] = asset.joints[i].restRot
+            localScale[i] = asset.joints[i].restScale
+        }
+
+        if let c = clip, c.frameCount >= 2 {
+            let phaseT = Float(nowSec.truncatingRemainder(dividingBy: Double(c.durationSec)))
+            let posT = phaseT < 0 ? (phaseT + c.durationSec) : phaseT
+            let fPos = (posT / max(0.001, c.durationSec)) * Float(c.frameCount - 1)
+            let i0 = min(max(Int(floor(fPos)), 0), c.frameCount - 1)
+            let i1 = min(i0 + 1, c.frameCount - 1)
+            let frac = max(0.0, min(1.0, fPos - Float(i0)))
+            for tr in c.tracks {
+                let ji = tr.jointIndex
+                guard ji >= 0 && ji < nJ else { continue }
+                if let pk = tr.posKeys, i1 < pk.count {
+                    localPos[ji] = simd_mix(pk[i0], pk[i1], SIMD3<Float>(repeating: frac))
+                }
+                if let rk = tr.rotKeys, i1 < rk.count {
+                    localRot[ji] = simd_slerp(rk[i0], rk[i1], frac)
+                }
+            }
+        }
+
+        var worldMats = [simd_float4x4](repeating: matrix_identity_float4x4, count: nJ)
+        for i in 0..<nJ {
+            let lm = SmavCodec.trsMatrix(pos: localPos[i], rot: localRot[i], scale: localScale[i])
+            let pIdx = asset.joints[i].parentIndex
+            if pIdx >= 0 && pIdx < i {
+                worldMats[i] = worldMats[pIdx] * lm
+            } else {
+                worldMats[i] = lm
+            }
+            boneMats[i] = worldMats[i] * asset.joints[i].inverseBindMatrix
+        }
+        return boneMats
+    }
+
+    private func evaluateAvatarMorphWeights(spec: SceneAvatarInstanceSpec, asset: LoadedSmavAsset, nowSec: Double) -> [Float] {
+        let mCount = asset.morphNames.count
+        var weights = [Float](repeating: 0.0, count: mCount)
+        guard mCount > 0 else { return weights }
+
+        // 1. Expression preset
+        let preset = SmavCodec.expressionPresetWeights(spec.expression)
+        for (name, val) in preset {
+            if let idx = asset.morphNameToIndex[name], idx < mCount {
+                weights[idx] = val
+            }
+        }
+
+        // 2. Natural automatic eye blink every ~3.6 seconds
+        let blinkCycle = (nowSec + Double(abs(spec.instanceId.hashValue) % 5) * 0.7).truncatingRemainder(dividingBy: 3.6)
+        if blinkCycle >= 0.0 && blinkCycle < 0.16 {
+            let bv = Float(sin((blinkCycle / 0.16) * Double.pi))
+            if let li = asset.morphNameToIndex["eyeBlinkLeft"] { weights[li] = max(weights[li], bv) }
+            if let ri = asset.morphNameToIndex["eyeBlinkRight"] { weights[ri] = max(weights[ri], bv) }
+        }
+
+        // 3. Live speech lip-sync visemes (JS-streamed weights or fallback syllable oscillator when speaking)
+        let isSpeakingThis = (avatarSpeechActive && avatarSpeechInstanceId == spec.instanceId) || spec.speaking
+        if isSpeakingThis {
+            if avatarSpeechActive && avatarSpeechInstanceId == spec.instanceId && !avatarSpeechWeights.isEmpty {
+                for (name, wv) in avatarSpeechWeights {
+                    guard let idx = asset.morphNameToIndex[name], idx < mCount else { continue }
+                    if name.hasPrefix("viseme_") || name == "jawOpen" || name == "mouthFunnel" || name == "mouthPucker" {
+                        weights[idx] = max(weights[idx] * 0.25, min(max(wv, 0.0), 1.0))
+                    } else {
+                        weights[idx] = min(1.0, weights[idx] + max(wv, 0.0) * 0.5)
+                    }
+                }
+            } else {
+                // Autonomous smooth syllable cadence fallback
+                let t = Float(nowSec)
+                let jaw = max(0.0, 0.45 + 0.40 * sin(t * 11.5) * cos(t * 4.3))
+                let aa = max(0.0, sin(t * 8.2)) * 0.75
+                let oh = max(0.0, cos(t * 6.4)) * 0.55
+                if let i = asset.morphNameToIndex["jawOpen"] { weights[i] = max(weights[i] * 0.2, jaw) }
+                if let i = asset.morphNameToIndex["viseme_aa"] { weights[i] = aa }
+                if let i = asset.morphNameToIndex["viseme_oh"] { weights[i] = oh }
+            }
+        }
+        return weights
+    }
+
+    private func encodeSceneAvatars(
+        enc: MTLRenderCommandEncoder,
+        avatarPipe: MTLRenderPipelineState,
+        dsWrite: MTLDepthStencilState,
+        vp: simd_float4x4,
+        eyeW: SIMD3<Float>,
+        roomFloorY: Float,
+        envCanonicalId: String,
+        envErpTex: MTLTexture?,
+        hasEnv: Bool,
+        envCenterOffset: Float,
+        exposure: Float,
+        sdrWhite: Float,
+        isBgra8Out: Float,
+        hdrHarmony0: SIMD4<Float>,
+        hdrHarmony1: SIMD4<Float>,
+        winCenterAndBounce: SIMD4<Float>
+    ) {
+        guard !activeSceneAvatars.isEmpty,
+              let dev = self.device,
+              let fallbackTex = dummyWhiteTex ?? dummyPanoTex,
+              let dummyJ = avatarDummyJointsBuf,
+              let dummyW = avatarDummyWeightsBuf,
+              let idBoneBuf = avatarBoneIdentityBuf else {
+            return
+        }
+
+        let useEnv = hasEnv && (envErpTex != nil)
+        let boundEnvTex: MTLTexture = useEnv ? envErpTex! : fallbackTex
+        let maxMip = Float(max(1, (useEnv ? envErpTex!.mipmapLevelCount : 1) - 1))
+
+        roomAssetLock.lock()
+        let mEntry = parsedRoomManifest[envCanonicalId] ?? SpzCodec.bundledRoomEntry(envCanonicalId)
+        roomAssetLock.unlock()
+
+        // Portrait-balanced room lighting for avatars: ensure front-facing (+Z) interior bounce fill so
+        // digital humans standing in front of sunlit windows are warmly lit instead of backlit silhouettes!
+        let rawKd = mEntry?.keyDir ?? SIMD3<Float>(0.22, 0.65, 0.72)
+        let portraitKd = SIMD3<Float>(rawKd.x * 0.65 + 0.18, max(0.58, rawKd.y), max(0.55, abs(rawKd.z) * 0.72))
+        let kdLen = simd_length(portraitKd)
+        let keyDir = (kdLen > 1e-4) ? (portraitKd / kdLen) : simd_normalize(SIMD3<Float>(0.22, 0.65, 0.72))
+        let rawKr = mEntry?.keyRgb ?? SIMD3<Float>(1.0, 0.97, 0.94)
+        let krMean = max(0.35, (rawKr.x + rawKr.y + rawKr.z) / 3.0)
+        let meanLuma = mEntry?.meanLumaLin ?? 0.30
+        let keyGain = min(max(meanLuma / 0.20, 0.42), 1.05)
+        let keyColor = SIMD3<Float>(
+            min(2.65, max(1.15 * keyGain, (rawKr.x / krMean) * 2.15 * keyGain)),
+            min(2.65, max(1.15 * keyGain, (rawKr.y / krMean) * 2.15 * keyGain)),
+            min(2.65, max(1.15 * keyGain, (rawKr.z / krMean) * 2.15 * keyGain))
+        )
+        let shArr = mEntry?.sh9
+        let hasSh9 = (shArr?.count ?? 0) >= 9
+        func shVec(_ idx: Int, flag: Float = 0.0) -> SIMD4<Float> {
+            guard hasSh9, let arr = shArr, idx < arr.count else { return SIMD4<Float>(0, 0, 0, flag) }
+            let v = arr[idx]
+            return SIMD4<Float>(v.x, v.y, v.z, flag)
+        }
+        let sh0 = shVec(0, flag: hasSh9 ? 1.0 : 0.0)
+        let sh1 = shVec(1), sh2 = shVec(2), sh3 = shVec(3), sh4 = shVec(4)
+        let sh5 = shVec(5), sh6 = shVec(6), sh7 = shVec(7), sh8 = shVec(8)
+
+        let isNewFrameEval = (avatarLastEvalFrameTick != textureCacheFlushTick + 1)
+        if isNewFrameEval {
+            avatarLastEvalFrameTick = textureCacheFlushTick + 1
+            avatarFrameEvalNowSec = CACurrentMediaTime()
+        }
+        let nowSec = avatarFrameEvalNowSec
+        enc.setRenderPipelineState(avatarPipe)
+        enc.setDepthStencilState(dsWrite)
+        enc.setFrontFacing(.counterClockwise)
+        enc.setCullMode(.none)
+        enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+
+        for spec in activeSceneAvatars where spec.visible {
+            let cacheKey = "\(spec.avatarId)|\(spec.version)"
+            guard let asset = loadedAvatarAssets[cacheKey] else {
+                ensureAvatarAssetLoaded(avatarId: spec.avatarId, smavRelPath: spec.smavRelPath, version: spec.version)
+                continue
+            }
+
+            let yawRad = spec.yawDeg * Float.pi / 180.0
+            let cy = cos(yawRad), sy = sin(yawRad)
+            let s = spec.scale
+            let modelMat = simd_float4x4(columns: (
+                SIMD4<Float>(cy * s, 0, -sy * s, 0),
+                SIMD4<Float>(0, s, 0, 0),
+                SIMD4<Float>(sy * s, 0, cy * s, 0),
+                SIMD4<Float>(spec.pos.x, roomFloorY, spec.pos.z, 1)
+            ))
+
+            let hasSkeleton = !asset.joints.isEmpty
+            var activeBoneBuf = idBoneBuf
+            if hasSkeleton {
+                let boneByteLen = MemoryLayout<simd_float4x4>.stride * 64
+                var bBufCreated = false
+                let bBuf: MTLBuffer
+                if let existing = avatarBoneDynamicBufs[spec.instanceId], existing.length >= boneByteLen {
+                    bBuf = existing
+                } else if let created = dev.makeBuffer(length: boneByteLen, options: .storageModeShared) {
+                    avatarBoneDynamicBufs[spec.instanceId] = created
+                    bBuf = created
+                    bBufCreated = true
+                } else {
+                    bBuf = idBoneBuf
+                }
+                if bBuf !== idBoneBuf {
+                    if isNewFrameEval || bBufCreated {
+                        let boneMats = evaluateAvatarBones(asset: asset, animName: spec.animation, nowSec: nowSec)
+                        let dstB = bBuf.contents().bindMemory(to: simd_float4x4.self, capacity: 64)
+                        boneMats.withUnsafeBufferPointer { srcB in
+                            if let base = srcB.baseAddress {
+                                dstB.assign(from: base, count: min(64, boneMats.count))
+                            }
+                        }
+                    }
+                    activeBoneBuf = bBuf
+                }
+            }
+            let morphWeights = isNewFrameEval ? evaluateAvatarMorphWeights(spec: spec, asset: asset, nowSec: nowSec) : []
+
+            for (smIdx, sm) in asset.submeshes.enumerated() {
+                guard sm.indexCount >= 3 else { continue }
+
+                // Apply sparse facial morph deltas ONLY on submeshes with morph targets (~400 face verts), once per frame!
+                var activeVb = sm.baseVertexBuffer
+                if !sm.morphs.isEmpty {
+                    let byteLen = sm.baseVertexFloats.count * MemoryLayout<Float>.stride
+                    var instMap = avatarMorphDynamicBufs[spec.instanceId] ?? [:]
+                    var dynCreated = false
+                    let dynBuf: MTLBuffer
+                    if let existing = instMap[smIdx], existing.length >= byteLen {
+                        dynBuf = existing
+                    } else if let created = dev.makeBuffer(length: byteLen, options: .storageModeShared) {
+                        instMap[smIdx] = created
+                        avatarMorphDynamicBufs[spec.instanceId] = instMap
+                        dynBuf = created
+                        dynCreated = true
+                    } else {
+                        dynBuf = sm.baseVertexBuffer
+                    }
+                    if dynBuf !== sm.baseVertexBuffer {
+                        if isNewFrameEval || dynCreated {
+                            let mwEff = morphWeights.isEmpty ? evaluateAvatarMorphWeights(spec: spec, asset: asset, nowSec: nowSec) : morphWeights
+                            let dst = dynBuf.contents().bindMemory(to: Float.self, capacity: sm.baseVertexFloats.count)
+                            sm.baseVertexFloats.withUnsafeBufferPointer { src in
+                                if let base = src.baseAddress {
+                                    dst.assign(from: base, count: sm.baseVertexFloats.count)
+                                }
+                            }
+                            for m in sm.morphs {
+                                guard m.morphIndex >= 0 && m.morphIndex < mwEff.count else { continue }
+                                let w = mwEff[m.morphIndex]
+                                if w <= 1e-4 { continue }
+                                for d in m.deltas {
+                                    let baseF = Int(d.vertexIndex) * 12
+                                    dst[baseF + 0] += d.dPos.x * w
+                                    dst[baseF + 1] += d.dPos.y * w
+                                    dst[baseF + 2] += d.dPos.z * w
+                                    dst[baseF + 3] += d.dNorm.x * w
+                                    dst[baseF + 4] += d.dNorm.y * w
+                                    dst[baseF + 5] += d.dNorm.z * w
+                                }
+                            }
+                        }
+                        activeVb = dynBuf
+                    }
+                }
+
+                var u = RoomMeshUniforms(
+                    mvp: vp * modelMat,
+                    modelMat: modelMat,
+                    camPosAndMaxMip: SIMD4<Float>(eyeW.x, eyeW.y, eyeW.z, maxMip),
+                    lightParams: SIMD4<Float>(exposure, sdrWhite, isBgra8Out, envCenterOffset),
+                    pbrFlags: SIMD4<Float>(sm.hasAlbedo ? 1.0 : 0.0, 0.0, sm.ormTexture != nil ? 1.0 : 0.0, useEnv ? 1.0 : 0.0),
+                    keyDirAndUnused: SIMD4<Float>(keyDir.x, keyDir.y, keyDir.z, 0.0),
+                    keyColorAndUnused: SIMD4<Float>(keyColor.x, keyColor.y, keyColor.z, 0.0),
+                    hdrHarmony0: hdrHarmony0,
+                    hdrHarmony1: hdrHarmony1,
+                    winCenterAndBounce: winCenterAndBounce,
+                    sh0: sh0, sh1: sh1, sh2: sh2, sh3: sh3, sh4: sh4, sh5: sh5, sh6: sh6, sh7: sh7, sh8: sh8,
+                    airWallPos: .zero
+                )
+                var isSkinnedFlag: UInt32 = (sm.skinned && hasSkeleton) ? 1 : 0
+                enc.setVertexBuffer(activeVb, offset: 0, index: 0)
+                enc.setVertexBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 1)
+                enc.setVertexBuffer(sm.skinJointsBuffer ?? dummyJ, offset: 0, index: 2)
+                enc.setVertexBuffer(sm.skinWeightsBuffer ?? dummyW, offset: 0, index: 3)
+                enc.setVertexBuffer(activeBoneBuf, offset: 0, index: 4)
+                enc.setVertexBytes(&isSkinnedFlag, length: MemoryLayout<UInt32>.stride, index: 5)
+                enc.setFragmentBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 0)
+                enc.setFragmentTexture(sm.albedoTexture, index: 0)
+                enc.setFragmentTexture(fallbackTex, index: 1)
+                enc.setFragmentTexture(sm.ormTexture ?? fallbackTex, index: 2)
+                enc.setFragmentTexture(boundEnvTex, index: 3)
+                enc.drawIndexedPrimitives(
+                    type: .triangle,
+                    indexCount: sm.indexCount,
+                    indexType: .uint32,
+                    indexBuffer: sm.indexBuffer,
+                    indexBufferOffset: 0
+                )
+            }
+        }
     }
 }
