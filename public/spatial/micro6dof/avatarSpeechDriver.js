@@ -1,11 +1,12 @@
 /**
- * Spatial Digital Human Speech & Lip-Sync Viseme Driver (Web + iOS WKWebView).
+ * Spatial Digital Human Speech & Lip-Sync Viseme Driver (Web + Native iOS AVSpeechSynthesizer).
  *
  * Drives real-time Oculus/VRM/ARKit viseme weights synchronized with speech playback:
- *   - Uses native Web SpeechSynthesis (zh-CN / en-US) when available
- *   - Falls back cleanly to deterministic phoneme-timeline playback (with optional soft
- *     Web Audio formant hum when audio is unlocked) so lip-sync ALWAYS runs smoothly in
- *     offline / headless / muted environments as well as live iOS WKWebView & desktop browsers.
+ *   - On native iOS Capacitor, routes audio through `SpatialDisplay.speakAvatarText` / `stopAvatarSpeech`
+ *     (native `AVSpeechSynthesizer` with `.playback` + `.mixWithOthers`, never blocked by WKWebView/AVPlayer!)
+ *   - On Web browsers, uses native Web SpeechSynthesis (zh-CN / en-US) when available
+ *   - Always keeps deterministic phoneme-timeline viseme playback active so lip-sync runs smoothly in
+ *     offline / headless / muted environments as well as live iOS Metal & desktop browsers.
  */
 
 export const VISEME_KEYS = Object.freeze([
@@ -95,9 +96,21 @@ function zeroWeights() {
   return out;
 }
 
+function resolveDefaultNativeSpeechBridge() {
+  if (typeof window === 'undefined') return null;
+  const cap = window.Capacitor;
+  const sd = cap?.Plugins?.SpatialDisplay;
+  if (!sd || typeof sd.speakAvatarText !== 'function') return null;
+  const isNative = typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : true;
+  const plat = typeof cap?.getPlatform === 'function' ? String(cap.getPlatform() || '').toLowerCase() : 'ios';
+  if (!isNative || (plat && plat !== 'ios')) return null;
+  return sd;
+}
+
 export class AvatarSpeechDriver {
-  constructor({ onStateChange = null } = {}) {
+  constructor({ onStateChange = null, nativeBridge = undefined } = {}) {
     this._onStateChange = typeof onStateChange === 'function' ? onStateChange : null;
+    this._nativeBridgeOverride = nativeBridge;
     this._active = false;
     this._instanceId = null;
     this._text = '';
@@ -105,7 +118,17 @@ export class AvatarSpeechDriver {
     this._startMs = 0;
     this._current = zeroWeights();
     this._utterance = null;
+    this._usingNativeSpeech = false;
     this._loop = false;
+  }
+
+  _getNativeSpeechBridge() {
+    if (this._nativeBridgeOverride !== undefined) {
+      return this._nativeBridgeOverride && typeof this._nativeBridgeOverride.speakAvatarText === 'function'
+        ? this._nativeBridgeOverride
+        : null;
+    }
+    return resolveDefaultNativeSpeechBridge();
   }
 
   get active() {
@@ -134,28 +157,50 @@ export class AvatarSpeechDriver {
     this._loop = Boolean(loop);
     this._active = true;
 
-    // Best-effort native Web Speech API audio (works on Safari / iOS WKWebView / Chrome / Edge)
-    if (!muteTts && typeof window !== 'undefined' && window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function') {
-      try {
-        window.speechSynthesis.cancel();
-        const utt = new window.SpeechSynthesisUtterance(cleanText);
-        const hasCjk = /[\u4e00-\u9fff]/.test(cleanText);
-        utt.lang = lang || (hasCjk ? 'zh-CN' : 'en-US');
-        utt.rate = Math.max(0.65, Math.min(1.5, Number(rate) || 1.0));
-        utt.pitch = 1.04;
-        utt.onend = () => {
-          if (this._utterance === utt && !this._loop) {
-            this.stop();
+    // Route TTS audio: prefer native iOS AVSpeechSynthesizer bridge (safely mixes with AVPlayer),
+    // otherwise use browser Web Speech API while keeping deterministic viseme timeline active!
+    if (!muteTts) {
+      const hasCjk = /[\u4e00-\u9fff]/.test(cleanText);
+      const resolvedLang = lang || (hasCjk ? 'zh-CN' : 'en-US');
+      const clampedRate = Math.max(0.65, Math.min(1.5, Number(rate) || 1.0));
+      const nativeBridge = this._getNativeSpeechBridge();
+      if (nativeBridge) {
+        this._usingNativeSpeech = true;
+        try {
+          const p = nativeBridge.speakAvatarText({
+            text: cleanText,
+            lang: resolvedLang,
+            rate: clampedRate,
+            pitch: 1.04,
+            instanceId: this._instanceId,
+          });
+          if (p && typeof p.catch === 'function') {
+            p.catch(() => {});
           }
-        };
-        utt.onerror = () => {
-          // Keep timeline viseme animation running even if TTS engine is blocked/unavailable!
-          if (this._utterance === utt) this._utterance = null;
-        };
-        this._utterance = utt;
-        window.speechSynthesis.speak(utt);
-      } catch (_) {
-        this._utterance = null;
+        } catch (_) {
+          // Keep viseme timeline running smoothly even if native TTS rejects
+        }
+      } else if (typeof window !== 'undefined' && window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function') {
+        try {
+          window.speechSynthesis.cancel();
+          const utt = new window.SpeechSynthesisUtterance(cleanText);
+          utt.lang = resolvedLang;
+          utt.rate = clampedRate;
+          utt.pitch = 1.04;
+          utt.onend = () => {
+            if (this._utterance === utt && !this._loop) {
+              this.stop();
+            }
+          };
+          utt.onerror = () => {
+            // Keep timeline viseme animation running even if TTS engine is blocked/unavailable!
+            if (this._utterance === utt) this._utterance = null;
+          };
+          this._utterance = utt;
+          window.speechSynthesis.speak(utt);
+        } catch (_) {
+          this._utterance = null;
+        }
       }
     }
 
@@ -173,6 +218,16 @@ export class AvatarSpeechDriver {
     this._text = '';
     this._timeline = { durationMs: 0, cues: [] };
     this._utterance = null;
+    if (this._usingNativeSpeech) {
+      this._usingNativeSpeech = false;
+      const nativeBridge = this._getNativeSpeechBridge();
+      if (nativeBridge && typeof nativeBridge.stopAvatarSpeech === 'function') {
+        try {
+          const p = nativeBridge.stopAvatarSpeech();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) {}
+      }
+    }
     if (typeof window !== 'undefined' && window.speechSynthesis) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }

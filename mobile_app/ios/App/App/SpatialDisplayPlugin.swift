@@ -49,7 +49,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "roomScanRenameLocal", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "roomScanDeleteLocal", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setSceneAvatars", returnType: CAPPluginReturnPromise),
-        CAPPluginMethod(name: "updateAvatarSpeech", returnType: CAPPluginReturnPromise)
+        CAPPluginMethod(name: "updateAvatarSpeech", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "speakAvatarText", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "stopAvatarSpeech", returnType: CAPPluginReturnPromise)
     ]
 
     private static let cachedDeviceMachine: String = readDeviceMachineIdentifier()
@@ -76,6 +78,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     private var splatDownloadSession: URLSession? = nil
     private weak var boundMetalView: SpatialHdrMetalView?
     private weak var boundPosePlugin: SpatialPosePlugin?
+    private let avatarSpeechBridge = SpatialAvatarSpeechBridge()
 
     public func attachNativeDependencies(metalView: SpatialHdrMetalView, posePlugin: SpatialPosePlugin) {
         self.boundMetalView = metalView
@@ -88,6 +91,13 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         metalView.onGazeAction = { [weak self] action in
             self?.notifyListeners("nativeGazeAction", data: action)
+        }
+        avatarSpeechBridge.onSpeechFinished = { [weak self] instanceId, reason in
+            self?.notifyListeners("avatarSpeechState", data: [
+                "active": false,
+                "instanceId": instanceId,
+                "reason": reason
+            ])
         }
         let proxySt = remoteProxy.currentStatus()
         if proxySt.configured {
@@ -129,6 +139,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         NotificationCenter.default.removeObserver(self)
         activeSplatDownloadTask?.cancel()
         splatDownloadSession?.invalidateAndCancel()
+        avatarSpeechBridge.stopAsync()
         remoteProxy.shutdown()
     }
 
@@ -1306,6 +1317,45 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 return
             }
             metalView.updateAvatarSpeech(active: active, instanceId: instanceId, weights: weights)
+            call.resolve(["ok": true])
+        }
+    }
+
+    @objc func speakAvatarText(_ call: CAPPluginCall) {
+        let rawText = (call.getString("text") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawText.isEmpty else {
+            DispatchQueue.main.async { [weak self] in
+                self?.avatarSpeechBridge.stopOnMain()
+                call.resolve(["ok": false, "error": "empty_text"])
+            }
+            return
+        }
+        let hasCjk = rawText.range(of: "[\\u4e00-\\u9fff]", options: .regularExpression) != nil
+        let rawLang = (call.getString("lang") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let lang = rawLang.isEmpty ? (hasCjk ? "zh-CN" : "en-US") : rawLang
+        let rate = Float(call.getDouble("rate") ?? 1.0)
+        let pitch = Float(call.getDouble("pitch") ?? 1.04)
+        let instanceId = call.getString("instanceId") ?? ""
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                call.resolve(["ok": false])
+                return
+            }
+            let res = self.avatarSpeechBridge.speakOnMain(
+                text: rawText,
+                lang: lang,
+                rate: rate,
+                pitch: pitch,
+                instanceId: instanceId
+            )
+            call.resolve(res)
+        }
+    }
+
+    @objc func stopAvatarSpeech(_ call: CAPPluginCall) {
+        DispatchQueue.main.async { [weak self] in
+            self?.avatarSpeechBridge.stopOnMain()
             call.resolve(["ok": true])
         }
     }
@@ -3926,6 +3976,118 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
         case 503: return "Service Unavailable"
         case 504: return "Gateway Timeout"
         default: return "HTTP"
+        }
+    }
+}
+
+/// Native iOS AVSpeechSynthesizer audio bridge for spatial digital human speech.
+/// Uses `usesApplicationAudioSession = true` and `.playback` + `.mixWithOthers` so avatar speech
+/// plays audibly alongside AVPlayer / BoundedLocalVideoDecoder spatial video playback (even when
+/// the iPhone silent switch is toggled or WKWebView Web SpeechSynthesis is muted/blocked).
+private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var synthesizer: AVSpeechSynthesizer? = nil
+    private var activeInstanceId: String = ""
+    private var activeUtterance: AVSpeechUtterance? = nil
+    var onSpeechFinished: ((String, String) -> Void)? = nil
+
+    private func ensureSynthesizerOnMain() -> AVSpeechSynthesizer {
+        if let existing = synthesizer {
+            return existing
+        }
+        let synth = AVSpeechSynthesizer()
+        synth.usesApplicationAudioSession = true
+        synth.delegate = self
+        synthesizer = synth
+        return synth
+    }
+
+    func speakOnMain(text: String, lang: String, rate: Float, pitch: Float, instanceId: String) -> [String: Any] {
+        // Keep audio session safely mixed with spatial video playback (never interrupt AVPlayer/binaural tap)
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try? AVAudioSession.sharedInstance().setActive(true)
+        }
+
+        let synth = ensureSynthesizerOnMain()
+        if synth.isSpeaking || synth.isPaused {
+            synth.stopSpeaking(at: .immediate)
+        }
+
+        let utterance = AVSpeechUtterance(string: text)
+        let resolvedVoice = AVSpeechSynthesisVoice(language: lang)
+            ?? AVSpeechSynthesisVoice(language: String(lang.prefix(2)))
+            ?? AVSpeechSynthesisVoice.speechVoices().first(where: { $0.language.lowercased().hasPrefix(lang.prefix(2).lowercased()) })
+        if let v = resolvedVoice {
+            utterance.voice = v
+        }
+        let clampedMul = min(max(rate, 0.65), 1.5)
+        let scaledRate = AVSpeechUtteranceDefaultSpeechRate * clampedMul
+        utterance.rate = min(max(scaledRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
+        utterance.pitchMultiplier = min(max(pitch, 0.75), 1.35)
+        utterance.volume = 1.0
+        utterance.preUtteranceDelay = 0.0
+        utterance.postUtteranceDelay = 0.0
+
+        lock.lock()
+        activeInstanceId = instanceId
+        activeUtterance = utterance
+        lock.unlock()
+
+        synth.speak(utterance)
+        return [
+            "ok": true,
+            "engine": "avspeech",
+            "lang": lang,
+            "voiceId": resolvedVoice?.identifier ?? "",
+            "instanceId": instanceId
+        ]
+    }
+
+    func stopOnMain() {
+        lock.lock()
+        activeInstanceId = ""
+        activeUtterance = nil
+        lock.unlock()
+        if let synth = synthesizer, synth.isSpeaking || synth.isPaused {
+            synth.stopSpeaking(at: .immediate)
+        }
+    }
+
+    func stopAsync() {
+        if Thread.isMainThread {
+            stopOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stopOnMain()
+            }
+        }
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        handleTerminal(utterance: utterance, reason: "ended")
+    }
+
+    func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+        handleTerminal(utterance: utterance, reason: "cancelled")
+    }
+
+    private func handleTerminal(utterance: AVSpeechUtterance, reason: String) {
+        lock.lock()
+        let matches = (activeUtterance === utterance)
+        let instId = matches ? activeInstanceId : ""
+        if matches {
+            activeInstanceId = ""
+            activeUtterance = nil
+        }
+        let cb = onSpeechFinished
+        lock.unlock()
+        if matches {
+            cb?(instId, reason)
         }
     }
 }

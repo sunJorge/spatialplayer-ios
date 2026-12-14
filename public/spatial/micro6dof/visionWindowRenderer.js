@@ -5017,6 +5017,7 @@ export class VisionWindowRenderer {
     this._lastPortalDiagnostics.immersiveTheater = Boolean(this.immersiveTheater);
     this._lastPortalDiagnostics.immersionFade = +effImmersiveFade.toFixed(3);
 
+    let didFullViewportDepthClear = false;
     if (showPortalWindow && isFrontSide) {
       const minHalf = Math.min(m.halfW, m.halfH);
       const floatFeatherM = Math.max(0.028, Math.min(0.056, minHalf * 0.088));
@@ -5095,6 +5096,7 @@ export class VisionWindowRenderer {
         //   furniture while preserving 100% of L1 self-occlusion (hands/face over torso)!
         // - When !bgRemoved (walked through glass / immersive): clear depth cleanly so LDI3 dissolves seamlessly.
         r.clear(false, true, false);
+        didFullViewportDepthClear = true;
       }
 
       // Pass D: Direct Apple Vision Organic Frameless 3D Spatial Portal (or L1-only cutout when videoBgRemoved)
@@ -5162,6 +5164,11 @@ export class VisionWindowRenderer {
     }
     // Pass D2: Spatial Digital Humans (multiple avatars coexist with 1 Spatial Video with hardware depth occlusion in Mono & VR!)
     if (!drawBullet3dgs && this.avatarManager && this.avatarManager.hasVisibleAvatars(this.viewMode === 'sbs')) {
+      if (didFullViewportDepthClear) {
+        // Restore opaque room shell & 3D furniture depth-only (zero color writes, LEQUAL preserves closer L1 person depth)
+        // so avatars placed behind beds/chairs/tables/walls NEVER X-ray pop over room furniture when videoBgRemoved === true!
+        this._restoreRoomDepthForAvatars(r, this.worldCamera);
+      }
       r.render(this.avatarScene, this.worldCamera);
     }
     if (drawBullet3dgs) {
@@ -6768,6 +6775,67 @@ export class VisionWindowRenderer {
       leftVirtPose: [poseL.vx, poseL.vy, poseL.vz],
       rightVirtPose: [poseR.vx, poseR.vy, poseR.vz],
     };
+  }
+
+  _restoreRoomDepthForAvatars(r, camera) {
+    if (!this.spatialEnv || !this.worldScene) return;
+    const prevAvShadowVis = this.avatarShadowGroup ? this.avatarShadowGroup.visible : false;
+    const prevWinVis = this.windowGroup ? this.windowGroup.visible : false;
+    const prevSubShadowVis = this.videoSubjectShadowMesh ? this.videoSubjectShadowMesh.visible : false;
+    const prevBg = this.worldScene.background;
+    const hiddenObjs = [];
+    const savedMats = [];
+    const seenMats = new Set();
+
+    const walk = (obj) => {
+      if (!obj || !obj.visible) return;
+      if (obj.isMesh) {
+        const rawMat = obj.material;
+        const mats = Array.isArray(rawMat) ? rawMat : (rawMat ? [rawMat] : []);
+        const allOpaqueDepthWrite = mats.length > 0 && mats.every((m) => m && m.depthWrite === true && !m.transparent);
+        if (allOpaqueDepthWrite) {
+          for (const m of mats) {
+            if (!seenMats.has(m)) {
+              seenMats.add(m);
+              savedMats.push([m, m.colorWrite]);
+              m.colorWrite = false;
+            }
+          }
+        } else {
+          hiddenObjs.push([obj, obj.visible]);
+          obj.visible = false;
+        }
+        return;
+      }
+      const children = obj.children;
+      if (children && children.length > 0) {
+        for (let i = 0; i < children.length; i++) {
+          walk(children[i]);
+        }
+      }
+    };
+
+    try {
+      if (this.avatarShadowGroup) this.avatarShadowGroup.visible = false;
+      if (this.windowGroup) this.windowGroup.visible = false;
+      if (this.videoSubjectShadowMesh) this.videoSubjectShadowMesh.visible = false;
+      this.worldScene.background = null;
+      walk(this.spatialEnv);
+      if (savedMats.length > 0) {
+        r.render(this.worldScene, camera);
+      }
+    } finally {
+      for (let i = 0; i < savedMats.length; i++) {
+        savedMats[i][0].colorWrite = savedMats[i][1];
+      }
+      for (let i = 0; i < hiddenObjs.length; i++) {
+        hiddenObjs[i][0].visible = hiddenObjs[i][1];
+      }
+      this.worldScene.background = prevBg;
+      if (this.avatarShadowGroup) this.avatarShadowGroup.visible = prevAvShadowVis;
+      if (this.windowGroup) this.windowGroup.visible = prevWinVis;
+      if (this.videoSubjectShadowMesh) this.videoSubjectShadowMesh.visible = prevSubShadowVis;
+    }
   }
 
   _updateFrustumWalls(zPortal, usePortalStencil, glassDissolve, daylight, wallFade = 1.0, explicitPortal = null) {

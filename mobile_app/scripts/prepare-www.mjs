@@ -92,7 +92,7 @@ function transpileForAndroidWebView(jsSource, sourcefile) {
   return result.code;
 }
 
-const DEFAULT_BUNDLE_VERSION = '2.3.50';
+const DEFAULT_BUNDLE_VERSION = '2.3.51';
 const OFFLINE_BUNDLED_ROOM_IDS = new Set([
   'cl_alpine_deck',
 ]);
@@ -171,6 +171,7 @@ function buildOfflineRoomAssetFilter(assetsDir) {
     if (rel === 'rooms_manifest.json') return true;
     if (rel === 'avatars/avatars_manifest.json') return true;
     if (rel.startsWith('avatars/open_humanoid/')) return true;
+    if (rel.startsWith('avatars/')) return false;
     if (rel.startsWith('audio/')) return OFFLINE_BUNDLED_AUDIO_FILES.has(rel);
     if (bundledRefs) return bundledRefs.has(rel);
     return !FALLBACK_EXCLUDED_ONLINE_ASSET_RE.test(rel);
@@ -233,7 +234,7 @@ const minNativeVersion = String(
   cli.minNativeVersion ?? process.env.SPATIAL_NATIVE_SHELL_MIN_VERSION ?? '1.0.0'
 ).trim();
 const bundleVersion = String(
-  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.50'
+  cli.bundleVersion ?? process.env.SPATIAL_BUNDLE_VERSION ?? '2.3.51'
 ).trim() || DEFAULT_BUNDLE_VERSION;
 const bundleChannel = String(
   cli.bundleChannel ?? process.env.SPATIAL_BUNDLE_CHANNEL ?? 'builtin'

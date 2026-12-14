@@ -739,7 +739,8 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         if low.hasSuffix(".png") { return "image/png" }
         if low.hasSuffix(".jpg") || low.hasSuffix(".jpeg") { return "image/jpeg" }
         if low.hasSuffix(".webp") { return "image/webp" }
-        if low.hasSuffix(".sm3d") || low.hasSuffix(".spz") { return "application/octet-stream" }
+        if low.hasSuffix(".glb") { return "model/gltf-binary" }
+        if low.hasSuffix(".sm3d") || low.hasSuffix(".smav") || low.hasSuffix(".spz") { return "application/octet-stream" }
         return "application/octet-stream"
     }
 }

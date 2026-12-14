@@ -287,7 +287,7 @@ public final class SpatialGameLoopRunner {
             var clipRec: [String: Any] = ["clipId": cid]
             NSLog("[SpatialGameLoop] Starting clip \(idx + 1)/\(clipIds.count): \(cid)")
             let jsScript = buildClipScenarioScript(clipId: cid, isFirst: idx == 0, postBase: baseUrl)
-            switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 150.0) {
+            switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 180.0) {
             case .success(let resStr):
                 if let resData = resStr.data(using: .utf8),
                    let resObj = try? JSONSerialization.jsonObject(with: resData) as? [String: Any] {
@@ -304,7 +304,8 @@ public final class SpatialGameLoopRunner {
                     for nativeReqKey in [
                         "fullroom_custom_6dof_rooms",
                         "native_interactive_sanity",
-                        "ios_local_room_scan_sandbox"
+                        "ios_local_room_scan_sandbox",
+                        "ios_avatars_and_exterior_vista"
                     ] {
                         if let subDict = scDict[nativeReqKey] as? [String: Any] {
                             let isSkipped = (subDict["skipped"] as? Bool) == true
@@ -1700,6 +1701,263 @@ public final class SpatialGameLoopRunner {
           }
         }
         scenarios.ios_local_room_scan_sandbox = roomScanRes;
+
+        // 14. Real Physical iPhone Metal Digital Humans (lan_static + open_humanoid GPU 64-bone skinning + ARKit/Viseme morphs + AVSpeechSynthesizer)
+        //     + Fixed Exterior Window Vistas (Mono t0/t1, VR SBS default display, and videoBgRemoved furniture occlusion zero X-ray check) (v2.3.51)
+        let avatarsVistaRes = { skipped: true };
+        if (!isMinimalVmStub && isNativeActiveNow() && sd && typeof sd.setSceneAvatars === 'function') {
+          try {
+            window.__EVAL_STAGE__ = targetClip + ':14_avatars_and_vista';
+            async function waitRoomReady14(envId) {
+              api.setEnvironment(envId);
+              await sd.setViewConfig({ environmentId: envId });
+              const deadline = Date.now() + 10000;
+              while (Date.now() < deadline) {
+                const st = await sd.setViewConfig({ environmentId: envId });
+                const ps = st && st.poseState;
+                if (ps && ps.panoLoaded === true && ps.meshesLoaded !== false) break;
+                await new Promise((r) => setTimeout(r, 120));
+              }
+              await settleFrames(8);
+            }
+            async function waitAvatarsLoaded14(expectedIds, timeoutMs = 16000) {
+              const deadline = Date.now() + timeoutMs;
+              let lastPs = null;
+              while (Date.now() < deadline) {
+                const st = await sd.setViewConfig({});
+                lastPs = st && st.poseState ? st.poseState : null;
+                const ids = (lastPs && Array.isArray(lastPs.loadedAvatarIds)) ? lastPs.loadedAvatarIds : [];
+                if (expectedIds.every((id) => ids.includes(id))) {
+                  return lastPs;
+                }
+                await new Promise((r) => setTimeout(r, 140));
+              }
+              return lastPs;
+            }
+
+            // (a) cozy_pink_bedroom Mono: lan_static + open_humanoid (wave + happy + speaking lip-sync) + 1 spatial video, two time-separated frames (t0, t1)
+            if (typeof api.clearAvatars === 'function') { api.clearAvatars(); }
+            if (typeof api.setShowAvatarsInVr === 'function') { api.setShowAvatarsInVr(true); }
+            await api.setViewMode('mono');
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
+            await waitRoomReady14('cozy_pink_bedroom');
+            const monoPose = { x: 0.0, y: -0.15, z: 0.90, yawDeg: 0, pitchDeg: -10, rollDeg: 0 };
+            api.setHeadPose(monoPose);
+            const lanInst = (typeof api.addAvatar === 'function')
+              ? await api.addAvatar('lan_static', {
+                  pos: [0.86, -1.8, -1.45],
+                  yawDeg: -20,
+                  scale: 1.0,
+                  visible: true,
+                  animation: 'static',
+                  expression: 'neutral'
+                })
+              : null;
+            const ohInst = (typeof api.addAvatar === 'function')
+              ? await api.addAvatar('open_humanoid', {
+                  pos: [-0.82, -1.8, -1.45],
+                  yawDeg: 20,
+                  scale: 1.0,
+                  visible: true,
+                  animation: 'wave',
+                  expression: 'happy'
+                })
+              : null;
+            const lanId = (lanInst && lanInst.instanceId) ? lanInst.instanceId : 'eval_lan';
+            const ohId = (ohInst && ohInst.instanceId) ? ohInst.instanceId : 'eval_oh';
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'mono',
+              videoBgRemoved: false,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...monoPose },
+              manualOffset: { clear: true }
+            });
+
+            const avPs = await waitAvatarsLoaded14(['open_humanoid', 'lan_static'], 16000);
+            const loadedAvatarIds = (avPs && Array.isArray(avPs.loadedAvatarIds)) ? avPs.loadedAvatarIds : [];
+            const avatarLoadSources = (avPs && avPs.avatarLoadSources && typeof avPs.avatarLoadSources === 'object') ? avPs.avatarLoadSources : {};
+            const openHumanoidFromBundle = avatarLoadSources.open_humanoid === 'bundle' || avatarLoadSources.open_humanoid === 'bundle_offline';
+
+            // Verify real native iOS AVSpeechSynthesizer bridge (speakAvatarText + stopAvatarSpeech)
+            let nativeSpeechSpeakRes = null;
+            let nativeSpeechStopRes = null;
+            if (typeof sd.speakAvatarText === 'function' && typeof sd.stopAvatarSpeech === 'function') {
+              try {
+                nativeSpeechSpeakRes = await sd.speakAvatarText({
+                  text: '你好，欢迎来到空间场景，正在进行骨骼表情与口型实机测试。',
+                  lang: 'zh-CN',
+                  rate: 1.0,
+                  pitch: 1.04,
+                  instanceId: ohId
+                });
+              } catch (_spErr) {
+                nativeSpeechSpeakRes = { ok: false, error: String(_spErr && _spErr.message || _spErr) };
+              }
+            }
+
+            // Frame (a1): t0 with open mouth viseme_aa + jawOpen
+            if (typeof sd.updateAvatarSpeech === 'function') {
+              await sd.updateAvatarSpeech({
+                active: true,
+                instanceId: ohId,
+                weights: { jawOpen: 0.85, viseme_aa: 0.92, mouthSmileLeft: 0.72, mouthSmileRight: 0.72 }
+              });
+            }
+            await settleFrames(10);
+            const avMonoT0Png = await captureEvalPngDataUrl();
+            const avMonoT0File = targetClip + '__avatars_bedroom_mono_t0.png';
+            const avMonoT0Up = await uploadPng(avMonoT0File, avMonoT0Png);
+            const pssAfterAvMonoT0 = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAvMonoT0 = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+
+            // Advance ~1.1s so wave skeleton animation + mouth viseme shape + exterior sky/foliage advance cleanly
+            await new Promise((r) => setTimeout(r, 1100));
+            if (typeof sd.updateAvatarSpeech === 'function') {
+              await sd.updateAvatarSpeech({
+                active: true,
+                instanceId: ohId,
+                weights: { jawOpen: 0.34, viseme_ou: 0.90, mouthPucker: 0.78, mouthFunnel: 0.45, mouthSmileLeft: 0.30, mouthSmileRight: 0.30 }
+              });
+            }
+            await settleFrames(8);
+            const avMonoT1Png = await captureEvalPngDataUrl();
+            const avMonoT1File = targetClip + '__avatars_bedroom_mono_t1.png';
+            const avMonoT1Up = await uploadPng(avMonoT1File, avMonoT1Png);
+            const t0DiffersFromT1 = Boolean(avMonoT0Png && avMonoT1Png && avMonoT0Png !== avMonoT1Png);
+
+            if (typeof sd.stopAvatarSpeech === 'function') {
+              try { nativeSpeechStopRes = await sd.stopAvatarSpeech(); } catch (_stErr) {}
+            }
+            if (typeof sd.updateAvatarSpeech === 'function') {
+              await sd.updateAvatarSpeech({ active: false, instanceId: '', weights: {} });
+            }
+
+            // (b) seaside_villa_suite VR SBS dual-eye mode (showAvatarsInVr = true default!) with both avatars + 1 spatial video + ocean/sky vista
+            await api.setViewMode('sbs');
+            await waitRoomReady14('seaside_villa_suite');
+            const villaVrPose = { x: 0.0, y: -0.15, z: 0.85, yawDeg: 0, pitchDeg: -9, rollDeg: 0 };
+            api.setHeadPose(villaVrPose);
+            const rVillaVr = await sd.setViewConfig({
+              environmentId: 'seaside_villa_suite',
+              viewMode: 'sbs',
+              videoBgRemoved: false,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...villaVrPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const avVillaSbsPng = await captureEvalPngDataUrl();
+            const avVillaSbsFile = targetClip + '__avatars_villa_vr_sbs.png';
+            const avVillaSbsUp = await uploadPng(avVillaSbsFile, avVillaSbsPng);
+            const pssAfterAvVillaSbs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAvVillaSbs = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const villaVrShowAvatars = Boolean(rVillaVr && rVillaVr.poseState && rVillaVr.poseState.showAvatarsInVr === true && Number(rVillaVr.poseState.activeAvatarsCount) >= 2);
+
+            // (c) cozy_pink_bedroom videoBgRemoved = true with avatars placed strictly behind room furniture
+            //     (open_humanoid behind pink_v3_coffee_table + vase; lan_static behind pink_v3_lounge_chair_2) verifying ZERO X-ray clipping!
+            await api.setViewMode('mono');
+            await waitRoomReady14('cozy_pink_bedroom');
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(true); }
+            const occPose = { x: 0.55, y: -0.20, z: 0.85, yawDeg: 0, pitchDeg: -10, rollDeg: 0 };
+            api.setHeadPose(occPose);
+            if (typeof api.updateAvatar === 'function') {
+              api.updateAvatar(lanId, { pos: [2.38, -1.8, -1.50], yawDeg: -28 });
+              api.updateAvatar(ohId, { pos: [-1.67, -1.8, -1.25], yawDeg: 26, animation: 'wave', expression: 'happy' });
+            }
+            await sd.setViewConfig({
+              environmentId: 'cozy_pink_bedroom',
+              viewMode: 'mono',
+              videoBgRemoved: true,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...occPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const avOccPng = await captureEvalPngDataUrl();
+            const avOccFile = targetClip + '__avatars_cutout_occlusion_mono.png';
+            const avOccUp = await uploadPng(avOccFile, avOccPng);
+            const pssAfterAvOcc = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAvOcc = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+
+            // Cleanly clear eval avatars & restore neutral state
+            if (typeof api.clearAvatars === 'function') { api.clearAvatars(); }
+            await sd.setSceneAvatars({ showInVr: true, manifestRev: '20261214-v2350', avatars: [] });
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
+            await sd.setViewConfig({
+              environmentId: 'cl_alpine_deck',
+              viewMode: 'mono',
+              videoBgRemoved: false,
+              envDim: 1.0,
+              manualHeadPose: { clear: true },
+              manualOffset: { clear: true }
+            });
+            await api.setViewMode('mono');
+            api.setEnvironment('cl_alpine_deck');
+
+            const nativeSpeechBridgeOk = Boolean(
+              nativeSpeechSpeakRes && nativeSpeechSpeakRes.ok === true &&
+              nativeSpeechSpeakRes.engine === 'avspeech' &&
+              nativeSpeechStopRes && nativeSpeechStopRes.ok === true
+            );
+            const bothAvatarsLoaded = loadedAvatarIds.includes('open_humanoid') && loadedAvatarIds.includes('lan_static');
+
+            avatarsVistaRes = {
+              skipped: false,
+              ok: Boolean(
+                bothAvatarsLoaded &&
+                openHumanoidFromBundle &&
+                nativeSpeechBridgeOk &&
+                avMonoT0Up.saved &&
+                avMonoT1Up.saved &&
+                t0DiffersFromT1 &&
+                avVillaSbsUp.saved &&
+                villaVrShowAvatars &&
+                avOccUp.saved
+              ),
+              bothAvatarsLoaded,
+              loadedAvatarIds,
+              avatarLoadSources,
+              openHumanoidFromBundle,
+              nativeSpeechBridgeOk,
+              nativeSpeechSpeakRes,
+              t0DiffersFromT1,
+              villaVrShowAvatars,
+              pssMbByStage: {
+                afterAvMonoT0: pssAfterAvMonoT0,
+                afterAvVillaSbs: pssAfterAvVillaSbs,
+                afterAvOcc: pssAfterAvOcc
+              },
+              memoryBreakdownByStage: {
+                afterAvMonoT0: memAfterAvMonoT0,
+                afterAvVillaSbs: memAfterAvVillaSbs,
+                afterAvOcc: memAfterAvOcc
+              },
+              frames: {
+                bedroomMonoT0: avMonoT0Up.saved ? avMonoT0File : null,
+                bedroomMonoT1: avMonoT1Up.saved ? avMonoT1File : null,
+                villaVrSbs: avVillaSbsUp.saved ? avVillaSbsFile : null,
+                cutoutOcclusionMono: avOccUp.saved ? avOccFile : null
+              }
+            };
+          } catch (avErr) {
+            try { await sd.stopAvatarSpeech(); } catch (_e0) {}
+            try { if (typeof api.clearAvatars === 'function') { api.clearAvatars(); } } catch (_e0b) {}
+            try { await sd.setSceneAvatars({ showInVr: true, avatars: [] }); } catch (_e1) {}
+            try {
+              if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
+              await sd.setViewConfig({ environmentId: 'cl_alpine_deck', viewMode: 'mono', videoBgRemoved: false, manualHeadPose: { clear: true } });
+            } catch (_e2) {}
+            avatarsVistaRes = { skipped: false, ok: false, error: String(avErr && avErr.message || avErr) };
+          }
+        }
+        scenarios.ios_avatars_and_exterior_vista = avatarsVistaRes;
 
         return JSON.stringify({ ok: true, scenarios });
         """

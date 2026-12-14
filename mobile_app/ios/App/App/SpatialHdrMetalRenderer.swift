@@ -4446,6 +4446,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var roomShellPipeline: MTLRenderPipelineState?
     private var portalDepthClearPipeline: MTLRenderPipelineState?
     private var roomMeshPipeline: MTLRenderPipelineState?
+    private var roomMeshDepthLayerPipeline: MTLRenderPipelineState?
+    private var roomShellDepthLayerPipeline: MTLRenderPipelineState?
     private var avatarMeshPipeline: MTLRenderPipelineState?
     private var roomPropPipeline: MTLRenderPipelineState?
     private var floorShadowPipeline: MTLRenderPipelineState?
@@ -4456,6 +4458,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var splatResolveFloat16Pipeline: MTLRenderPipelineState?
     private var roomBackdropFloat16Pipeline: MTLRenderPipelineState?
     private var roomShellFloat16Pipeline: MTLRenderPipelineState?
+    private var roomShellDepthFloat16Pipeline: MTLRenderPipelineState?
     private var portalDepthClearFloat16Pipeline: MTLRenderPipelineState?
     private var roomMeshFloat16Pipeline: MTLRenderPipelineState?
     private var avatarMeshFloat16Pipeline: MTLRenderPipelineState?
@@ -4489,6 +4492,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var avatarManifestRev: String = "20261214-v2350"
     private var activeSceneAvatars: [SceneAvatarInstanceSpec] = []
     private var loadedAvatarAssets: [String: LoadedSmavAsset] = [:]
+    private var avatarLoadSources: [String: String] = [:]
     private var loadingAvatarKeys: Set<String> = []
     private var avatarFailedRetryAfterSec: [String: Double] = [:]
     private var avatarMorphDynamicBufs: [String: [Int: [MTLBuffer]]] = [:]
@@ -5130,6 +5134,19 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let w = lastAirWallWall { awDict["wall"] = w }
         if lastAirWallDistM.isFinite { awDict["distToWallM"] = Double(lastAirWallDistM) }
         snap["airWall"] = awDict
+        var loadedActiveIds: [String] = []
+        for spec in activeSceneAvatars where spec.visible {
+            let ck = "\(spec.avatarId)|\(spec.version)"
+            if loadedAvatarAssets[ck] != nil {
+                loadedActiveIds.append(spec.avatarId)
+            }
+        }
+        snap["showAvatarsInVr"] = v2ShowAvatarsInVr
+        snap["activeAvatarsCount"] = activeSceneAvatars.count
+        snap["loadedAvatarsCount"] = loadedActiveIds.count
+        snap["loadedAvatarIds"] = loadedActiveIds
+        snap["avatarLoadSources"] = avatarLoadSources
+        snap["avatarSpeechActive"] = avatarSpeechActive
         return snap
     }
 
@@ -5952,6 +5969,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         meshDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomMeshPipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
 
+        let meshDepthLayerDesc = MTLRenderPipelineDescriptor()
+        meshDepthLayerDesc.vertexFunction = meshVs
+        meshDepthLayerDesc.fragmentFunction = nil
+        meshDepthLayerDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        meshDepthLayerDesc.colorAttachments[0].writeMask = []
+        meshDepthLayerDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomMeshDepthLayerPipeline = try dev.makeRenderPipelineState(descriptor: meshDepthLayerDesc)
+
+        let shellDepthLayerDesc = MTLRenderPipelineDescriptor()
+        shellDepthLayerDesc.vertexFunction = shellVs
+        shellDepthLayerDesc.fragmentFunction = nil
+        shellDepthLayerDesc.colorAttachments[0].pixelFormat = layerPixelFormat
+        shellDepthLayerDesc.colorAttachments[0].writeMask = []
+        shellDepthLayerDesc.depthAttachmentPixelFormat = .depth32Float
+        self.roomShellDepthLayerPipeline = try dev.makeRenderPipelineState(descriptor: shellDepthLayerDesc)
+
         if let avatarVs = lib.makeFunction(name: "avatarMeshVertexMain") {
             let avDesc = MTLRenderPipelineDescriptor()
             avDesc.vertexFunction = avatarVs
@@ -6129,6 +6162,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         shellDesc.colorAttachments[0].pixelFormat = .rgba16Float
         shellDesc.depthAttachmentPixelFormat = .depth32Float
         self.roomShellFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
+
+        let shellDepthF16Desc = MTLRenderPipelineDescriptor()
+        shellDepthF16Desc.vertexFunction = shellVs
+        shellDepthF16Desc.fragmentFunction = nil
+        shellDepthF16Desc.colorAttachments[0].pixelFormat = .rgba16Float
+        shellDepthF16Desc.colorAttachments[0].writeMask = []
+        shellDepthF16Desc.depthAttachmentPixelFormat = .depth32Float
+        self.roomShellDepthFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDepthF16Desc)
 
         let pdcDesc = MTLRenderPipelineDescriptor()
         pdcDesc.vertexFunction = pdcVs
@@ -10313,8 +10354,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let activeWallPipe: MTLRenderPipelineState? = useFloat16Pipes ? (frustumWallFloat16Pipeline ?? frustumWallPipeline) : frustumWallPipeline
         let activeRoomPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomBackdropFloat16Pipeline ?? roomBackdropPipeline) : roomBackdropPipeline
         let activeShellPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellFloat16Pipeline ?? roomShellPipeline) : roomShellPipeline
+        let activeShellDepthPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomShellDepthFloat16Pipeline ?? roomShellDepthLayerPipeline) : roomShellDepthLayerPipeline
         let activePortalDepthClearPipe: MTLRenderPipelineState? = useFloat16Pipes ? (portalDepthClearFloat16Pipeline ?? portalDepthClearPipeline) : portalDepthClearPipeline
         let activeMeshPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshFloat16Pipeline ?? roomMeshPipeline) : roomMeshPipeline
+        let activeMeshDepthPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomMeshDepthPipeline ?? roomMeshDepthLayerPipeline) : roomMeshDepthLayerPipeline
         let activeAvatarPipe: MTLRenderPipelineState? = useFloat16Pipes ? (avatarMeshFloat16Pipeline ?? avatarMeshPipeline) : avatarMeshPipeline
         let activePropPipe: MTLRenderPipelineState? = useFloat16Pipes ? (roomPropFloat16Pipeline ?? roomPropPipeline) : roomPropPipeline
         let activeShadowPipe: MTLRenderPipelineState? = useFloat16Pipes ? (floorShadowFloat16Pipeline ?? floorShadowPipeline) : floorShadowPipeline
@@ -10656,8 +10699,19 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setRenderPipelineState(activeLdiPipe)
             }
 
-            // Pass 2.9: Spatial Digital Humans (multiple static/rigged/morph-target avatars coexisting with 1 Spatial Video in Mono & VR!)
-            if !activeSceneAvatars.isEmpty && (!isSbs || v2ShowAvatarsInVr),
+            let hasVisibleAvatarsThisEye = !activeSceneAvatars.isEmpty && (!isSbs || v2ShowAvatarsInVr)
+            let didFullViewportDepthClear = (use3dRoomShell || isFull3dArchRoom)
+                && !usePortalStencilEff
+                && (activePortalDepthClearPipe != nil)
+                && (depthStateAlwaysWrite != nil)
+            // When full-viewport depth was cleared (e.g. `videoBgRemoved == true` or non-stencil immersive),
+            // draw L1 soft fringe FIRST (preserving 100% L1 foreground person priority over intersecting furniture),
+            // then restore opaque room shell & furniture depth-only (`colorWriteMask = []`, `dsWrite`) BEFORE
+            // drawing avatars so avatars behind beds/chairs/tables/walls NEVER X-ray pop on top of furniture!
+            let deferAvatarsAfterL1Fringe = didFullViewportDepthClear && hasVisibleAvatarsThisEye
+
+            // Pass 2.9: Spatial Digital Humans (Framed Portal Path; room depth outside portal is intact!)
+            if !deferAvatarsAfterL1Fringe && hasVisibleAvatarsThisEye,
                let avPipe = activeAvatarPipe {
                 encodeSceneAvatars(
                     enc: enc,
@@ -10717,6 +10771,65 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.setVertexBytes(&u1f, length: MemoryLayout<LdiUniforms>.stride, index: 1)
                 enc.setFragmentBytes(&u1f, length: MemoryLayout<LdiUniforms>.stride, index: 1)
                 enc.drawIndexedPrimitives(type: .triangle, indexCount: fgIdxCount, indexType: .uint32, indexBuffer: ib1, indexBufferOffset: 0)
+            }
+
+            // Pass 3.1 + 3.2 (Cutout / Full-Viewport Depth-Clear Path): Restore room shell & 3D furniture depth-only
+            // (zero color writes, `.lessEqual` preserves closer L1 foreground video depth) then render avatars with true hardware occlusion!
+            if deferAvatarsAfterL1Fringe, let avPipe = activeAvatarPipe {
+                if !isFull3dArchRoom && use3dRoomShell,
+                   let shDPipe = activeShellDepthPipe,
+                   let sVb = roomShellVertBuf,
+                   let sIb = roomShellIdxBuf,
+                   roomShellIdxCount >= 3 {
+                    var rsuDepth = RoomShellUniforms(
+                        viewProj: vpShell,
+                        winInvMat: winInvShell,
+                        portalParams: portalParams,
+                        eyeWorldAndFloor: SIMD4<Float>(eyeRel.x, eyeRel.y, eyeRel.z, roomFloorY),
+                        modeFlags: .zero,
+                        panoParams: .zero,
+                        hdrHarmony0: .zero,
+                        hdrHarmony1: .zero,
+                        winCenterAndBounce: .zero,
+                        airWallPos: .zero,
+                        aliveParams: .zero,
+                        aliveExtra: .zero,
+                        aliveSnow: .zero
+                    )
+                    enc.setRenderPipelineState(shDPipe)
+                    enc.setDepthStencilState(dsWrite)
+                    enc.setCullMode(.none)
+                    enc.setDepthBias(0.0, slopeScale: 0.0, clamp: 0.0)
+                    enc.setVertexBuffer(sVb, offset: 0, index: 0)
+                    enc.setVertexBytes(&rsuDepth, length: MemoryLayout<RoomShellUniforms>.stride, index: 1)
+                    enc.drawIndexedPrimitives(type: .triangle, indexCount: roomShellIdxCount, indexType: .uint32, indexBuffer: sIb, indexBufferOffset: 0)
+                }
+                if use3dRoomShell && !activeRoomMeshes.isEmpty, let mDPipe = activeMeshDepthPipe {
+                    encodeRoomMeshesDepthOnly(
+                        enc: enc,
+                        depthPipe: mDPipe,
+                        dsWrite: dsWrite,
+                        vp: vpShell
+                    )
+                }
+                encodeSceneAvatars(
+                    enc: enc,
+                    avatarPipe: avPipe,
+                    dsWrite: dsWrite,
+                    vp: vpShell,
+                    eyeW: eyeRel,
+                    roomFloorY: roomFloorY,
+                    envCanonicalId: envSpec.canonicalId,
+                    envErpTex: hasPano ? activePanoTex : nil,
+                    hasEnv: hasPano,
+                    envCenterOffset: roomUCenterOffset,
+                    exposure: roomExposure,
+                    sdrWhite: 1.0,
+                    isBgra8Out: preDistortBgraFlag,
+                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony1: roomHdrHarmony1,
+                    winCenterAndBounce: roomWinCenterAndBounceShell
+                )
             }
 
             // Pass 4: Layered Photorealistic Foreground Props (depth-tested cleanly against 6DoF room & spatial video)
@@ -14788,6 +14901,48 @@ private enum SpzCodec {
         return (cachedBundledManifestInfo.rev, cachedBundledManifestInfo.roomVersions)
     }
 
+    private struct BundledAvatarManifestInfo: Sendable {
+        let rev: String
+        let avatarVersions: [String: String]
+    }
+
+    private static let cachedBundledAvatarManifestInfo: BundledAvatarManifestInfo = {
+        if let localUrl = bundleAssetUrl(relativePath: "avatars/avatars_manifest.json", defaultExt: "json"),
+           let data = try? Data(contentsOf: localUrl),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let rev = sanitizeCacheRev((root["rev"] as? String) ?? "")
+            var versions: [String: String] = [:]
+            if let arr = root["avatars"] as? [[String: Any]] {
+                for item in arr {
+                    let aid = ((item["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ver = sanitizeCacheRev((item["version"] as? String) ?? rev)
+                    if !aid.isEmpty && !ver.isEmpty {
+                        versions[aid] = ver
+                    }
+                }
+            }
+            return BundledAvatarManifestInfo(rev: rev, avatarVersions: versions)
+        }
+        return BundledAvatarManifestInfo(rev: "", avatarVersions: [:])
+    }()
+
+    static func bundledAvatarManifestInfo() -> (rev: String, avatarVersions: [String: String]) {
+        return (cachedBundledAvatarManifestInfo.rev, cachedBundledAvatarManifestInfo.avatarVersions)
+    }
+
+    private static func bundledRevForAsset(relativePath: String) -> (isAvatar: Bool, rev: String, exactVersion: String?, allVersions: [String]) {
+        let normRel = normalizeAssetRelPath(relativePath)
+        if normRel.hasPrefix("avatars/") {
+            let info = bundledAvatarManifestInfo()
+            let parts = normRel.split(separator: "/").map(String.init)
+            let avatarId: String? = (parts.count >= 2 && parts[0] == "avatars" && !parts[1].hasSuffix(".json")) ? parts[1] : nil
+            let exactVer = avatarId.flatMap { info.avatarVersions[$0] }
+            return (true, info.rev, exactVer, Array(info.avatarVersions.values))
+        }
+        let roomInfo = bundledRoomManifestInfo()
+        return (false, roomInfo.rev, nil, Array(roomInfo.roomVersions.values))
+    }
+
     static func bundledRoomEntry(_ id: String) -> RoomManifestEntry? {
         return cachedBundledManifestInfo.rooms[id]
     }
@@ -14800,40 +14955,64 @@ private enum SpzCodec {
         cacheRev: String = "",
         allowStaleDiskFallback: Bool = true
     ) -> Data? {
+        return loadAssetDataWithSourceSync(
+            relativePath: relativePath,
+            defaultExt: defaultExt,
+            remoteBaseUrls: remoteBaseUrls,
+            session: session,
+            cacheRev: cacheRev,
+            allowStaleDiskFallback: allowStaleDiskFallback
+        ).data
+    }
+
+    static func loadAssetDataWithSourceSync(
+        relativePath: String,
+        defaultExt: String? = nil,
+        remoteBaseUrls: [String],
+        session: URLSession?,
+        cacheRev: String = "",
+        allowStaleDiskFallback: Bool = true
+    ) -> (data: Data?, source: String) {
         let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.isEmpty else { return (nil, "empty") }
         let lastComp = (trimmed as NSString).lastPathComponent
         if lastComp.range(of: "^local_scan_[a-z0-9_]{3,48}_(erp\\.jpg|depth\\.png|thumb\\.jpg)$", options: .regularExpression) != nil,
            let scansDir = spatialUserScansDir() {
             let localScanFile = scansDir.appendingPathComponent(lastComp, isDirectory: false)
             if let data = try? Data(contentsOf: localScanFile), !data.isEmpty {
-                return data
+                return (data, "local_scan")
             }
         }
         let isAbsoluteHttp = trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")
         let diskUrl = cachedAssetFileUrl(relativePath: trimmed, defaultExt: defaultExt)
 
-        // 1. Check persistent disk cache (Library/Caches/SpatialRooms/<assetRelPath>) keyed by manifest rev / room version
+        // 1. Check persistent disk cache (Library/Caches/SpatialRooms/<assetRelPath>) keyed by manifest rev / room or avatar version
         var staleDiskFallback: Data? = nil
         var staleDiskStoredRev = ""
         if let dUrl = diskUrl {
             let cached = readCachedAssetData(fileUrl: dUrl, expectedRev: cacheRev)
             if let exact = cached.exactHit {
-                return exact
+                return (exact, "disk_cache")
             }
             staleDiskFallback = cached.fallbackData
             staleDiskStoredRev = cached.storedRev
         }
 
-        // 2. Bundled same-revision fast path: zero network downloads for bundled rooms & PBR meshes at matching rev
+        // 2. Bundled same-revision fast path: zero network downloads for bundled rooms, PBR meshes & bundled avatars at matching rev
         let cleanExpectedRev = sanitizeCacheRev(cacheRev)
+        let bundledAssetInfo = bundledRevForAsset(relativePath: trimmed)
         if !isAbsoluteHttp, let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt) {
-            let bundledInfo = bundledRoomManifestInfo()
-            let matchesBundledRev = cleanExpectedRev.isEmpty
-                || (!bundledInfo.rev.isEmpty && cleanExpectedRev == bundledInfo.rev)
-                || bundledInfo.roomVersions.values.contains(cleanExpectedRev)
+            let matchesBundledRev: Bool
+            if cleanExpectedRev.isEmpty {
+                matchesBundledRev = true
+            } else if let exactVer = bundledAssetInfo.exactVersion, !exactVer.isEmpty {
+                matchesBundledRev = (cleanExpectedRev == exactVer)
+            } else {
+                matchesBundledRev = (!bundledAssetInfo.rev.isEmpty && cleanExpectedRev == bundledAssetInfo.rev)
+                    || bundledAssetInfo.allVersions.contains(cleanExpectedRev)
+            }
             if matchesBundledRev, let data = try? Data(contentsOf: localUrl), !data.isEmpty {
-                return data
+                return (data, "bundle")
             }
         }
 
@@ -14921,7 +15100,7 @@ private enum SpzCodec {
                     if let dUrl = diskUrl {
                         writeCachedAssetData(fileUrl: dUrl, data: okData, rev: cacheRev)
                     }
-                    return okData
+                    return (okData, "remote")
                 }
             }
         }
@@ -14929,26 +15108,26 @@ private enum SpzCodec {
         // 3. Offline / remote unreachable fallback:
         //    - Prefer bundled app asset over an older stale disk-cached file when bundled rev >= disk rev (or when stale disk fallback is blocked for full3dArch).
         //    - Block stale mismatched-rev disk cache completely when allowStaleDiskFallback == false (prevents old *_erp.jpg bleed in full3dArch rooms!).
-        let bundledInfoFallback = bundledRoomManifestInfo()
-        let bundledNewerOrEqualDisk = !bundledInfoFallback.rev.isEmpty
-            && compareManifestRev(bundledInfoFallback.rev, staleDiskStoredRev) >= 0
+        let bundledRevEff = (bundledAssetInfo.exactVersion?.isEmpty == false) ? bundledAssetInfo.exactVersion! : bundledAssetInfo.rev
+        let bundledNewerOrEqualDisk = !bundledRevEff.isEmpty
+            && compareManifestRev(bundledRevEff, staleDiskStoredRev) >= 0
         if !isAbsoluteHttp,
            (!allowStaleDiskFallback || staleDiskFallback == nil || bundledNewerOrEqualDisk),
            let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt),
            let data = try? Data(contentsOf: localUrl),
            !data.isEmpty {
-            return data
+            return (data, "bundle_offline")
         }
         if allowStaleDiskFallback, let diskData = staleDiskFallback, !diskData.isEmpty {
-            return diskData
+            return (diskData, "stale_disk")
         }
         if !isAbsoluteHttp,
            let localUrl = bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt),
            let data = try? Data(contentsOf: localUrl),
            !data.isEmpty {
-            return data
+            return (data, "bundle_offline")
         }
-        return nil
+        return (nil, "miss")
     }
 
     private static func manifestFloat(_ dict: [String: Any], _ keys: [String], _ fallback: Float) -> Float {
@@ -18266,15 +18445,16 @@ extension SpatialHdrMetalView {
 
         avatarAssetQueue.async { [weak self] in
             guard let self = self else { return }
-            guard let smavData = SpzCodec.loadAssetDataSync(
+            let smavFetch = SpzCodec.loadAssetDataWithSourceSync(
                 relativePath: cleanSmavRel,
                 defaultExt: "smav",
                 remoteBaseUrls: remoteBases,
                 session: assetSession,
                 cacheRev: version,
                 allowStaleDiskFallback: true
-            ),
-            let parsed = SmavCodec.parseSmav(smavData) else {
+            )
+            guard let smavData = smavFetch.data,
+                  let parsed = SmavCodec.parseSmav(smavData) else {
                 DispatchQueue.main.async {
                     self.loadingAvatarKeys.remove(cacheKey)
                     self.avatarFailedRetryAfterSec[cacheKey] = CACurrentMediaTime() + 5.0
@@ -18414,6 +18594,7 @@ extension SpatialHdrMetalView {
                 self.loadingAvatarKeys.remove(cacheKey)
                 self.avatarFailedRetryAfterSec.removeValue(forKey: cacheKey)
                 self.loadedAvatarAssets[cacheKey] = asset
+                self.avatarLoadSources[avatarId] = smavFetch.source
             }
         }
     }
