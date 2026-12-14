@@ -1435,6 +1435,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var sh6: SIMD4<Float> = .zero
         var sh7: SIMD4<Float> = .zero
         var sh8: SIMD4<Float> = .zero
+        var airWallPos: SIMD4<Float> = .zero
     }
 
     private struct WorldQuadUniforms {
@@ -1640,6 +1641,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 sh6;
         float4 sh7;
         float4 sh8;
+        float4 airWallPos;
     };
 
     struct RoomMeshVsOut {
@@ -2247,13 +2249,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             ? (1.0f - 0.040f * hlgToeHold + 0.055f * hlgHiPresence)
             : (1.02f + 0.16f * pow(clamp(yCont / (yCont + 0.45f), 0.0f, 1.0f), 0.85f));
         float softGloss = isHlgBt2020
-            ? (1.0f + 0.12f * smoothstep(0.24f, 0.95f, yCont))
+            ? (1.0f + 0.10f * smoothstep(0.28f, 0.95f, yCont))
             : (1.0f + 0.14f * smoothstep(0.45f, 1.00f, yCont));
 
         float yGraded = yCont * shadowFactor * transGain * softGloss;
 
         // 5. C1 rational photographic highlight shoulder into ambient-aware XDR peak (zero chalky white cliff!)
-        float knee = isHlgBt2020 ? min(peak * 0.62f, 1.08f) : min(peak * 0.58f, 0.96f);
+        float knee = isHlgBt2020 ? min(peak * 0.60f, 1.04f) : min(peak * 0.56f, 0.94f);
         float head = max(peak - knee, 0.15f);
         float yOut = yGraded <= knee
             ? yGraded
@@ -2931,7 +2933,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 winCenterW = u.winCenterAndBounce.xyz;
         float bounceStrength = max(u.winCenterAndBounce.w, 0.0f);
         float expAdapt = (hdrActive > 0.5f)
-            ? (exposure * mix(0.92f, 1.08f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            ? (exposure * mix(0.85f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
         float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
 
@@ -3765,7 +3767,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         // HDR Unified Room <-> Video Exposure Adaptation, White-Balance Harmony, Video Bounce & XDR EDR Highlights
         float preDimLuma = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
         float expAdapt = (hdrActive > 0.5f)
-            ? (exposure * mix(0.92f, 1.08f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
+            ? (exposure * mix(0.85f, 1.06f, smoothstep(0.08f, 0.45f, videoLuma)) * pow(2.0f, userBright * 0.35f))
             : exposure;
         float3 wbTint = mix(float3(1.0f), videoTint, hdrActive > 0.5f ? 0.22f : 0.08f);
         lin = lin * expAdapt * wbTint;
@@ -3955,6 +3957,43 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return out;
     }
 
+    inline float3 applyMeshAirWallShimmerP3(float3 roomP3, float3 worldPos, float4 airWallPos) {
+        float awStr = clamp(airWallPos.w, 0.0f, 1.0f);
+        if (awStr <= 0.005f) {
+            return roomP3;
+        }
+        float dWall = length(worldPos - airWallPos.xyz);
+        float radial = exp(-(dWall * dWall) / 0.18f);
+        float innerHalo = exp(-(dWall * dWall) / 0.045f);
+        float3 dPdx = dfdx(worldPos);
+        float3 dPdy = dfdy(worldPos);
+        float3 rawN = cross(dPdx * 1024.0f, dPdy * 1024.0f);
+        float rawNLen = length(rawN);
+        float3 surfN = (rawNLen > 1e-6f) ? (rawN / rawNLen) : float3(0.0f, 0.0f, 1.0f);
+        float3 absN = abs(surfN);
+        if (absN.y > 0.96f) { surfN = float3(0.0f, surfN.y >= 0.0f ? 1.0f : -1.0f, 0.0f); }
+        else if (absN.x > 0.96f) { surfN = float3(surfN.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f); }
+        else if (absN.z > 0.96f) { surfN = float3(0.0f, 0.0f, surfN.z >= 0.0f ? 1.0f : -1.0f); }
+        float3 refUp = (abs(surfN.y) > 0.70f) ? float3(0.0f, 0.0f, 1.0f) : float3(0.0f, 1.0f, 0.0f);
+        float3 tanU = normalize(cross(refUp, surfN));
+        float3 tanV = cross(surfN, tanU);
+        float2 gCoord = float2(dot(worldPos, tanU), dot(worldPos, tanV)) * 8.0f;
+        float2 gFw = float2(
+            (abs(dot(dPdx, tanU)) + abs(dot(dPdy, tanU))) * 8.0f,
+            (abs(dot(dPdx, tanV)) + abs(dot(dPdy, tanV))) * 8.0f
+        );
+        float2 gDist = abs(fract(gCoord - 0.5f) - 0.5f) / max(gFw, float2(0.002f));
+        float fineGrid = 1.0f - smoothstep(0.24f, 1.25f, min(gDist.x, gDist.y));
+        float2 gMajorCoord = gCoord * 0.5f;
+        float2 gMajorDist = abs(fract(gMajorCoord - 0.5f) - 0.5f) / max(gFw * 0.5f, float2(0.002f));
+        float majorGrid = 1.0f - smoothstep(0.28f, 1.38f, min(gMajorDist.x, gMajorDist.y));
+        float gridLine = clamp(majorGrid * 0.92f + fineGrid * 0.48f, 0.0f, 1.0f);
+        // Subtle cool-frost edge contrast so Apple-Vision boundary grid stays legible even on bright sunlit Venetian plaster
+        float3 darkEdge = roomP3 * (1.0f - awStr * radial * clamp(majorGrid * 0.22f + fineGrid * 0.10f, 0.0f, 0.28f) * 0.55f);
+        float cue = clamp(awStr * (radial * (0.045f + 0.48f * gridLine) + innerHalo * 0.085f), 0.0f, 0.56f);
+        return mix(darkEdge, linearRec709ToDisplayP3(float3(0.76f, 0.96f, 1.12f)), cue);
+    }
+
     fragment float4 roomMeshFragmentMain(
         RoomMeshVsOut in [[stage_in]],
         bool isFrontFacing [[front_facing]],
@@ -4027,7 +4066,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else if (isBakedGi) {
                 lin = softShoulderSdrRoom(lin);
             }
-            float3 linP3 = linearRec709ToDisplayP3(lin) * sdrWhite;
+            float3 linP3 = applyMeshAirWallShimmerP3(linearRec709ToDisplayP3(lin) * sdrWhite, in.worldPos, u.airWallPos);
             float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
             return float4(outCol, 1.0f);
         }
@@ -4133,7 +4172,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else {
                 lin = softShoulderSdrRoom(lin);
             }
-            float3 linP3 = linearRec709ToDisplayP3(lin) * sdrWhite;
+            float3 linP3 = applyMeshAirWallShimmerP3(linearRec709ToDisplayP3(lin) * sdrWhite, in.worldPos, u.airWallPos);
             float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
             return float4(outCol, 1.0f);
         }
@@ -4165,7 +4204,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         float3 color = (direct * mix(0.45f, 1.0f, ao) + diffuseIBL + specularIBL) * wbTint + videoFill;
         float3 mapped709 = acesToneMapHdr(color * expAdapt * 0.96f, roomHdrPeak);
-        float3 linP3 = linearRec709ToDisplayP3(mapped709) * sdrWhite;
+        float3 linP3 = applyMeshAirWallShimmerP3(linearRec709ToDisplayP3(mapped709) * sdrWhite, in.worldPos, u.airWallPos);
         float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
         return float4(outCol, 1.0f);
     }
@@ -5540,9 +5579,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomMeshCacheRoomOrder = roomMeshCacheRoomOrder.filter { $0 == activeRoomMeshesEnvId }
         }
         roomAssetLock.unlock()
-        if let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
-        }
+        resetVideoTextureCache()
         if pendingCaptureCompletions.isEmpty {
             evalCaptureTex = nil
             evalReadbackBuf = nil
@@ -6287,6 +6324,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             self.activeSnowAmt = 0.0
             self.activeOutsideInf = false
             self.activeFull3dArch = false
+            self.resetVideoTextureCache()
         }
         if Thread.isMainThread {
             clearMainState()
@@ -6347,6 +6385,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         startDisplayLink()
     }
 
+    private func resetVideoTextureCache() {
+        cachedCvY = nil
+        cachedCvUV = nil
+        cachedPbRef = nil
+        if let oldCache = textureCache {
+            CVMetalTextureCacheFlush(oldCache, 0)
+            textureCache = nil
+        }
+        guard let dev = device else { return }
+        let cacheAttrs: [CFString: Any] = [
+            kCVMetalTextureCacheMaximumTextureAgeKey: NSNumber(value: 0.0)
+        ]
+        var freshCache: CVMetalTextureCache?
+        if CVMetalTextureCacheCreate(kCFAllocatorDefault, cacheAttrs as CFDictionary, dev, nil, &freshCache) == kCVReturnSuccess {
+            self.textureCache = freshCache
+        }
+    }
+
     private func releaseCachedVideoTextures(clearPixelBuffer: Bool, flushCache: Bool) {
         cachedCvY = nil
         cachedCvUV = nil
@@ -6354,14 +6410,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if clearPixelBuffer {
             lastPixelBuffer = nil
         }
-        if flushCache, let cache = textureCache {
-            CVMetalTextureCacheFlush(cache, 0)
+        if flushCache {
             if clearPixelBuffer {
-                // Flush once more after the last in-flight GPU command buffer retires so 0 video IOSurfaces remain pinned.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    guard let self = self, let c = self.textureCache else { return }
-                    CVMetalTextureCacheFlush(c, 0)
-                }
+                // Recreate CVMetalTextureCache on player teardown so Apple AGX/CoreVideo immediately unmaps all
+                // retired 4K 10-bit IOSurface wrappers instead of retaining them in MTLDevice.currentAllocatedSize.
+                resetVideoTextureCache()
+            } else if let cache = textureCache {
+                CVMetalTextureCacheFlush(cache, 0)
             }
         }
     }
@@ -10248,7 +10303,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     isBgra8Out: preDistortBgraFlag,
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
-                    winCenterAndBounce: roomWinCenterAndBounceShell
+                    winCenterAndBounce: roomWinCenterAndBounceShell,
+                    airWallPos: frameAirWallPos
                 )
             }
 
@@ -10313,7 +10369,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     isBgra8Out: preDistortBgraFlag,
                     hdrHarmony0: roomHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
-                    winCenterAndBounce: roomWinCenterAndBounceShell
+                    winCenterAndBounce: roomWinCenterAndBounceShell,
+                    airWallPos: frameAirWallPos
                 )
             }
 
@@ -10607,7 +10664,16 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         )
 
         textureCacheFlushTick &+= 1
-        if textureCacheFlushTick % 60 == 0 {
+        if needRebuildCvTex {
+            // Flush CVMetalTextureCache as soon as the GPU finishes sampling the swapped frame so retired
+            // 4K 10-bit IOSurface wrappers are evicted immediately instead of accumulating across frames.
+            cmdBuf.addCompletedHandler { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let c = self?.textureCache else { return }
+                    CVMetalTextureCacheFlush(c, 0)
+                }
+            }
+        } else if textureCacheFlushTick % 30 == 0 {
             CVMetalTextureCacheFlush(cache, 0)
         }
         cmdBuf.present(drawable)
@@ -11659,7 +11725,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         isBgra8Out: Float,
         hdrHarmony0: SIMD4<Float> = SIMD4<Float>(1.0, 0.0, 0.32, 0.0),
         hdrHarmony1: SIMD4<Float> = SIMD4<Float>(1.0, 1.0, 1.0, 0.0),
-        winCenterAndBounce: SIMD4<Float> = SIMD4<Float>(0.0, 0.0, -1.58, 0.0)
+        winCenterAndBounce: SIMD4<Float> = SIMD4<Float>(0.0, 0.0, -1.58, 0.0),
+        airWallPos: SIMD4<Float> = .zero
     ) {
         guard !activeRoomMeshes.isEmpty else { return }
         guard let fallbackTex = dummyWhiteTex ?? dummyPanoTex else { return }
@@ -11727,7 +11794,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 hdrHarmony0: hdrHarmony0,
                 hdrHarmony1: hdrHarmony1,
                 winCenterAndBounce: winCenterAndBounce,
-                sh0: sh0, sh1: sh1, sh2: sh2, sh3: sh3, sh4: sh4, sh5: sh5, sh6: sh6, sh7: sh7, sh8: sh8
+                sh0: sh0, sh1: sh1, sh2: sh2, sh3: sh3, sh4: sh4, sh5: sh5, sh6: sh6, sh7: sh7, sh8: sh8,
+                airWallPos: item.spec.bakedGi ? airWallPos : .zero
             )
             enc.setVertexBuffer(item.vertexBuffer, offset: 0, index: 0)
             enc.setVertexBytes(&u, length: MemoryLayout<RoomMeshUniforms>.stride, index: 1)
@@ -12665,7 +12733,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             isBgra8Out: resolveBgraFlag,
                             hdrHarmony0: roomHdrHarmony0,
                             hdrHarmony1: roomHdrHarmony1,
-                            winCenterAndBounce: roomWinCenterAndBounce3d
+                            winCenterAndBounce: roomWinCenterAndBounce3d,
+                            airWallPos: frameAirWallPos
                         )
                     }
 
@@ -12730,7 +12799,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             isBgra8Out: resolveBgraFlag,
                             hdrHarmony0: roomHdrHarmony0,
                             hdrHarmony1: roomHdrHarmony1,
-                            winCenterAndBounce: roomWinCenterAndBounce3d
+                            winCenterAndBounce: roomWinCenterAndBounce3d,
+                            airWallPos: frameAirWallPos
                         )
                     }
 
@@ -16117,8 +16187,8 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
         let pb: CVPixelBuffer
     }
 
-    private static let maxRingFrames: Int = 3
-    private static let maxReorderFrames: Int = 4
+    private static let maxRingFrames: Int = 2
+    private static let maxReorderFrames: Int = 3
 
     private let asset: AVURLAsset
     private let videoTrack: AVAssetTrack
@@ -16752,12 +16822,12 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
             }
 
             let st = reader.status
-            invalidateVt()
             reader.cancelReading()
             activeReader = nil
             activeOutput = nil
 
             if st == .failed {
+                invalidateVt()
                 cond.lock()
                 if !stopped {
                     failedFlag = true
@@ -16768,6 +16838,8 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
             }
 
             if loopPlayback {
+                // Keep vtSession alive across seamless EOF loop (B-frames were already flushed above) so
+                // VideoToolbox reuses its small IOSurface pool instead of spawning a new pool every loop!
                 let step = (durationSec > 0.05) ? durationSec : max(lastMediaPts + 0.033, 0.10)
                 loopBaseSec += step
                 lastMediaPts = 0.0
@@ -16776,6 +16848,7 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                     activeReader = pair.0
                     activeOutput = pair.1
                 } else {
+                    invalidateVt()
                     cond.lock()
                     failedFlag = true
                     cond.broadcast()
@@ -16783,6 +16856,7 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                     return
                 }
             } else {
+                invalidateVt()
                 cond.lock()
                 while !stopped && pendingSeekSec == nil {
                     cond.wait()

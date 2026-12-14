@@ -1010,7 +1010,7 @@ public final class SpatialGameLoopRunner {
             const rBedCheck = await sd.setViewConfig({ environmentId: 'cozy_pink_bedroom', viewMode: 'mono' });
             const bedPs = (rBedCheck && rBedCheck.poseState) ? rBedCheck.poseState : ((rBedMono && rBedMono.poseState) ? rBedMono.poseState : null);
             const bedLoadedMeshes = (bedPs && Array.isArray(bedPs.loadedMeshes)) ? bedPs.loadedMeshes : [];
-            const daybedMesh = bedLoadedMeshes.find((m) => m && (m.id === 'pink_master_bed' || m.id === 'pink_single_daybed')) || null;
+            const daybedMesh = bedLoadedMeshes.find((m) => m && (m.id === 'pink_v3_bed_frame' || m.id === 'pink_master_bed' || m.id === 'pink_single_daybed')) || null;
             const daybedDims = (daybedMesh && Array.isArray(daybedMesh.dimsM) && daybedMesh.dimsM.length >= 3) ? daybedMesh.dimsM.map(Number) : [0, 0, 0];
             const daybedHorizMax = Math.max(daybedDims[0] || 0, daybedDims[2] || 0);
             const daybedHorizMin = Math.min(daybedDims[0] || 0, daybedDims[2] || 0);
