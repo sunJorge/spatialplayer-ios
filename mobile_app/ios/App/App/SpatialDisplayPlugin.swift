@@ -1270,7 +1270,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
 
     @objc func setSceneAvatars(_ call: CAPPluginCall) {
         let showInVr = call.getBool("showInVr") ?? true
-        let manifestRev = call.getString("manifestRev") ?? "20261214-v2349"
+        let manifestRev = call.getString("manifestRev") ?? "20261214-v2350"
         let rawAvatars = call.getArray("avatars") ?? []
         let avatars = rawAvatars.compactMap { $0 as? [String: Any] }
 

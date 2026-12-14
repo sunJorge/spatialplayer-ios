@@ -4486,12 +4486,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     // Spatial Digital Humans (SMAV v1) runtime state & GPU caches (default visible in VR!)
     private var v2ShowAvatarsInVr: Bool = true
-    private var avatarManifestRev: String = "20261214-v2349"
+    private var avatarManifestRev: String = "20261214-v2350"
     private var activeSceneAvatars: [SceneAvatarInstanceSpec] = []
     private var loadedAvatarAssets: [String: LoadedSmavAsset] = [:]
     private var loadingAvatarKeys: Set<String> = []
-    private var avatarMorphDynamicBufs: [String: [Int: MTLBuffer]] = [:]
-    private var avatarBoneDynamicBufs: [String: MTLBuffer] = [:]
+    private var avatarFailedRetryAfterSec: [String: Double] = [:]
+    private var avatarMorphDynamicBufs: [String: [Int: [MTLBuffer]]] = [:]
+    private var avatarBoneDynamicBufs: [String: [MTLBuffer]] = [:]
     private var avatarLastEvalFrameTick: UInt64 = 0
     private var avatarFrameEvalNowSec: Double = 0.0
     private var avatarSpeechActive: Bool = false
@@ -6369,6 +6370,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.activeRoomLoadSettledEnvId = ""
+                self.avatarFailedRetryAfterSec.removeAll()
                 if self.isActive && !self.v2EnvId.isEmpty {
                     let spec = self.resolveEnvSpec(self.v2EnvId)
                     let isCustomCandidate = (SpzCodec.canonicalBuiltinEnvId(self.v2EnvId) == nil)
@@ -18140,6 +18142,28 @@ private enum SmavCodec {
         ))
     }
 
+    static func makeSolidTexture2x2(device: MTLDevice, r: UInt8, g: UInt8, b: UInt8, a: UInt8 = 255) -> MTLTexture? {
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: 2,
+            height: 2,
+            mipmapped: false
+        )
+        desc.usage = .shaderRead
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        let px: [UInt8] = [
+            r, g, b, a, r, g, b, a,
+            r, g, b, a, r, g, b, a
+        ]
+        px.withUnsafeBytes { ptr in
+            if let base = ptr.baseAddress {
+                tex.replace(region: MTLRegionMake2D(0, 0, 2, 2), mipmapLevel: 0, withBytes: base, bytesPerRow: 8)
+            }
+        }
+        return tex
+    }
+
     static func expressionPresetWeights(_ name: String) -> [String: Float] {
         switch name.lowercased() {
         case "happy":
@@ -18200,6 +18224,7 @@ extension SpatialHdrMetalView {
             )
             parsed.append(spec)
             activeIds.insert(instanceId)
+            avatarFailedRetryAfterSec.removeValue(forKey: "\(avatarId)|\(version)")
             ensureAvatarAssetLoaded(avatarId: avatarId, smavRelPath: smav, version: version)
         }
         activeSceneAvatars = parsed
@@ -18221,6 +18246,9 @@ extension SpatialHdrMetalView {
     private func ensureAvatarAssetLoaded(avatarId: String, smavRelPath: String, version: String) {
         let cacheKey = "\(avatarId)|\(version)"
         if loadedAvatarAssets[cacheKey] != nil || loadingAvatarKeys.contains(cacheKey) {
+            return
+        }
+        if let retryAt = avatarFailedRetryAfterSec[cacheKey], CACurrentMediaTime() < retryAt {
             return
         }
         guard !smavRelPath.isEmpty,
@@ -18249,6 +18277,7 @@ extension SpatialHdrMetalView {
             let parsed = SmavCodec.parseSmav(smavData) else {
                 DispatchQueue.main.async {
                     self.loadingAvatarKeys.remove(cacheKey)
+                    self.avatarFailedRetryAfterSec[cacheKey] = CACurrentMediaTime() + 5.0
                 }
                 return
             }
@@ -18327,6 +18356,22 @@ extension SpatialHdrMetalView {
                     }
                 }
 
+                // Synthesize 2x2 solid albedo from baseColorFactor when untextured, and 2x2 solid ORM
+                // (AO=1, Roughness=roughnessFactor, Metallic=metallicFactor) when no ORM map is present
+                // so EVERY avatar submesh (e.g., Lan's hands + sleeves, open_humanoid, untextured Blender parts)
+                // shares the exact same unified GGX PBR + SH9 + IBL + XDR EDR shading pipeline!
+                if albedoTexOpt == nil {
+                    let cr = UInt8(clamping: Int((min(max(sm.baseColorFactor.x, 0.0), 1.0) * 255.0).rounded()))
+                    let cg = UInt8(clamping: Int((min(max(sm.baseColorFactor.y, 0.0), 1.0) * 255.0).rounded()))
+                    let cb = UInt8(clamping: Int((min(max(sm.baseColorFactor.z, 0.0), 1.0) * 255.0).rounded()))
+                    albedoTexOpt = SmavCodec.makeSolidTexture2x2(device: dev, r: cr, g: cg, b: cb, a: 255)
+                }
+                if ormTexOpt == nil {
+                    let rByte = UInt8(clamping: Int((min(max(sm.roughnessFactor, 0.08), 1.0) * 255.0).rounded()))
+                    let mByte = UInt8(clamping: Int((min(max(sm.metallicFactor, 0.0), 1.0) * 255.0).rounded()))
+                    ormTexOpt = SmavCodec.makeSolidTexture2x2(device: dev, r: 255, g: rByte, b: mByte, a: 255)
+                }
+
                 loadedSubs.append(LoadedSmavSubmesh(
                     name: sm.name,
                     doubleSided: sm.doubleSided,
@@ -18367,6 +18412,7 @@ extension SpatialHdrMetalView {
 
             DispatchQueue.main.async {
                 self.loadingAvatarKeys.remove(cacheKey)
+                self.avatarFailedRetryAfterSec.removeValue(forKey: cacheKey)
                 self.loadedAvatarAssets[cacheKey] = asset
             }
         }
@@ -18409,15 +18455,27 @@ extension SpatialHdrMetalView {
         }
 
         var worldMats = [simd_float4x4](repeating: matrix_identity_float4x4, count: nJ)
-        for i in 0..<nJ {
+        var resolved = [Bool](repeating: false, count: nJ)
+        var visiting = [Bool](repeating: false, count: nJ)
+        func resolveWorld(_ i: Int) -> simd_float4x4 {
+            if resolved[i] { return worldMats[i] }
+            if visiting[i] { return matrix_identity_float4x4 }
+            visiting[i] = true
             let lm = SmavCodec.trsMatrix(pos: localPos[i], rot: localRot[i], scale: localScale[i])
             let pIdx = asset.joints[i].parentIndex
-            if pIdx >= 0 && pIdx < i {
-                worldMats[i] = worldMats[pIdx] * lm
+            let wm: simd_float4x4
+            if pIdx >= 0 && pIdx < nJ && pIdx != i {
+                wm = resolveWorld(pIdx) * lm
             } else {
-                worldMats[i] = lm
+                wm = lm
             }
-            boneMats[i] = worldMats[i] * asset.joints[i].inverseBindMatrix
+            worldMats[i] = wm
+            resolved[i] = true
+            visiting[i] = false
+            return wm
+        }
+        for i in 0..<nJ {
+            boneMats[i] = resolveWorld(i) * asset.joints[i].inverseBindMatrix
         }
         return boneMats
     }
@@ -18435,8 +18493,9 @@ extension SpatialHdrMetalView {
             }
         }
 
-        // 2. Natural automatic eye blink every ~3.6 seconds
-        let blinkCycle = (nowSec + Double(abs(spec.instanceId.hashValue) % 5) * 0.7).truncatingRemainder(dividingBy: 3.6)
+        // 2. Natural automatic eye blink every ~3.6 seconds (overflow-safe unsigned modulo)
+        let blinkSeed = Double(UInt(bitPattern: spec.instanceId.hashValue) % 5)
+        let blinkCycle = (nowSec + blinkSeed * 0.7).truncatingRemainder(dividingBy: 3.6)
         if blinkCycle >= 0.0 && blinkCycle < 0.16 {
             let bv = Float(sin((blinkCycle / 0.16) * Double.pi))
             if let li = asset.morphNameToIndex["eyeBlinkLeft"] { weights[li] = max(weights[li], bv) }
@@ -18535,6 +18594,7 @@ extension SpatialHdrMetalView {
             avatarLastEvalFrameTick = textureCacheFlushTick + 1
             avatarFrameEvalNowSec = CACurrentMediaTime()
         }
+        let ringSlot = Int(textureCacheFlushTick % 3)
         let nowSec = avatarFrameEvalNowSec
         enc.setRenderPipelineState(avatarPipe)
         enc.setDepthStencilState(dsWrite)
@@ -18564,16 +18624,22 @@ extension SpatialHdrMetalView {
             if hasSkeleton {
                 let boneByteLen = MemoryLayout<simd_float4x4>.stride * 64
                 var bBufCreated = false
-                let bBuf: MTLBuffer
-                if let existing = avatarBoneDynamicBufs[spec.instanceId], existing.length >= boneByteLen {
-                    bBuf = existing
-                } else if let created = dev.makeBuffer(length: boneByteLen, options: .storageModeShared) {
-                    avatarBoneDynamicBufs[spec.instanceId] = created
-                    bBuf = created
-                    bBufCreated = true
-                } else {
-                    bBuf = idBoneBuf
+                var bRing = avatarBoneDynamicBufs[spec.instanceId] ?? []
+                if bRing.count < 3 || bRing[0].length < boneByteLen {
+                    var createdRing: [MTLBuffer] = []
+                    createdRing.reserveCapacity(3)
+                    for _ in 0..<3 {
+                        if let buf = dev.makeBuffer(length: boneByteLen, options: .storageModeShared) {
+                            createdRing.append(buf)
+                        }
+                    }
+                    if createdRing.count == 3 {
+                        bRing = createdRing
+                        avatarBoneDynamicBufs[spec.instanceId] = bRing
+                        bBufCreated = true
+                    }
                 }
+                let bBuf: MTLBuffer = (bRing.count == 3) ? bRing[ringSlot] : idBoneBuf
                 if bBuf !== idBoneBuf {
                     if isNewFrameEval || bBufCreated {
                         let boneMats = evaluateAvatarBones(asset: asset, animName: spec.animation, nowSec: nowSec)
@@ -18592,23 +18658,29 @@ extension SpatialHdrMetalView {
             for (smIdx, sm) in asset.submeshes.enumerated() {
                 guard sm.indexCount >= 3 else { continue }
 
-                // Apply sparse facial morph deltas ONLY on submeshes with morph targets (~400 face verts), once per frame!
+                // Apply sparse facial morph deltas into a triple-buffered ring slot (eliminates CPU/GPU in-flight race!)
                 var activeVb = sm.baseVertexBuffer
                 if !sm.morphs.isEmpty {
                     let byteLen = sm.baseVertexFloats.count * MemoryLayout<Float>.stride
                     var instMap = avatarMorphDynamicBufs[spec.instanceId] ?? [:]
+                    var mRing = instMap[smIdx] ?? []
                     var dynCreated = false
-                    let dynBuf: MTLBuffer
-                    if let existing = instMap[smIdx], existing.length >= byteLen {
-                        dynBuf = existing
-                    } else if let created = dev.makeBuffer(length: byteLen, options: .storageModeShared) {
-                        instMap[smIdx] = created
-                        avatarMorphDynamicBufs[spec.instanceId] = instMap
-                        dynBuf = created
-                        dynCreated = true
-                    } else {
-                        dynBuf = sm.baseVertexBuffer
+                    if mRing.count < 3 || mRing[0].length < byteLen {
+                        var createdRing: [MTLBuffer] = []
+                        createdRing.reserveCapacity(3)
+                        for _ in 0..<3 {
+                            if let buf = dev.makeBuffer(length: byteLen, options: .storageModeShared) {
+                                createdRing.append(buf)
+                            }
+                        }
+                        if createdRing.count == 3 {
+                            mRing = createdRing
+                            instMap[smIdx] = mRing
+                            avatarMorphDynamicBufs[spec.instanceId] = instMap
+                            dynCreated = true
+                        }
                     }
+                    let dynBuf: MTLBuffer = (mRing.count == 3) ? mRing[ringSlot] : sm.baseVertexBuffer
                     if dynBuf !== sm.baseVertexBuffer {
                         if isNewFrameEval || dynCreated {
                             let mwEff = morphWeights.isEmpty ? evaluateAvatarMorphWeights(spec: spec, asset: asset, nowSec: nowSec) : morphWeights

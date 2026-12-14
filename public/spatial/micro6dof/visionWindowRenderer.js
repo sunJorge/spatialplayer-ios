@@ -5269,6 +5269,9 @@ export class VisionWindowRenderer {
     if (this.spatialEnv) {
       if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
         this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+        if (this.avatarManager) {
+          this.avatarManager.setRoomShellComfortOffset(this.spatialEnv._roomMeshesGroup?.position || this.spatialEnv.position);
+        }
       }
       if (typeof this.spatialEnv.updateAirWallCue === 'function') {
         this.spatialEnv.updateAirWallCue(airWallState);
@@ -5398,6 +5401,9 @@ export class VisionWindowRenderer {
     if (this.spatialEnv) {
       if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
         this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+        if (this.avatarManager) {
+          this.avatarManager.setRoomShellComfortOffset(this.spatialEnv._roomMeshesGroup?.position || this.spatialEnv.position);
+        }
       }
       if (typeof this.spatialEnv.updateAirWallCue === 'function') {
         this.spatialEnv.updateAirWallCue(airWallState);
@@ -5538,6 +5544,9 @@ export class VisionWindowRenderer {
     if (this.spatialEnv) {
       if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
         this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+        if (this.avatarManager) {
+          this.avatarManager.setRoomShellComfortOffset(this.spatialEnv._roomMeshesGroup?.position || this.spatialEnv.position);
+        }
       }
       if (typeof this.spatialEnv.updateAirWallCue === 'function') {
         this.spatialEnv.updateAirWallCue(airWallState);
@@ -5696,8 +5705,12 @@ export class VisionWindowRenderer {
     const nowAvatarMs = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
     const dtAvatarSec = this._lastAvatarTickMs > 0 ? Math.min(0.1, Math.max(0.001, (nowAvatarMs - this._lastAvatarTickMs) * 0.001)) : (1 / 60);
     this._lastAvatarTickMs = nowAvatarMs;
+    const suppressAvatarsForBullet = Boolean(this.bulletTime && (this.bulletTime.active || this.bulletTime.fade > 0.5));
     if (this.avatarManager) {
-      this.avatarManager.tick(dtAvatarSec, nowAvatarMs * 0.001, { isSbs: this.viewMode === 'sbs' });
+      this.avatarManager.tick(dtAvatarSec, nowAvatarMs * 0.001, {
+        isSbs: this.viewMode === 'sbs',
+        suppressForBullet3dgs: suppressAvatarsForBullet,
+      });
     }
     if (this._nativePlayerV2Active && !this.captureMode) {
       this._poseScratchL.vx = Number.isFinite(headPos?.[0]) ? headPos[0] : 0;
@@ -5757,6 +5770,9 @@ export class VisionWindowRenderer {
     if (this.spatialEnv) {
       if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
         this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+        if (this.avatarManager) {
+          this.avatarManager.setRoomShellComfortOffset(this.spatialEnv._roomMeshesGroup?.position || this.spatialEnv.position);
+        }
       }
       if (typeof this.spatialEnv.updateAirWallCue === 'function') {
         this.spatialEnv.updateAirWallCue(airWallState);
@@ -6705,6 +6721,9 @@ export class VisionWindowRenderer {
     if (this.spatialEnv) {
       if (typeof this.spatialEnv.applyRoomShellComfortOffset === 'function') {
         this.spatialEnv.applyRoomShellComfortOffset([hx, hy, hz]);
+        if (this.avatarManager) {
+          this.avatarManager.setRoomShellComfortOffset(this.spatialEnv._roomMeshesGroup?.position || this.spatialEnv.position);
+        }
       }
       if (typeof this.spatialEnv.updateAirWallCue === 'function') {
         this.spatialEnv.updateAirWallCue(airWallState);

@@ -2128,15 +2128,20 @@ try {
     onSyncNative: () => syncNativePlayerV2Avatars(),
   });
   if (renderer?.avatarManager) {
-    renderer.avatarManager.loadManifest().then(() => {
-      if (!captureMode && qs.get('simSmoke') !== '1') {
-        return renderer.avatarManager.restorePersistedState();
-      }
-      return null;
-    }).then(() => {
-      if (avatarPanelUi) avatarPanelUi.render();
-      syncNativePlayerV2Avatars();
-    }).catch(() => {});
+    // Restore persisted avatars cleanly at boot using built-in manifest (zero extra boot network latency);
+    // live avatars_manifest.json refreshes on-demand when opening the Digital Human panel.
+    Promise.resolve()
+      .then(() => {
+        if (!captureMode && qs.get('simSmoke') !== '1') {
+          return renderer.avatarManager.restorePersistedState();
+        }
+        return null;
+      })
+      .then(() => {
+        if (avatarPanelUi) avatarPanelUi.render();
+        syncNativePlayerV2Avatars();
+      })
+      .catch(() => {});
   }
   if (vrBoxUi.drawerCanvas) {
     renderer.bindDrawerCanvas(vrBoxUi.drawerCanvas);
