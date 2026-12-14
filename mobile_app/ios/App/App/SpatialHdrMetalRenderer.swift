@@ -5671,6 +5671,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             roomMeshCacheRoomOrder = roomMeshCacheRoomOrder.filter { $0 == activeRoomMeshesEnvId }
         }
         roomAssetLock.unlock()
+        // Evict cached avatar GPU textures & buffers for any avatar not currently active in the scene
+        let activeAvatarKeys = Set(activeSceneAvatars.map { "\($0.avatarId)|\($0.version)" })
+        loadedAvatarAssets = loadedAvatarAssets.filter { activeAvatarKeys.contains($0.key) }
         resetVideoTextureCache()
         if pendingCaptureCompletions.isEmpty {
             evalCaptureTex = nil
@@ -18407,12 +18410,18 @@ extension SpatialHdrMetalView {
             ensureAvatarAssetLoaded(avatarId: avatarId, smavRelPath: smav, version: version)
         }
         activeSceneAvatars = parsed
-        // Release morph & bone buffers for removed instances
+        // Release morph & bone buffers for removed instances, and evict unreferenced avatar GPU assets when cleared
         for key in Array(avatarMorphDynamicBufs.keys) where !activeIds.contains(key) {
             avatarMorphDynamicBufs.removeValue(forKey: key)
         }
         for key in Array(avatarBoneDynamicBufs.keys) where !activeIds.contains(key) {
             avatarBoneDynamicBufs.removeValue(forKey: key)
+        }
+        let activeAssetKeys = Set(parsed.map { "\($0.avatarId)|\($0.version)" })
+        if parsed.isEmpty || loadedAvatarAssets.count > 4 {
+            for key in Array(loadedAvatarAssets.keys) where !activeAssetKeys.contains(key) {
+                loadedAvatarAssets.removeValue(forKey: key)
+            }
         }
     }
 
@@ -18464,6 +18473,39 @@ extension SpatialHdrMetalView {
 
             var loadedSubs: [LoadedSmavSubmesh] = []
             loadedSubs.reserveCapacity(parsed.submeshes.count)
+            // Deduplicate shared textures across submeshes (e.g. lan_static shares tex_silk_albedo/orm across 8 submeshes)
+            // and drain transient CGImage/CGContext buffers per submesh via autoreleasepool to keep iOS peak RAM tight!
+            var avatarTexCacheByRel: [String: MTLTexture] = [:]
+            func loadDedupAvatarTex(relPath: String, maxSide: Int) -> MTLTexture? {
+                if let cached = avatarTexCacheByRel[relPath] {
+                    return cached
+                }
+                var uploaded: MTLTexture? = nil
+                autoreleasepool {
+                    if let tData = SpzCodec.loadAssetDataSync(
+                        relativePath: relPath,
+                        defaultExt: "jpg",
+                        remoteBaseUrls: remoteBases,
+                        session: assetSession,
+                        cacheRev: version,
+                        allowStaleDiskFallback: true
+                    ) {
+                        uploaded = SpzCodec.loadTextureFromDataSync(
+                            device: dev,
+                            data: tData,
+                            maxWidth: maxSide,
+                            maxHeight: maxSide,
+                            generateMipmaps: true,
+                            commandQueue: uploadQueue
+                        )
+                    }
+                }
+                if let tex = uploaded {
+                    avatarTexCacheByRel[relPath] = tex
+                }
+                return uploaded
+            }
+
             for sm in parsed.submeshes {
                 let vbLen = sm.baseVertexFloats.count * MemoryLayout<Float>.stride
                 let ibLen = sm.indices.count * MemoryLayout<UInt32>.stride
@@ -18495,45 +18537,13 @@ extension SpatialHdrMetalView {
                 var albedoTexOpt: MTLTexture? = nil
                 if !sm.albedoFile.isEmpty {
                     let texRel = sm.albedoFile.contains("/") ? sm.albedoFile : "\(smavDir)/\(sm.albedoFile)"
-                    if let tData = SpzCodec.loadAssetDataSync(
-                        relativePath: texRel,
-                        defaultExt: "jpg",
-                        remoteBaseUrls: remoteBases,
-                        session: assetSession,
-                        cacheRev: version,
-                        allowStaleDiskFallback: true
-                    ) {
-                        albedoTexOpt = SpzCodec.loadTextureFromDataSync(
-                            device: dev,
-                            data: tData,
-                            maxWidth: budget.maxMeshAlbedoSide,
-                            maxHeight: budget.maxMeshAlbedoSide,
-                            generateMipmaps: true,
-                            commandQueue: uploadQueue
-                        )
-                    }
+                    albedoTexOpt = loadDedupAvatarTex(relPath: texRel, maxSide: budget.maxMeshAlbedoSide)
                 }
 
                 var ormTexOpt: MTLTexture? = nil
                 if !sm.ormFile.isEmpty {
                     let ormRel = sm.ormFile.contains("/") ? sm.ormFile : "\(smavDir)/\(sm.ormFile)"
-                    if let oData = SpzCodec.loadAssetDataSync(
-                        relativePath: ormRel,
-                        defaultExt: "jpg",
-                        remoteBaseUrls: remoteBases,
-                        session: assetSession,
-                        cacheRev: version,
-                        allowStaleDiskFallback: true
-                    ) {
-                        ormTexOpt = SpzCodec.loadTextureFromDataSync(
-                            device: dev,
-                            data: oData,
-                            maxWidth: budget.maxMeshOrmSide,
-                            maxHeight: budget.maxMeshOrmSide,
-                            generateMipmaps: true,
-                            commandQueue: uploadQueue
-                        )
-                    }
+                    ormTexOpt = loadDedupAvatarTex(relPath: ormRel, maxSide: budget.maxMeshOrmSide)
                 }
 
                 // Synthesize 2x2 solid albedo from baseColorFactor when untextured, and 2x2 solid ORM
@@ -18558,7 +18568,7 @@ extension SpatialHdrMetalView {
                     skinned: sm.skinned && jBufOpt != nil && wBufOpt != nil,
                     vertexCount: sm.vertexCount,
                     indexCount: sm.indexCount,
-                    baseVertexFloats: sm.baseVertexFloats,
+                    baseVertexFloats: sm.morphs.isEmpty ? [] : sm.baseVertexFloats,
                     baseVertexBuffer: vb,
                     indexBuffer: ib,
                     skinJointsBuffer: jBufOpt,
