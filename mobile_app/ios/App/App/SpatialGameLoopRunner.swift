@@ -1781,17 +1781,27 @@ public final class SpatialGameLoopRunner {
             const avatarLoadSources = (avPs && avPs.avatarLoadSources && typeof avPs.avatarLoadSources === 'object') ? avPs.avatarLoadSources : {};
             const openHumanoidFromBundle = avatarLoadSources.open_humanoid === 'bundle' || avatarLoadSources.open_humanoid === 'bundle_offline';
 
-            // Verify real native iOS AVSpeechSynthesizer bridge (speakAvatarText + stopAvatarSpeech)
+            // Verify real native iOS AVSpeechSynthesizer bridge (speakAvatarText with speechSeq + NaN-safe rate/pitch + stopAvatarSpeech)
             let nativeSpeechSpeakRes = null;
             let nativeSpeechStopRes = null;
+            let nativeSpeechNanSafeRes = null;
             if (typeof sd.speakAvatarText === 'function' && typeof sd.stopAvatarSpeech === 'function') {
               try {
+                nativeSpeechNanSafeRes = await sd.speakAvatarText({
+                  text: '短句测试',
+                  lang: 'zh-CN',
+                  rate: Number.NaN,
+                  pitch: Number.POSITIVE_INFINITY,
+                  instanceId: ohId,
+                  speechSeq: 701
+                });
                 nativeSpeechSpeakRes = await sd.speakAvatarText({
                   text: '你好，欢迎来到空间场景，正在进行骨骼表情与口型实机测试。',
                   lang: 'zh-CN',
                   rate: 1.0,
                   pitch: 1.04,
-                  instanceId: ohId
+                  instanceId: ohId,
+                  speechSeq: 702
                 });
               } catch (_spErr) {
                 nativeSpeechSpeakRes = { ok: false, error: String(_spErr && _spErr.message || _spErr) };
@@ -1886,6 +1896,31 @@ public final class SpatialGameLoopRunner {
             const pssAfterAvOcc = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
             const memAfterAvOcc = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
 
+            // (d) cl_alpine_deck (non-full3dArch depth-shell room!) videoBgRemoved = true with avatars placed behind teak lounge chairs
+            //     verifying roomShellDepthLayerPipeline + encodeRoomMeshesDepthOnly on real Apple Metal GPU!
+            await waitRoomReady14('cl_alpine_deck');
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(true); }
+            const deckOccPose = { x: 0.0, y: 0.0, z: 0.85, yawDeg: 0, pitchDeg: -10, rollDeg: 0 };
+            api.setHeadPose(deckOccPose);
+            if (typeof api.updateAvatar === 'function') {
+              api.updateAvatar(ohId, { pos: [-1.95, -1.35, -1.35], yawDeg: 26, animation: 'wave', expression: 'happy' });
+              api.updateAvatar(lanId, { pos: [2.05, -1.35, -1.10], yawDeg: -26 });
+            }
+            await sd.setViewConfig({
+              environmentId: 'cl_alpine_deck',
+              viewMode: 'mono',
+              videoBgRemoved: true,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...deckOccPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const avDeckOccPng = await captureEvalPngDataUrl();
+            const avDeckOccFile = targetClip + '__avatars_deck_cutout_occlusion_mono.png';
+            const avDeckOccUp = await uploadPng(avDeckOccFile, avDeckOccPng);
+
             // Cleanly clear eval avatars & restore neutral state
             if (typeof api.clearAvatars === 'function') { api.clearAvatars(); }
             await sd.setSceneAvatars({ showInVr: true, manifestRev: '20261214-v2350', avatars: [] });
@@ -1902,8 +1937,11 @@ public final class SpatialGameLoopRunner {
             api.setEnvironment('cl_alpine_deck');
 
             const nativeSpeechBridgeOk = Boolean(
+              nativeSpeechNanSafeRes && nativeSpeechNanSafeRes.ok === true &&
+              Number(nativeSpeechNanSafeRes.speechSeq) === 701 &&
               nativeSpeechSpeakRes && nativeSpeechSpeakRes.ok === true &&
               nativeSpeechSpeakRes.engine === 'avspeech' &&
+              Number(nativeSpeechSpeakRes.speechSeq) === 702 &&
               nativeSpeechStopRes && nativeSpeechStopRes.ok === true
             );
             const bothAvatarsLoaded = loadedAvatarIds.includes('open_humanoid') && loadedAvatarIds.includes('lan_static');
@@ -1919,7 +1957,8 @@ public final class SpatialGameLoopRunner {
                 t0DiffersFromT1 &&
                 avVillaSbsUp.saved &&
                 villaVrShowAvatars &&
-                avOccUp.saved
+                avOccUp.saved &&
+                avDeckOccUp.saved
               ),
               bothAvatarsLoaded,
               loadedAvatarIds,
@@ -1927,6 +1966,7 @@ public final class SpatialGameLoopRunner {
               openHumanoidFromBundle,
               nativeSpeechBridgeOk,
               nativeSpeechSpeakRes,
+              nativeSpeechNanSafeRes,
               t0DiffersFromT1,
               villaVrShowAvatars,
               pssMbByStage: {
@@ -1943,7 +1983,8 @@ public final class SpatialGameLoopRunner {
                 bedroomMonoT0: avMonoT0Up.saved ? avMonoT0File : null,
                 bedroomMonoT1: avMonoT1Up.saved ? avMonoT1File : null,
                 villaVrSbs: avVillaSbsUp.saved ? avVillaSbsFile : null,
-                cutoutOcclusionMono: avOccUp.saved ? avOccFile : null
+                cutoutOcclusionMono: avOccUp.saved ? avOccFile : null,
+                deckCutoutOcclusionMono: avDeckOccUp.saved ? avDeckOccFile : null
               }
             };
           } catch (avErr) {

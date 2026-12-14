@@ -3654,6 +3654,13 @@ async function probeNativeCapabilities() {
       });
       if (h4) state._nativeV2ListenerHandles.push(h4);
     } catch (_) {}
+    try {
+      const h5 = await dispPlugin.addListener('avatarSpeechState', (ev) => {
+        if (!ev || typeof ev !== 'object') return;
+        renderer?.avatarManager?.handleNativeSpeechState?.(ev);
+      });
+      if (h5) state._nativeV2ListenerHandles.push(h5);
+    } catch (_) {}
   }
   return caps;
 }

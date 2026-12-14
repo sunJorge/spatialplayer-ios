@@ -92,11 +92,12 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         metalView.onGazeAction = { [weak self] action in
             self?.notifyListeners("nativeGazeAction", data: action)
         }
-        avatarSpeechBridge.onSpeechFinished = { [weak self] instanceId, reason in
+        avatarSpeechBridge.onSpeechFinished = { [weak self] instanceId, reason, speechSeq in
             self?.notifyListeners("avatarSpeechState", data: [
                 "active": false,
                 "instanceId": instanceId,
-                "reason": reason
+                "reason": reason,
+                "speechSeq": speechSeq
             ])
         }
         let proxySt = remoteProxy.currentStatus()
@@ -1333,9 +1334,12 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let hasCjk = rawText.range(of: "[\\u4e00-\\u9fff]", options: .regularExpression) != nil
         let rawLang = (call.getString("lang") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let lang = rawLang.isEmpty ? (hasCjk ? "zh-CN" : "en-US") : rawLang
-        let rate = Float(call.getDouble("rate") ?? 1.0)
-        let pitch = Float(call.getDouble("pitch") ?? 1.04)
+        let rawRate = Float(call.getDouble("rate") ?? 1.0)
+        let rawPitch = Float(call.getDouble("pitch") ?? 1.04)
+        let rate: Float = rawRate.isFinite ? rawRate : 1.0
+        let pitch: Float = rawPitch.isFinite ? rawPitch : 1.04
         let instanceId = call.getString("instanceId") ?? ""
+        let speechSeq = call.getInt("speechSeq") ?? 0
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else {
@@ -1347,7 +1351,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 lang: lang,
                 rate: rate,
                 pitch: pitch,
-                instanceId: instanceId
+                instanceId: instanceId,
+                speechSeq: speechSeq
             )
             call.resolve(res)
         }
@@ -3988,8 +3993,9 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
     private let lock = NSLock()
     private var synthesizer: AVSpeechSynthesizer? = nil
     private var activeInstanceId: String = ""
+    private var activeSpeechSeq: Int = 0
     private var activeUtterance: AVSpeechUtterance? = nil
-    var onSpeechFinished: ((String, String) -> Void)? = nil
+    var onSpeechFinished: ((String, String, Int) -> Void)? = nil
 
     private func ensureSynthesizerOnMain() -> AVSpeechSynthesizer {
         if let existing = synthesizer {
@@ -4002,18 +4008,28 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
         return synth
     }
 
-    func speakOnMain(text: String, lang: String, rate: Float, pitch: Float, instanceId: String) -> [String: Any] {
-        // Keep audio session safely mixed with spatial video playback (never interrupt AVPlayer/binaural tap)
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-            try session.setActive(true)
-        } catch {
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try? AVAudioSession.sharedInstance().setActive(true)
+    func speakOnMain(text: String, lang: String, rate: Float, pitch: Float, instanceId: String, speechSeq: Int = 0) -> [String: Any] {
+        // Keep audio session safely mixed with spatial video playback (never interrupt AVPlayer/binaural tap);
+        // skip redundant setCategory reconfiguration when .playback + .mixWithOthers is already active.
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || !session.categoryOptions.contains(.mixWithOthers) {
+            do {
+                try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
+                try session.setActive(true)
+            } catch {
+                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try? session.setActive(true)
+            }
         }
 
         let synth = ensureSynthesizerOnMain()
+        // Disarm prior activeUtterance BEFORE stopping so a synchronous didCancel callback
+        // for the replaced utterance never races with the newly starting utterance!
+        lock.lock()
+        activeInstanceId = ""
+        activeSpeechSeq = 0
+        activeUtterance = nil
+        lock.unlock()
         if synth.isSpeaking || synth.isPaused {
             synth.stopSpeaking(at: .immediate)
         }
@@ -4025,16 +4041,19 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
         if let v = resolvedVoice {
             utterance.voice = v
         }
-        let clampedMul = min(max(rate, 0.65), 1.5)
+        let safeRate: Float = rate.isFinite ? rate : 1.0
+        let safePitch: Float = pitch.isFinite ? pitch : 1.04
+        let clampedMul = min(max(safeRate, 0.65), 1.5)
         let scaledRate = AVSpeechUtteranceDefaultSpeechRate * clampedMul
         utterance.rate = min(max(scaledRate, AVSpeechUtteranceMinimumSpeechRate), AVSpeechUtteranceMaximumSpeechRate)
-        utterance.pitchMultiplier = min(max(pitch, 0.75), 1.35)
+        utterance.pitchMultiplier = min(max(safePitch, 0.75), 1.35)
         utterance.volume = 1.0
         utterance.preUtteranceDelay = 0.0
         utterance.postUtteranceDelay = 0.0
 
         lock.lock()
         activeInstanceId = instanceId
+        activeSpeechSeq = speechSeq
         activeUtterance = utterance
         lock.unlock()
 
@@ -4044,13 +4063,15 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
             "engine": "avspeech",
             "lang": lang,
             "voiceId": resolvedVoice?.identifier ?? "",
-            "instanceId": instanceId
+            "instanceId": instanceId,
+            "speechSeq": speechSeq
         ]
     }
 
     func stopOnMain() {
         lock.lock()
         activeInstanceId = ""
+        activeSpeechSeq = 0
         activeUtterance = nil
         lock.unlock()
         if let synth = synthesizer, synth.isSpeaking || synth.isPaused {
@@ -4059,11 +4080,27 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
     }
 
     func stopAsync() {
+        lock.lock()
+        activeInstanceId = ""
+        activeSpeechSeq = 0
+        activeUtterance = nil
+        onSpeechFinished = nil
+        let synth = synthesizer
+        synthesizer = nil
+        lock.unlock()
+        guard let synth = synth else { return }
         if Thread.isMainThread {
-            stopOnMain()
+            synth.delegate = nil
+            if synth.isSpeaking || synth.isPaused {
+                synth.stopSpeaking(at: .immediate)
+            }
         } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.stopOnMain()
+            // Capture synth strongly so stop still executes even when SpatialDisplayPlugin is deallocating
+            DispatchQueue.main.async {
+                synth.delegate = nil
+                if synth.isSpeaking || synth.isPaused {
+                    synth.stopSpeaking(at: .immediate)
+                }
             }
         }
     }
@@ -4080,14 +4117,16 @@ private final class SpatialAvatarSpeechBridge: NSObject, AVSpeechSynthesizerDele
         lock.lock()
         let matches = (activeUtterance === utterance)
         let instId = matches ? activeInstanceId : ""
+        let seq = matches ? activeSpeechSeq : 0
         if matches {
             activeInstanceId = ""
+            activeSpeechSeq = 0
             activeUtterance = nil
         }
         let cb = onSpeechFinished
         lock.unlock()
         if matches {
-            cb?(instId, reason)
+            cb?(instId, reason, seq)
         }
     }
 }

@@ -6789,6 +6789,11 @@ export class VisionWindowRenderer {
 
     const walk = (obj) => {
       if (!obj || !obj.visible) return;
+      if (obj.isLine || obj.isLineSegments || obj.isPoints || obj.isSprite) {
+        hiddenObjs.push([obj, obj.visible]);
+        obj.visible = false;
+        return;
+      }
       if (obj.isMesh) {
         const rawMat = obj.material;
         const mats = Array.isArray(rawMat) ? rawMat : (rawMat ? [rawMat] : []);
@@ -6804,8 +6809,8 @@ export class VisionWindowRenderer {
         } else {
           hiddenObjs.push([obj, obj.visible]);
           obj.visible = false;
+          return;
         }
-        return;
       }
       const children = obj.children;
       if (children && children.length > 0) {

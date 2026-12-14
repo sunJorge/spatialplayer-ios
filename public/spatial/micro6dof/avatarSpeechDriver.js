@@ -65,18 +65,23 @@ function pickVisemeForChar(ch, index) {
  * Compile text into a deterministic timed viseme timeline:
  *   [{ tStartMs, tEndMs, viseme, shape }]
  */
-export function buildVisemeTimeline(text) {
+export function buildVisemeTimeline(text, { rate = 1.0 } = {}) {
   const clean = String(text || '').trim();
   if (!clean) return { durationMs: 0, cues: [] };
+  const clampedRate = Math.max(0.65, Math.min(1.5, Number(rate) || 1.0));
+  const durScale = 1.0 / clampedRate;
   const cues = [];
   let cursorMs = 0;
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i];
-    const { v, durMs } = pickVisemeForChar(ch, i);
+    const picked = pickVisemeForChar(ch, i);
+    const v = picked.v;
+    const durMs = Math.max(30, Math.round(picked.durMs * durScale));
     // Insert a tiny consonant closure dip between consecutive same visemes for crisp syllable articulation
     if (cues.length > 0 && v !== 'sil' && cues[cues.length - 1].viseme === v) {
-      cues.push({ tStartMs: cursorMs, tEndMs: cursorMs + 32, viseme: 'sil', shape: VISEME_SHAPES.sil });
-      cursorMs += 32;
+      const dipMs = Math.max(18, Math.round(32 * durScale));
+      cues.push({ tStartMs: cursorMs, tEndMs: cursorMs + dipMs, viseme: 'sil', shape: VISEME_SHAPES.sil });
+      cursorMs += dipMs;
     }
     cues.push({
       tStartMs: cursorMs,
@@ -86,8 +91,9 @@ export function buildVisemeTimeline(text) {
     });
     cursorMs += durMs;
   }
-  cues.push({ tStartMs: cursorMs, tEndMs: cursorMs + 140, viseme: 'sil', shape: VISEME_SHAPES.sil });
-  return { durationMs: cursorMs + 140, cues };
+  const tailMs = Math.max(80, Math.round(140 * durScale));
+  cues.push({ tStartMs: cursorMs, tEndMs: cursorMs + tailMs, viseme: 'sil', shape: VISEME_SHAPES.sil });
+  return { durationMs: cursorMs + tailMs, cues };
 }
 
 function zeroWeights() {
@@ -119,6 +125,9 @@ export class AvatarSpeechDriver {
     this._current = zeroWeights();
     this._utterance = null;
     this._usingNativeSpeech = false;
+    this._nativeSpeechPending = false;
+    this._webSpeechPending = false;
+    this._speechSeq = 0;
     this._loop = false;
   }
 
@@ -143,16 +152,24 @@ export class AvatarSpeechDriver {
     return this._text;
   }
 
+  get speechSeq() {
+    return this._speechSeq;
+  }
+
   speak(instanceId, text, { loop = false, lang = null, rate = 1.0, muteTts = false } = {}) {
     const cleanText = String(text || DEMO_SPEECH_PHRASES[0]).trim();
     if (!cleanText) {
       this.stop();
       return false;
     }
-    this.stop({ silent: true });
+    const clampedRate = Math.max(0.65, Math.min(1.5, Number(rate) || 1.0));
+    const nativeBridge = !muteTts ? this._getNativeSpeechBridge() : null;
+    // Skip redundant native stopAvatarSpeech IPC when speakAvatarText is about to replace any active utterance atomically
+    this.stop({ silent: true, skipNativeStop: Boolean(nativeBridge) });
+    const seq = ++this._speechSeq;
     this._instanceId = String(instanceId || '');
     this._text = cleanText;
-    this._timeline = buildVisemeTimeline(cleanText);
+    this._timeline = buildVisemeTimeline(cleanText, { rate: clampedRate });
     this._startMs = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     this._loop = Boolean(loop);
     this._active = true;
@@ -162,10 +179,9 @@ export class AvatarSpeechDriver {
     if (!muteTts) {
       const hasCjk = /[\u4e00-\u9fff]/.test(cleanText);
       const resolvedLang = lang || (hasCjk ? 'zh-CN' : 'en-US');
-      const clampedRate = Math.max(0.65, Math.min(1.5, Number(rate) || 1.0));
-      const nativeBridge = this._getNativeSpeechBridge();
       if (nativeBridge) {
         this._usingNativeSpeech = true;
+        this._nativeSpeechPending = true;
         try {
           const p = nativeBridge.speakAvatarText({
             text: cleanText,
@@ -173,12 +189,23 @@ export class AvatarSpeechDriver {
             rate: clampedRate,
             pitch: 1.04,
             instanceId: this._instanceId,
+            speechSeq: seq,
           });
-          if (p && typeof p.catch === 'function') {
-            p.catch(() => {});
+          if (p && typeof p.then === 'function') {
+            p.then((res) => {
+              if (seq !== this._speechSeq) return;
+              if (!res || res.ok === false) {
+                this._nativeSpeechPending = false;
+              }
+            }).catch(() => {
+              if (seq === this._speechSeq) {
+                this._nativeSpeechPending = false;
+              }
+            });
           }
         } catch (_) {
-          // Keep viseme timeline running smoothly even if native TTS rejects
+          // Keep viseme timeline running smoothly even if native TTS throws synchronously
+          this._nativeSpeechPending = false;
         }
       } else if (typeof window !== 'undefined' && window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function') {
         try {
@@ -187,18 +214,26 @@ export class AvatarSpeechDriver {
           utt.lang = resolvedLang;
           utt.rate = clampedRate;
           utt.pitch = 1.04;
+          this._webSpeechPending = true;
           utt.onend = () => {
-            if (this._utterance === utt && !this._loop) {
-              this.stop();
+            if (this._utterance === utt && seq === this._speechSeq) {
+              this._webSpeechPending = false;
+              if (!this._loop) {
+                this.stop({ skipWebCancel: true });
+              }
             }
           };
           utt.onerror = () => {
             // Keep timeline viseme animation running even if TTS engine is blocked/unavailable!
-            if (this._utterance === utt) this._utterance = null;
+            if (this._utterance === utt && seq === this._speechSeq) {
+              this._webSpeechPending = false;
+              this._utterance = null;
+            }
           };
           this._utterance = utt;
           window.speechSynthesis.speak(utt);
         } catch (_) {
+          this._webSpeechPending = false;
           this._utterance = null;
         }
       }
@@ -210,25 +245,57 @@ export class AvatarSpeechDriver {
     return true;
   }
 
-  stop({ silent = false } = {}) {
+  /**
+   * Handle native iOS `SpatialDisplay` `"avatarSpeechState"` lifecycle events so lip-sync
+   * terminates crisply when `AVSpeechSynthesizer` actually finishes speaking (without chopping
+   * slow utterances mid-sentence or leaving silent mouth motion after fast utterances!).
+   */
+  notifyNativeSpeechState(ev = {}) {
+    if (!ev || typeof ev !== 'object') return false;
+    if (ev.active !== false) return false;
+    const reason = String(ev.reason || '').toLowerCase();
+    // Never let a cancelled prior utterance race with a newly started utterance
+    if (reason && reason !== 'ended') return false;
+    const evSeq = Number(ev.speechSeq);
+    if (Number.isFinite(evSeq) && evSeq > 0 && evSeq !== this._speechSeq) {
+      return false;
+    }
+    const evInst = String(ev.instanceId || '');
+    if (evInst && this._instanceId && evInst !== this._instanceId) {
+      return false;
+    }
+    this._nativeSpeechPending = false;
+    if (this._active && !this._loop) {
+      this.stop({ skipNativeStop: true });
+      return true;
+    }
+    return false;
+  }
+
+  stop({ silent = false, skipNativeStop = false, skipWebCancel = false } = {}) {
     const wasActive = this._active;
     const prevId = this._instanceId;
+    this._speechSeq += 1;
     this._active = false;
     this._instanceId = null;
     this._text = '';
     this._timeline = { durationMs: 0, cues: [] };
     this._utterance = null;
+    this._nativeSpeechPending = false;
+    this._webSpeechPending = false;
     if (this._usingNativeSpeech) {
       this._usingNativeSpeech = false;
-      const nativeBridge = this._getNativeSpeechBridge();
-      if (nativeBridge && typeof nativeBridge.stopAvatarSpeech === 'function') {
-        try {
-          const p = nativeBridge.stopAvatarSpeech();
-          if (p && typeof p.catch === 'function') p.catch(() => {});
-        } catch (_) {}
+      if (!skipNativeStop) {
+        const nativeBridge = this._getNativeSpeechBridge();
+        if (nativeBridge && typeof nativeBridge.stopAvatarSpeech === 'function') {
+          try {
+            const p = nativeBridge.stopAvatarSpeech();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) {}
+        }
       }
     }
-    if (typeof window !== 'undefined' && window.speechSynthesis) {
+    if (!skipWebCancel && typeof window !== 'undefined' && window.speechSynthesis) {
       try { window.speechSynthesis.cancel(); } catch (_) {}
     }
     if (wasActive && !silent && this._onStateChange) {
@@ -247,7 +314,15 @@ export class AvatarSpeechDriver {
     if (this._active && this._timeline.durationMs > 0) {
       let elapsed = Math.max(0, nowMs - this._startMs);
       if (elapsed >= this._timeline.durationMs) {
-        if (this._loop) {
+        const maxRealTtsCeilingMs = Math.max(this._timeline.durationMs * 2.5, this._timeline.durationMs + 12000);
+        const webStillSpeaking = Boolean(
+          this._webSpeechPending &&
+          typeof window !== 'undefined' &&
+          window.speechSynthesis &&
+          window.speechSynthesis.speaking
+        );
+        const realTtsStillActive = (this._nativeSpeechPending || webStillSpeaking) && elapsed < maxRealTtsCeilingMs;
+        if (this._loop || realTtsStillActive) {
           elapsed = elapsed % this._timeline.durationMs;
         } else {
           this.stop();

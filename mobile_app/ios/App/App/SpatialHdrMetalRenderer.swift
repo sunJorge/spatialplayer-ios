@@ -18368,6 +18368,7 @@ extension SpatialHdrMetalView {
         if !manifestRev.isEmpty {
             avatarManifestRev = manifestRev
         }
+        let prevActiveAssetKeys = Set(activeSceneAvatars.map { "\($0.avatarId)|\($0.version)" })
         var parsed: [SceneAvatarInstanceSpec] = []
         parsed.reserveCapacity(min(avatars.count, 6))
         var activeIds: Set<String> = []
@@ -18406,11 +18407,16 @@ extension SpatialHdrMetalView {
             )
             parsed.append(spec)
             activeIds.insert(instanceId)
-            avatarFailedRetryAfterSec.removeValue(forKey: "\(avatarId)|\(version)")
+            let assetKey = "\(avatarId)|\(version)"
+            // Only clear offline failure backoff when an avatar asset is newly added to the scene,
+            // so dragging sliders or changing animations on other avatars offline never triggers retry storms!
+            if !prevActiveAssetKeys.contains(assetKey) {
+                avatarFailedRetryAfterSec.removeValue(forKey: assetKey)
+            }
             ensureAvatarAssetLoaded(avatarId: avatarId, smavRelPath: smav, version: version)
         }
         activeSceneAvatars = parsed
-        // Release morph & bone buffers for removed instances, and evict unreferenced avatar GPU assets when cleared
+        // Release morph & bone buffers for removed instances, and evict unreferenced avatar GPU assets under RAM cap
         for key in Array(avatarMorphDynamicBufs.keys) where !activeIds.contains(key) {
             avatarMorphDynamicBufs.removeValue(forKey: key)
         }
@@ -18418,7 +18424,8 @@ extension SpatialHdrMetalView {
             avatarBoneDynamicBufs.removeValue(forKey: key)
         }
         let activeAssetKeys = Set(parsed.map { "\($0.avatarId)|\($0.version)" })
-        if parsed.isEmpty || loadedAvatarAssets.count > 4 {
+        let maxCachedAvatars = (resourceBudget.maxSplatPoints >= 1_000_000) ? 4 : 2
+        if parsed.isEmpty || loadedAvatarAssets.count > maxCachedAvatars {
             for key in Array(loadedAvatarAssets.keys) where !activeAssetKeys.contains(key) {
                 loadedAvatarAssets.removeValue(forKey: key)
             }
@@ -18477,7 +18484,8 @@ extension SpatialHdrMetalView {
             // and drain transient CGImage/CGContext buffers per submesh via autoreleasepool to keep iOS peak RAM tight!
             var avatarTexCacheByRel: [String: MTLTexture] = [:]
             func loadDedupAvatarTex(relPath: String, maxSide: Int) -> MTLTexture? {
-                if let cached = avatarTexCacheByRel[relPath] {
+                let texCacheKey = "\(relPath)|\(maxSide)"
+                if let cached = avatarTexCacheByRel[texCacheKey] {
                     return cached
                 }
                 var uploaded: MTLTexture? = nil
@@ -18501,7 +18509,7 @@ extension SpatialHdrMetalView {
                     }
                 }
                 if let tex = uploaded {
-                    avatarTexCacheByRel[relPath] = tex
+                    avatarTexCacheByRel[texCacheKey] = tex
                 }
                 return uploaded
             }

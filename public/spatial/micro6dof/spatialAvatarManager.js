@@ -451,14 +451,21 @@ export class SpatialAvatarManager {
     const nextFloor = Number.isFinite(Number(floorY)) ? Number(floorY) : -1.8;
     const floorChanged = Math.abs(nextFloor - this._roomFloorY) > 1e-4;
     this._roomFloorY = nextFloor;
+    const prevBounds = this._roomBounds;
+    let boundsChanged = false;
     if (bounds && typeof bounds === 'object') {
       const margin = 0.28;
-      this._roomBounds = {
+      const nextBounds = {
         minX: Number.isFinite(bounds.minX) ? bounds.minX + margin : -2.4,
         maxX: Number.isFinite(bounds.maxX) ? bounds.maxX - margin : 2.4,
         minZ: Number.isFinite(bounds.minZ) ? bounds.minZ + margin : -3.2,
         maxZ: Number.isFinite(bounds.maxZ) ? bounds.maxZ - margin : 2.2,
       };
+      boundsChanged = Math.abs(nextBounds.minX - prevBounds.minX) > 1e-4
+        || Math.abs(nextBounds.maxX - prevBounds.maxX) > 1e-4
+        || Math.abs(nextBounds.minZ - prevBounds.minZ) > 1e-4
+        || Math.abs(nextBounds.maxZ - prevBounds.maxZ) > 1e-4;
+      this._roomBounds = nextBounds;
     }
     this._envDim = clampVal(Number(envDim) || 1.0, 0.25, 1.2);
     // Keep front-facing portrait key light in front of viewer (+Z) so avatars standing in front of
@@ -474,14 +481,24 @@ export class SpatialAvatarManager {
     if (this._keyLight) this._keyLight.intensity = 1.65 * this._envDim;
     if (this._fillLight) this._fillLight.intensity = 0.95 * this._envDim;
 
-    if (floorChanged) {
+    if (floorChanged || boundsChanged) {
+      let anyMoved = false;
       for (const inst of this._instances) {
-        inst.pos[1] = this._roomFloorY;
-        inst.pos[0] = clampVal(inst.pos[0], this._roomBounds.minX, this._roomBounds.maxX);
-        inst.pos[2] = clampVal(inst.pos[2], this._roomBounds.minZ, this._roomBounds.maxZ);
-        this._syncInstanceTransform(inst);
+        const nx = clampVal(inst.pos[0], this._roomBounds.minX, this._roomBounds.maxX);
+        const ny = this._roomFloorY;
+        const nz = clampVal(inst.pos[2], this._roomBounds.minZ, this._roomBounds.maxZ);
+        if (Math.abs(nx - inst.pos[0]) > 1e-4 || Math.abs(ny - inst.pos[1]) > 1e-4 || Math.abs(nz - inst.pos[2]) > 1e-4) {
+          inst.pos[0] = +nx.toFixed(3);
+          inst.pos[1] = +ny.toFixed(3);
+          inst.pos[2] = +nz.toFixed(3);
+          this._syncInstanceTransform(inst);
+          anyMoved = true;
+        }
       }
-      this._emitChange();
+      if (anyMoved) {
+        this._persistState();
+        this._emitChange();
+      }
     }
   }
 
@@ -903,6 +920,10 @@ export class SpatialAvatarManager {
 
   stopSpeech() {
     this._speechDriver.stop();
+  }
+
+  handleNativeSpeechState(ev) {
+    return this._speechDriver.notifyNativeSpeechState(ev);
   }
 
   hasVisibleAvatars(isSbs = false) {
