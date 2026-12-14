@@ -1497,7 +1497,7 @@ export class RealRoomScannerController {
    */
   async buildAndSaveRoomFromFrames(frames, {
     label = '我的真实房间',
-    eyeHeightM = 1.35,
+    eyeHeightM = 1.80,
     erpWidth = null,
     erpHeight = null,
     activate = true,
@@ -1562,11 +1562,11 @@ export class RealRoomScannerController {
       parallax,
     });
 
-    // 2. Calibrate metric floorY (prefer ARKit/ARCore plane anchor when detected, else -eyeHeightM)
+    // 2. Calibrate metric floorY (prefer ARKit/ARCore plane anchor when detected, else -eyeHeightM; default 1.80m adult height)
     const calibratedFloorY = Number.isFinite(this.detectedFloorYM) && this.detectedFloorYM < -0.45
       ? this.detectedFloorYM
-      : -clamp(Number(eyeHeightM) || 1.35, 0.75, 2.10);
-    const ceilY = clamp(2.75 + calibratedFloorY, 1.15, 2.35);
+      : -clamp(Number(eyeHeightM) || 1.80, 0.75, 2.20);
+    const ceilY = clamp(2.85 + calibratedFloorY, 0.95, 2.35);
 
     // 2b. Native sweeps with camera positions: measure the room itself (one wall distance per azimuth column from
     //     stereo over the overlaps, closed by the floor / ceiling planes). Synthetic bench at a 0.35 m swing: median

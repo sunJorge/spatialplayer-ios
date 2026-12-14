@@ -1872,7 +1872,10 @@ export class VisionWindowRenderer {
       side: THREE.FrontSide,
       colorWrite: false,
       depthWrite: false,
-      depthTest: true,
+      // Person-priority occlusion in BOTH BG-ON and BG-OFF (1:1 parity with iOS Metal Pass 2.8):
+      // Pass B stamps stencil = 1 over overlapping foreground furniture so Pass C clears depth inside
+      // the portal aperture and Pass D renders the person cleanly on top while keeping full L1/L0 self-occlusion.
+      depthTest: false,
       stencilWrite: true,
       stencilRef: 1,
       stencilFunc: THREE.AlwaysStencilFunc,
@@ -3360,10 +3363,13 @@ export class VisionWindowRenderer {
       if (!isIndoorArchRoom || userCustomDist || (!ignoreImmersive && effImmersive) || this.captureMode) return d;
       if (!Number.isFinite(smartMatch?.smartDistM)) return d;
       const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
-      const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
-      // Claude branch (R5): a bg-removed relief also needs its back clear of the wall, so smartDistM (wall-aware) caps it.
-      if (this._videoBgRemoved && d > smartMatch.smartDistM) return smartMatch.smartDistM;
-      return d > maxInsideM ? smartMatch.smartDistM : d;
+      const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.45) : smartMatch.smartDistM;
+      // Unified BG-ON & BG-OFF distance clamp (1:1 parity with app.js native payload & iOS Metal):
+      // keep back relief clear of front wall identically in both modes so toggling background removal
+      // NEVER shifts the subject forward/backward into furniture, while preserving comfortable 1.58m viewing distance
+      // in roomy rooms (`frontWallDistM >= 2.1m`).
+      if (d > maxInsideM) return Math.min(d, maxInsideM);
+      return d;
     };
     const refDistForLock = Number.isFinite(cooptOptics?.recommendedWindowDistM)
       ? cooptOptics.recommendedWindowDistM
@@ -3435,10 +3441,10 @@ export class VisionWindowRenderer {
           ? smartMatch.baseYOffsetM
           : (scaleAdj.active ? (scaleAdj.baseYOffsetM || 0.0) : 0.0))
       : 0.0;
-    if (inRealRoom && isUpright && !this.captureMode && this._bustBottomFade) {
-      // Cropped bust / upper-body cutout in a real 6DoF room: keep natural eye-level height matching 3DGS
-      // `scene` mode so shoulders/elbows float cleanly above foreground benches/beds without clipping!
-      baseYOffsetM = Math.max(-0.08, Math.min(0.08, baseYOffsetM));
+    const isEyeLevelBustShot = smartMatch?.shotType === 'closeup' || smartMatch?.shotType === 'half_body';
+    if (inRealRoom && isUpright && !this.captureMode && isEyeLevelBustShot) {
+      // Eye-level bust/closeup height applied IDENTICALLY in both BG-ON and BG-OFF (zero toggle jump!).
+      baseYOffsetM = Math.max(-0.15, Math.min(0.08, baseYOffsetM));
     }
     let wy = (p.offsetY || 0) + baseYOffsetM;
     const wz = -m.winDistM + (p.offsetZ || 0);
@@ -3696,22 +3702,30 @@ export class VisionWindowRenderer {
       ? 1.0
       : Math.min(1.36, Math.max(1.0, Math.sqrt(Math.max(1.0, isoRatio))));
 
-    // Restored crisp de98287-grade anti-stretch & anti-sawtooth relief budgets harmonized with wide-angle window mode:
-    // - Legacy DA2 clips: tightened sweet-spot budget (~0.140*zFg) & cliffGuard (0.22) suppress DA2 depth error.
-    // - Physical metric_v1/v2 clips: true metric 3D relief budget (~0.215*zFg), wider off-axis floor (0.68), gentle
-    //   lean-in stabilization (zero sudden background collapse!), and gentler cliffGuard (0.52) so curved anatomy stays 3D!
+    // Close-up & lateral-scan anti-magnification / anti-stretch relief guard:
+    // At normal viewing distances (>= 0.85m), keep full sculptural 3D relief (~0.21*d physical / ~0.165*d legacy).
+    // When stepping close (< 0.85m) or scanning laterally across the subject at close range, smoothly tighten
+    // protrusion budget (`closePerspRatio -> 0.115`) and damp lateral relief (`closeLatDamp`) so facial/body
+    // features NEVER abnormally bulge, magnify, or stretch rubbery when scanning left/right!
     const zScaleW = Math.max(0.25, pe.scaleSz ?? pe.scaleS ?? 1.0);
-    const perspectiveSafeL1 = Math.max(0.018, (Math.max(0.10, dzToSubject) * (physicalDepth ? 0.21 : 0.165)) / zScaleW);
+    const closeT = Math.max(0.0, Math.min(1.0, (dzToSubject - 0.22) / 0.63));
+    const closeSmooth = closeT * closeT * (3.0 - 2.0 * closeT);
+    const basePerspRatio = physicalDepth ? 0.21 : 0.165;
+    const effPerspRatio = 0.115 + (basePerspRatio - 0.115) * closeSmooth;
+    const perspectiveSafeL1 = Math.max(0.014, (Math.max(0.10, dzToSubject) * effPerspRatio) / zScaleW);
     const wideL1Floor = physicalDepth ? 0.64 : envTune?.wideL1Budget;
     const wideL1Scale = (bgFollow && Number.isFinite(wideL1Floor))
       ? wideL1Floor + (1.0 - wideL1Floor) * bgReliefAtten
       : 1.0;
     const vertL1Scale = vertL1Keep;
+    const latScanTan = Math.hypot(localHx, localHy) / Math.max(0.22, dzToSubject);
+    const closeProxW = 1.0 - closeSmooth;
+    const closeLatDamp = 1.0 - closeProxW * Math.max(0.0, Math.min(0.55, (latScanTan - 0.18) * 0.65));
     const l1MaxDeltaZ = this.captureMode
       ? 0.0
       : (physicalDepth
-        ? Math.min(zFgRef * (0.215 - 0.045 * macroClose), perspectiveSafeL1) * wideL1Scale * vertL1Scale
-        : Math.min(zFgRef * (0.140 - 0.082 * macroClose), perspectiveSafeL1) * wideL1Scale * vertL1Scale);
+        ? Math.min(zFgRef * (0.215 - 0.065 * macroClose), perspectiveSafeL1) * wideL1Scale * vertL1Scale * closeLatDamp
+        : Math.min(zFgRef * (0.140 - 0.085 * macroClose), perspectiveSafeL1) * wideL1Scale * vertL1Scale * closeLatDamp);
     const effShaderInternalAtten = physicalDepth
       ? Math.max(0.62, (bgFollow ? Math.max(rawShaderInternalAtten, 0.68) : rawShaderInternalAtten) * vertL1Keep)
       : shaderInternalAtten;
@@ -3724,12 +3738,12 @@ export class VisionWindowRenderer {
     const obliqueTanScale = tanViewTheta > 0.42
       ? Math.max(0.24, Math.min(1.0, 0.42 / tanViewTheta))
       : 1.0;
-    const effInternalReliefAtten = physicalDepth
-      ? effShaderInternalAtten * obliqueTanScale * (1.0 - 0.25 * macroClose)
-      : shaderInternalAtten * (1.0 - 0.65 * macroClose);
+    const effInternalReliefAtten = (physicalDepth
+      ? effShaderInternalAtten * obliqueTanScale * (1.0 - 0.32 * macroClose)
+      : shaderInternalAtten * (1.0 - 0.65 * macroClose)) * closeLatDamp;
     const cliffGuardMin = physicalDepth ? 0.52 : 0.22;
-    const walkInFrac = Math.max(0.0, Math.min(1.0, (0.18 - dzToGlass) / 0.12));
-    const flatPlaneZ = pe.zPortal + (zFgRef - pe.zPortal) * walkInFrac;
+    // Keep L1 flat-reprojection target locked to `zFgRef` so oblique/downward pitch attenuation NEVER shrinks L1 XY scale!
+    const flatPlaneZ = Math.max(0.15, zFgRef);
     const bgFlatZ = bgFollow ? (zFgRef + l1MaxDeltaZ + (0.024 + 0.036 * vertBgKeep)) : 0.0;
     const wallNear = Math.max(0.0, Math.min(1.0, (dzToGlass - 0.24) / 0.18));
     const wallFade = inCloseInspectionZone ? wallNear * wallNear * (3.0 - 2.0 * wallNear) : 1.0;
@@ -4470,13 +4484,11 @@ export class VisionWindowRenderer {
       ? this._shotZfgSmooth
       : (box.z_fg_m || 0.718);
     const zNear = (Number.isFinite(box.z_near_m) && box.z_near_m > 0.15) ? Math.min(zFg, box.z_near_m) : (zFg * 0.88);
-    // In framed portal mode, place virtual glass plane strictly in front of nearest foreground (`zNear`)
-    // so hands/arms NEVER poke out in front of the glass; in VR background-removed cutout mode (no glass),
-    // anchor the cutout subject directly at `zFg` on `winCenterWorld` so it stands flush on its floor contact
-    // shadow, matches exact 1:1 physical height, and never gets pushed backward into indoor walls (e.g. villa glass door)!
-    const zPortal = this._videoBgRemoved
-      ? Math.max(0.15, zFg)
-      : Math.min(Math.max(zNear * 0.92, zNear - 0.10), Math.max(zFg * 0.84, zFg - 0.17), ws.zWin);
+    // Unified world-coordinate anchor across BOTH BG-ON (`false`) and BG-OFF (`true`):
+    // Anchor LDI3 subject plane `z = zFg` directly at `Z_local = 0` (`winCenterW`) in both modes so
+    // toggling background removal NEVER shifts the subject forward/backward or changes physical scale!
+    // Projective background-fill invariant (`scaleSz * zFg <= winDistM * 0.98`) remains strictly exact.
+    const zPortal = Math.max(0.15, zFg);
     const xL = ((ws.x0 - intr.cx) / intr.fx) * zPortal;
     const xR = ((ws.x1 - intr.cx) / intr.fx) * zPortal;
     const yB = ((intr.cy - ws.y1) / intr.fy) * zPortal;
@@ -5011,11 +5023,14 @@ export class VisionWindowRenderer {
         r.render(this.stencilMaskScene, this.worldCamera);
         // Pass C: Reset depth buffer to 1.0 strictly inside stencil == 1
         r.render(this.depthClearScene, this.quadCam);
-      } else if (!bgRemoved) {
-        // Viewer stepped inside/through the frameless portal for close-up detail inspection: clear depth directly!
+      } else {
+        // Person-priority depth clear (color preserved!):
+        // - When bgRemoved === true: room shell + 3D furniture + grounded floor shadow are already rendered in color;
+        //   clearing ONLY the depth buffer ensures the person layer ALWAYS displays cleanly over intersecting
+        //   furniture while preserving 100% of L1 self-occlusion (hands/face over torso)!
+        // - When !bgRemoved (walked through glass / immersive): clear depth cleanly so LDI3 dissolves seamlessly.
         r.clear(false, true, false);
       }
-      // When bgRemoved === true, preserve the 6DoF room depth buffer intact so L1 subject depth-tests against 3D room & props!
 
       // Pass D: Direct Apple Vision Organic Frameless 3D Spatial Portal (or L1-only cutout when videoBgRemoved)
       this._attachLdiToPortal(effBgDepthExpand, zFgRef);
@@ -5659,14 +5674,20 @@ export class VisionWindowRenderer {
     const headRelDy = hy;
     const headRelDz = -hz;
 
-    // Gentle vertical-axis comfort pitch follow: when moving steeply below/above the window OR moving below
-    // and sweeping gaze upward (e.g. "移动到下方，扫上方"), subtly tilt the portal pitch toward the viewer
-    // (capped at +-32 deg) so foreshortening, vertical head/torso deformation & 2.5D "纸片人" sheet exposure
-    // vanish cleanly while preserving true 3D L1 volume! Disabled during explicit steep placements (floor/ceiling)
-    // or active drag-placement, and strictly 0 deg horizontally within +-8 deg eye-level band!
+    // Vertical comfort pitch follow:
+    // - STRICTLY DISABLED (0 deg) in ALL indoor 6DoF architectural rooms (`seaside_villa_suite`, `cozy_pink_bedroom`,
+    //   scanned rooms, etc.) AND whenever looking down or standing above window center (`posContrib <= 0`), so the
+    //   person layer stays 100% rigidly locked in 3D space with the room floor & furniture (exact 1:1 perspective scaling
+    //   during vertical 6DoF motion and look-down with ZERO foot slip or miniature-person decoupling!).
+    // - Only engages upward comfort tilt (`targetPitchRad > 0`) in non-indoor spaces when explicitly crouched BELOW
+    //   the floating window and sweeping gaze upward.
+    const curRoomMetaForVert = this.spatialEnv?.envId ? getRoomMetadata(this.spatialEnv.envId) : null;
+    const isIndoorArchForVert = Boolean(
+      isReal6DofRoomId(this.spatialEnv?.envId) && !curRoomMetaForVert?.roomMetrics?.isOutdoor
+    );
     const hasExplicitSteepPlacement = Math.abs(this.placementPose?.pitchDeg || 0) > 25
       || Math.abs(this.placementPose?.rollDeg || 0) > 25;
-    if (!this.captureMode && this.wideAngleMode !== 'flatten' && !this.bulletTime?.active && !this._dragPlaceActive && !hasExplicitSteepPlacement && this.winMetrics) {
+    if (!isIndoorArchForVert && !this.captureMode && this.wideAngleMode !== 'flatten' && !this.bulletTime?.active && !this._dragPlaceActive && !hasExplicitSteepPlacement && this.winMetrics) {
       this._localHeadScratch.set(
         hx - this._winCenterWScratch.x,
         hy - this._winCenterWScratch.y,
@@ -5677,21 +5698,21 @@ export class VisionWindowRenderer {
       let targetPitchRad = 0;
       if (dzBase > 0.14) {
         const rawVertDeg = (Math.atan2(dyBase, dzBase + 0.12) * 180.0) / Math.PI;
-        const posContrib = -rawVertDeg; // positive when viewer is BELOW window
+        const posContrib = -rawVertDeg; // positive ONLY when viewer is physically BELOW window center
         this._vertGazeScratch.set(0, 0, -1).applyQuaternion(this._headQuatScratch).applyQuaternion(this._winBaseQuatInv);
         const gazePitchDeg = Math.asin(Math.max(-1, Math.min(1, this._vertGazeScratch.y))) * (180.0 / Math.PI);
         const gazeEx = Math.abs(gazePitchDeg) > 10.0
           ? Math.sign(gazePitchDeg) * (Math.abs(gazePitchDeg) - 10.0)
           : 0.0;
-        // Combine position vertical angle with aligned gaze sweep (e.g. crouched below & sweeping gaze upward)
-        const gazeWeight = (posContrib * gazeEx >= -2.0) ? 0.55 : 0.0;
-        const effVertDeg = posContrib + gazeWeight * gazeEx;
-        const absV = Math.abs(effVertDeg);
-        if (absV > 8.0) {
-          const ex = absV - 8.0;
-          const ramp = Math.min(1.0, ex / 8.0);
-          const followDeg = Math.min(32.0, ex * 0.72 * (ramp * ramp * (3.0 - 2.0 * ramp)));
-          targetPitchRad = Math.sign(effVertDeg) * followDeg * DEG2RAD;
+        // Strictly upward-only (`posContrib > 4.0 && gazeEx >= 0`): NEVER tilt backward when standing above or looking down!
+        if (posContrib > 4.0 && gazeEx >= -2.0) {
+          const effVertDeg = posContrib + 0.55 * Math.max(0.0, gazeEx);
+          if (effVertDeg > 8.0) {
+            const ex = effVertDeg - 8.0;
+            const ramp = Math.min(1.0, ex / 8.0);
+            const followDeg = Math.min(32.0, ex * 0.72 * (ramp * ramp * (3.0 - 2.0 * ramp)));
+            targetPitchRad = followDeg * DEG2RAD;
+          }
         }
       }
       const alphaTilt = (dtSec > 0 && dtSec < 0.25) ? (1.0 - Math.exp(-dtSec / 0.055)) : 1.0;

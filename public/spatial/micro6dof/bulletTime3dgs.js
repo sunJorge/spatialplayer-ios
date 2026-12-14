@@ -518,8 +518,8 @@ void main() {
 `;
 
 export const ENV_FLOOR_Y = Object.freeze({
-  cozy_pink_bedroom: -1.35,
-  seaside_villa_suite: -1.35,
+  cozy_pink_bedroom: -1.80,
+  seaside_villa_suite: -1.80,
   alpine_terrace: -1.35,
   sky_lounge: -1.35,
   vision_cinema: -1.08,
@@ -1340,7 +1340,7 @@ export class BulletTime3dgsController {
       const bottomLocalGlY = -(bMaxCvY - midCvY);
       const bottomExtentM = Math.max(0.10, -bottomLocalGlY * effScale);
       const baseAnchorY = groundPortraitInRealRoom
-        ? Math.max(-0.48, Math.min(0.0, floorY + bottomExtentM + 0.04))
+        ? Math.max(-1.15, Math.min(0.0, floorY + bottomExtentM + 0.04))
         : (isPortraitSubject
           ? -0.02
           : (envId === 'alpine_terrace' ? (isCloseOrLandscape ? 0.04 : 0.03) : 0.02));
@@ -1991,9 +1991,10 @@ export class BulletTime3dgsController {
     r.setClearColor(0x000000, 0.0);
     r.clear(true, true, false);
 
-    if (this.placementMode === 'scene' && depthScene) {
-      this._renderDepthOnlyPrepass(depthScene, camera);
-    }
+    // Person-priority rendering in `scene` mode: skip room-furniture depth prepass so the 3DGS subject
+    // ALWAYS displays cleanly in front of inevitably overlapping furniture while keeping full internal Gaussian sorting
+    // and grounded floor contact shadows!
+    void depthScene;
 
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.render(this._sparkScene, camera);

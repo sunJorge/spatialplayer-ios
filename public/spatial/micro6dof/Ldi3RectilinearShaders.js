@@ -355,7 +355,9 @@ void main() {
   }
   float viewAtt = clamp(uOpaqueLayer == 1 ? uViewReliefAttenBg : uViewReliefAtten, 0.0, 1.0) * obliqueAtten;
   if (viewAtt < 0.9999 && uPortalPlaneZ > 0.05) {
-    float flatTarget = (uOpaqueLayer == 1 && obliqueAtten > 0.25) ? max(uPortalPlaneZ + 0.005, uBgFlatZ) : uPortalPlaneZ;
+    float flatTarget = (uOpaqueLayer == 1 && obliqueAtten > 0.25)
+      ? max(uPortalPlaneZ + 0.005, uBgFlatZ)
+      : (uOpaqueLayer == 0 && uBgAnchorZ > 0.05 ? uBgAnchorZ : uPortalPlaneZ);
     z = mix(flatTarget, z, viewAtt);
   }
 

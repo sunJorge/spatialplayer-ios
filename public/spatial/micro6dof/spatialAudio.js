@@ -27,7 +27,7 @@ const PROFILE_BY_ENV = Object.freeze({
   cl_snow_cabin: 'snow',
   vision_mountain: 'mountain',
   seaside_villa_suite: 'ocean',
-  cozy_pink_bedroom: 'indoor_window',
+  cozy_pink_bedroom: 'bedroom_cozy',
   cl_lake_lounge: 'indoor_window',
   sky_lounge: 'lounge',
   vision_cinema: 'cinema',
@@ -42,6 +42,7 @@ const PROFILE_BY_ENV = Object.freeze({
 const REVERB_BY_PROFILE = Object.freeze({
   mountain: [0.18, 0.05],
   ocean: [0.55, 0.12],
+  bedroom_cozy: [0.38, 0.12],
   indoor_window: [0.42, 0.14],
   lounge: [0.5, 0.13],
   cinema: [0.28, 0.1],
@@ -906,26 +907,33 @@ export class SpatialAudioEngine {
           surf([2, -4, -22], 3.1);
           surf([11, -4, -17], 5.7);
         });
-        const breeze = addBed(pink, { bp: 700, q: 0.5, gain: 0.025, pos: [0, 2, -8] });
-        wander(breeze, { gMin: 0.012, gMax: 0.04, fMin: 400, fMax: 1100 });
-        // Distant birds in the palms beyond the balcony, well under the surf.
-        birdsRecorded([{ pos: [-8, 7, -14], gain: 0.12, lp: 9000 }], () => birds([[-0.6, -0.8], [0.6, -0.8]], [7000, 16000]));
+        const breeze = addBed(pink, { bp: 680, q: 0.48, gain: 0.028, pos: [0, 1.8, -8] });
+        wander(breeze, { gMin: 0.014, gMax: 0.044, fMin: 380, fMax: 1050 });
+        // Pure coastal surf + sea breeze on the open balcony (no birdsong in ocean suite).
+        break;
+      }
+      case 'bedroom_cozy': {
+        // Warm, intimate sunlit feminine bedroom: soft plush room hush + delicate sheer-curtain breeze at the window
+        // + ultra-gentle warm acoustic air tone (ZERO birdsong!).
+        addBed(brown, { lp: 125, gain: 0.022 });
+        const curtainAir = addBed(pink, { bp: 560, q: 0.55, gain: 0.016, pos: [0, 0.4, -2.8] });
+        wander(curtainAir, { gMin: 0.008, gMax: 0.024, fMin: 340, fMax: 820, every: [2600, 6200] });
+        const windowWarmth = addBed(pink, { bp: 1450, q: 0.75, gain: 0.0045, pos: [0.9, 0.6, -2.7], rate: 0.94 });
+        wander(windowWarmth, { gMin: 0.002, gMax: 0.007, fMin: 1100, fMax: 1900, every: [3400, 7500] });
         break;
       }
       case 'indoor_window': {
         addBed(brown, { lp: 140, gain: 0.02 });
-        // Outdoor air heard through the window in front: a localisable source, louder than the room tone.
-        const outside = addBed(pink, { bp: 900, q: 0.4, gain: 0.03, pos: [0, 0.5, -3.2] });
-        wander(outside, { gMin: 0.018, gMax: 0.04, fMin: 500, fMax: 1300 });
-        // Heard through the window: localised at the glass and muffled.
-        birdsRecorded([{ pos: [0, 1.0, -3.4], gain: 0.16, lp: 4500, ref: 3 }], () => birds([[0, -1], [-0.3, -1], [0.3, -1]], [4500, 11000]));
+        // Calm outdoor lake/garden air heard gently through the window (no generic birdsong loop).
+        const outside = addBed(pink, { bp: 760, q: 0.45, gain: 0.024, pos: [0, 0.5, -3.2] });
+        wander(outside, { gMin: 0.012, gMax: 0.034, fMin: 420, fMax: 1080 });
         break;
       }
       case 'lounge': {
         addBed(brown, { lp: 150, gain: 0.03 });
-        const outside = addBed(pink, { bp: 600, q: 0.5, gain: 0.018, pos: [0, 0.5, -6] });
-        wander(outside, { gMin: 0.008, gMax: 0.028, fMin: 350, fMax: 900 });
-        birdsRecorded([{ pos: [0, 1.0, -6.5], gain: 0.12, lp: 4000, ref: 4 }], () => birds([[0, -1], [-0.5, -0.9], [0.5, -0.9]], [8000, 18000]));
+        // Quiet high-rise sky lounge room tone + soft distant altitude breeze (no birdsong).
+        const outside = addBed(pink, { bp: 520, q: 0.55, gain: 0.018, pos: [0, 0.5, -6] });
+        wander(outside, { gMin: 0.008, gMax: 0.026, fMin: 300, fMax: 780, every: [2400, 5600] });
         break;
       }
       case 'rain': {

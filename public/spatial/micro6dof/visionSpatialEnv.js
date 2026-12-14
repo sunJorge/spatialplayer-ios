@@ -254,56 +254,62 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
     cozy_pink_bedroom: {
       id: 'cozy_pink_bedroom',
       label: '温馨粉调卧室',
+      full3dArch: true,
       erp: 'cozy_pink_bedroom_erp.jpg',
       depth: 'cozy_pink_bedroom_depth.png',
-      dMinM: 1.06,
-      dMaxM: 3.28,
-      floorY: -1.35,
-      ceilY: 1.38,
-      rx: 2.215,
-      rz: 2.39,
-      yawOffsetDeg: -90,
+      alive: 'cozy_pink_bedroom_alive.png',
+      sky: 'cozy_pink_bedroom_sky.jpg',
+      skyBand: [0.04, 0.492],
+      skyTurnsPerHour: 14,
+      dMinM: 1.15,
+      dMaxM: 5.8,
+      floorY: -1.8,
+      ceilY: 1.15,
+      rx: 2.7,
+      rz: 3.05,
+      yawOffsetDeg: 0,
       exposure: 0.98,
       fallbackTheme: 2,
       roomBox: {
-        front: 2.39,
-        back: 1.1,
-        left: 2.215,
-        right: 2.161,
-        floorY: -1.35,
-        ceilY: 1.38,
+        front: 2.52,
+        back: 2.98,
+        left: 2.65,
+        right: 2.65,
+        floorY: -1.8,
+        ceilY: 1.15,
         yawDeg: 0.0,
         polygon: [
-          [-2.215, -0.717],
-          [-1.549, -2.39],
-          [1.521, -2.39],
-          [2.161, -0.717],
-          [2.161, 0.45],
-          [1.14, 1.1],
-          [-2.215, 1.1],
+          [-2.65, 2.98],
+          [-2.65, -2.44],
+          [-1.7, -2.44],
+          [-1.7, -2.52],
+          [1.7, -2.52],
+          [1.7, -2.44],
+          [2.65, -2.44],
+          [2.65, 2.98],
         ],
       },
       roomMetrics: {
-        floorY: -1.35,
-        ceilY: 1.38,
-        roomHeightM: 2.73,
-        frontWallDistM: 2.45,
-        leftWallDistM: 2.269,
-        rightWallDistM: 2.214,
-        backWallDistM: 1.128,
-        minWallDistM: 1.114,
-        safeStageDistM: 1.62,
-        safeWalkRadiusM: 0.613,
+        floorY: -1.8,
+        ceilY: 1.15,
+        roomHeightM: 2.95,
+        frontWallDistM: 2.55,
+        leftWallDistM: 2.7,
+        rightWallDistM: 2.7,
+        backWallDistM: 3.05,
+        minWallDistM: 2.55,
+        safeStageDistM: 1.68,
+        safeWalkRadiusM: 0.72,
         isOutdoor: false,
       },
       lighting: {
-        ambientRgb: [1.2015, 0.9934, 0.8051],
-        keyRgb: [1.01, 1.0151, 0.9749],
-        keyDir: [-0.008, 0.285, -0.959],
-        colorTempK: 5184,
-        meanLumaLin: 0.4291,
-        contrast: 2.761,
-        saturation: 0.1608,
+        ambientRgb: [1.14, 1.0, 0.92],
+        keyRgb: [1.015, 1.0, 0.965],
+        keyDir: [-0.22, 0.44, -0.871],
+        colorTempK: 5250,
+        meanLumaLin: 0.44,
+        contrast: 2.95,
+        saturation: 0.17,
         daylight: true,
       },
       defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
@@ -317,59 +323,62 @@ export const DEFAULT_ROOMS_MANIFEST = Object.freeze({
       erp: 'seaside_villa_suite_erp.jpg',
       depth: 'seaside_villa_suite_depth.png',
       alive: 'seaside_villa_suite_alive.png',
+      sky: 'seaside_villa_suite_sky.jpg',
+      skyBand: [0.04, 0.492],
+      skyTurnsPerHour: 16,
       dMinM: 1.2,
       dMaxM: 5.8,
-      floorY: -1.35,
-      ceilY: 1.75,
-      rx: 3.2,
-      rz: 2.8,
-      yawOffsetDeg: -90,
+      floorY: -1.8,
+      ceilY: 1.4,
+      rx: 3.25,
+      rz: 2.85,
+      yawOffsetDeg: 0,
       exposure: 1.0,
       fallbackTheme: 3,
       roomBox: {
-        front: 4.52,
-        back: 2.78,
-        left: 3.18,
-        right: 3.18,
-        floorY: -1.35,
-        ceilY: 1.75,
+        front: 4.5,
+        back: 2.8,
+        left: 3.2,
+        right: 3.2,
+        floorY: -1.8,
+        ceilY: 1.4,
         yawDeg: 0.0,
         polygon: [
-          [-3.18, 2.78],
-          [-3.18, -2.54],
-          [-2.4, -2.54],
-          [-2.4, -2.76],
-          [-3.16, -2.76],
-          [-3.16, -4.48],
-          [3.16, -4.48],
-          [3.16, -2.76],
-          [2.4, -2.76],
-          [2.4, -2.54],
-          [3.18, -2.54],
-          [3.18, 2.78],
+          [-3.2, 2.8],
+          [-3.2, -2.58],
+          [-2.42, -2.58],
+          [-2.42, -2.74],
+          [-3.28, -2.74],
+          [-3.28, -4.5],
+          [3.28, -4.5],
+          [3.28, -2.74],
+          [2.42, -2.74],
+          [2.42, -2.58],
+          [3.2, -2.58],
+          [3.2, 2.8],
         ],
       },
       roomMetrics: {
-        floorY: -1.35,
-        ceilY: 1.75,
-        roomHeightM: 3.1,
-        frontWallDistM: 2.6,
-        leftWallDistM: 3.2,
-        rightWallDistM: 3.2,
-        backWallDistM: 2.8,
-        minWallDistM: 2.6,
-        safeStageDistM: 1.62,
-        safeWalkRadiusM: 1.45,
+        floorY: -1.8,
+        ceilY: 1.4,
+        roomHeightM: 3.2,
+        frontWallDistM: 2.65,
+        leftWallDistM: 3.25,
+        rightWallDistM: 3.25,
+        backWallDistM: 2.85,
+        minWallDistM: 2.65,
+        safeStageDistM: 1.68,
+        safeWalkRadiusM: 1.5,
         isOutdoor: false,
       },
       lighting: {
-        ambientRgb: [1.08, 1.01, 0.92],
+        ambientRgb: [1.08, 1.02, 0.94],
         keyRgb: [1.06, 1.01, 0.93],
-        keyDir: [0.24, 0.5, -0.832],
+        keyDir: [0.24, 0.48, -0.843],
         colorTempK: 5550,
-        meanLumaLin: 0.42,
-        contrast: 3.45,
-        saturation: 0.2,
+        meanLumaLin: 0.44,
+        contrast: 3.25,
+        saturation: 0.19,
         daylight: true,
       },
       defaultPlacement: { preset: 'upright', pitchDeg: 0, yawDeg: 0, rollDeg: 0, offsetX: 0, offsetY: 0, offsetZ: 0 },
@@ -2215,16 +2224,28 @@ vec3 applyRoomHdrHarmony(vec3 baseSrgb) {
   return linearToSrgb(softShoulderSdr(lin));
 }
 
-// Claude branch: living environment (shared by the analytical ERP path and the depth-shell path).
-// Water (alive R): a few-pixel shimmer of the photographed surface plus moving glints, only inside the water mask.
+// Claude branch + v2.3.47 living window scenery (shared by analytical ERP and depth-shell paths).
+// Water (alive R): multi-band rolling coastal swell + capillary shimmer + dancing sunlit water glints (<0.15ms GPU).
 vec2 aliveWaterUv(vec2 uv, float w, out float glint) {
   glint = 0.0;
   if (w <= 0.02) return uv;
   float t = uAliveTime;
-  float r1 = sin(t * 1.30 + uv.y * 1700.0 + sin(uv.x * 820.0 + t * 0.70) * 2.2);
-  float r2 = cos(t * 1.65 + uv.x * 2400.0 + uv.y * 380.0);
-  glint = w * r1 * r2;
-  return uv + w * vec2(0.00018 * r2, 0.00050 * r1);
+  float swell = sin(t * 0.85 + uv.y * 170.0 + sin(uv.x * 92.0 - t * 0.36) * 1.8);
+  float r1 = sin(t * 1.32 + uv.y * 580.0 + uv.x * 110.0 + sin(uv.x * 290.0 + t * 0.62) * 1.6);
+  float r2 = cos(t * 1.65 + uv.x * 760.0 + uv.y * 220.0 - t * 0.34);
+  float spark = max(0.0, r1 * r2);
+  spark = spark * spark * spark;
+  glint = w * (0.42 * r1 * r2 + 0.35 * swell + 1.15 * spark);
+  return uv + w * vec2(0.00022 * r2 + 0.00020 * swell, 0.00038 * r1 + 0.00030 * swell);
+}
+// Gentle outdoor foliage / palm breeze sway on Full-3D exterior vistas (alive B when rain==0 & snow==0).
+vec2 aliveBreezeUv(vec2 uv, float bw, out float sunPulse) {
+  sunPulse = 0.0;
+  if (uFull3dSkyOnly < 0.5 || uRainAmt > 0.001 || uSnowAmt > 0.001 || bw <= 0.02) return uv;
+  float t = uAliveTime;
+  float sway = sin(t * 1.15 + uv.y * 92.0 + uv.x * 135.0) * 0.65 + cos(t * 0.68 - uv.x * 62.0) * 0.35;
+  sunPulse = bw * sin(t * 0.78 + uv.x * 48.0 + uv.y * 28.0);
+  return uv + bw * vec2(0.00082 * sway, 0.00024 * sway);
 }
 // Sky (alive G): the sky plate turns slowly around the zenith and shows only inside the eroded sky mask, so ridges,
 // roofs and window frames never move. uv = ERP uv (v = 1 at the zenith).
@@ -2325,11 +2346,13 @@ void main() {
           ddy = (abs(dy1I.x) < abs(dy2I.x)) ? dy1I : dy2I;
         }
       }
-      vec3 aliveM = (uHasAlive > 0.5) ? texture(uAliveTex, vec2(u1, vErp)).rgb : vec3(0.0); // R water, G sky, B window
+      vec3 aliveM = (uHasAlive > 0.5) ? texture(uAliveTex, vec2(u1, vErp)).rgb : vec3(0.0); // R water, G sky, B window/breeze
       float aliveGlint = 0.0;
+      float breezePulse = 0.0;
       vec2 uvErp = aliveWaterUv(vec2(u1, vErp), aliveM.r, aliveGlint);
+      uvErp = aliveBreezeUv(uvErp, aliveM.b, breezePulse);
       baseSrgb = textureGrad(uPanoTex, uvErp, ddx, ddy).rgb;
-      baseSrgb *= 1.0 + 0.045 * aliveGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
+      baseSrgb *= 1.0 + 0.085 * aliveGlint * smoothstep(0.28, 0.84, dot(baseSrgb, vec3(0.333))) + 0.024 * breezePulse;
       baseSrgb = aliveSkyMix(baseSrgb, vec2(u1, vErp), aliveM.g, ddx, ddy);
       baseSrgb = aliveRainMix(baseSrgb, vec2(u1, vErp), aliveM.b);
       baseSrgb = aliveSnowMix(baseSrgb, vec2(u1, vErp), aliveM.b);
@@ -2341,7 +2364,7 @@ void main() {
       float shellGlint = 0.0;
       vec2 uvShell = aliveWaterUv(vUv, shellM.r, shellGlint);
       baseSrgb = textureGrad(uPanoTex, uvShell, shellDx, shellDy).rgb;
-      baseSrgb *= 1.0 + 0.045 * shellGlint * smoothstep(0.35, 0.85, dot(baseSrgb, vec3(0.333)));
+      baseSrgb *= 1.0 + 0.085 * shellGlint * smoothstep(0.28, 0.84, dot(baseSrgb, vec3(0.333)));
       baseSrgb = aliveSkyMix(baseSrgb, vUv, shellM.g, shellDx, shellDy);
       baseSrgb = aliveRainMix(baseSrgb, vUv, shellM.b);
       baseSrgb = aliveSnowMix(baseSrgb, vUv, shellM.b);

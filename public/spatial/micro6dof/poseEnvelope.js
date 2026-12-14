@@ -921,8 +921,8 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
   const hdrActive = Boolean(opts.hdrActive);
 
   const rm = roomMeta?.roomMetrics || {};
-  const floorY = Number.isFinite(Number(rm.floorY ?? roomMeta?.floorY)) ? Number(rm.floorY ?? roomMeta.floorY) : -1.35;
-  const ceilY = Number.isFinite(Number(rm.ceilY ?? roomMeta?.ceilY)) ? Number(rm.ceilY ?? roomMeta.ceilY) : 1.65;
+  const floorY = Number.isFinite(Number(rm.floorY ?? roomMeta?.floorY)) ? Number(rm.floorY ?? roomMeta.floorY) : -1.80;
+  const ceilY = Number.isFinite(Number(rm.ceilY ?? roomMeta?.ceilY)) ? Number(rm.ceilY ?? roomMeta.ceilY) : 1.25;
   const roomHeightM = clampNum(positiveFiniteOr(rm.roomHeightM, ceilY - floorY), 2.1, 6.0);
   const frontWallDistM = positiveFiniteOr(rm.frontWallDistM, isRealRoom ? 2.4 : 6.0);
   const leftWallM = positiveFiniteOr(rm.leftWallDistM, 2.2);
@@ -955,27 +955,30 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     ? rso.subject_height_fraction
     : (shotType === 'closeup' ? 0.72 : (shotType === 'full_body' ? 0.82 : 0.68));
 
-  // 1. Real-world physical frame height (meters) — CONSTANT regardless of user depth/distance slider!
+  // 1. Real-world 1:1 physical frame height (meters) — CONSTANT regardless of depth slider or videoBgRemoved!
+  //    Calibrated to real adult human proportions (~1.70m full-body standing height) even on legacy clips
+  //    without `real_scale_optics` so subjects never appear miniature beside 1:1 beds, tables & doorways.
   let baseFrameH;
   if (Number.isFinite(rso?.target_frame_height_m) && rso.target_frame_height_m > 0.35) {
     baseFrameH = rso.target_frame_height_m;
   } else if (framingKind === 'portrait_closeup') {
-    baseFrameH = 0.86;
+    baseFrameH = 0.90;
   } else if (framingKind === 'full_body') {
-    baseFrameH = 1.60;
+    const inferredFullH = clampNum(1.68 / Math.max(0.68, subHFrac), 1.82, 2.04);
+    baseFrameH = inferredFullH;
   } else if (framingKind === 'medium_body') {
-    baseFrameH = 1.24;
+    baseFrameH = 1.36;
   } else {
-    baseFrameH = aspect >= 1.0 ? 1.12 : 1.32;
+    baseFrameH = aspect >= 1.0 ? 1.54 : 1.76;
   }
 
-  // Respect room ceiling & wall-width envelope so a person/window NEVER dwarfs furniture
+  // Respect room ceiling & wall-width envelope while preserving full 1:1 adult standing height (~1.95-2.05m frame)
   const maxHeightForRoom = isRealRoom && !isOutdoor
-    ? clampNum(roomHeightM * 0.64, 1.35, 1.80)
-    : 1.85;
+    ? clampNum(roomHeightM * 0.76, 1.55, 2.18)
+    : 2.18;
   const maxWidthForRoom = isRealRoom && !isOutdoor
-    ? clampNum(roomSpanW * 0.56, 1.45, 2.15)
-    : 2.35;
+    ? clampNum(roomSpanW * 0.58, 1.55, 2.45)
+    : 2.55;
   let physicalHeightM = clampNum(baseFrameH, 0.68, maxHeightForRoom);
   let physicalWidthM = physicalHeightM * aspect;
   if (physicalWidthM > maxWidthForRoom) {
@@ -983,32 +986,31 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
     physicalHeightM = physicalWidthM / aspect;
   }
 
-  // 2. Smart default distance inside the room (strictly in front of indoor front wall!)
+  // 2. Smart default distance inside the room — IDENTICAL for BG-ON and BG-OFF so toggling background removal
+  //    NEVER shifts the subject forward/backward into room furniture while keeping back relief clear of front wall!
   const clipPrefDist = positiveFiniteOr(
     rso?.recommended_depth_m ?? rso?.recommended_window_dist_m,
-    positiveFiniteOr(clipMeta?.vision_window?.window_dist_m, 1.48)
+    positiveFiniteOr(clipMeta?.vision_window?.window_dist_m, 1.58)
   );
-  // Claude branch (R5): a bg-removed subject is a ~20-30 cm deep relief, not a flat window, so keep its back clear of
-  // the front wall (otherwise the wall plane hides hair/shoulders and only the nose and hands poke through).
-  const frontWallMarginM = videoBgRemoved ? 0.45 : 0.20;
+  const frontWallMarginM = 0.45;
   const indoorMaxDist = (!isOutdoor && isRealRoom)
-    ? clampNum(frontWallDistM - frontWallMarginM, videoBgRemoved ? 0.9 : 0.96, 2.25)
-    : 2.20;
+    ? clampNum(frontWallDistM - frontWallMarginM, 0.90, 2.35)
+    : 2.30;
   const targetStageDist = isRealRoom
     ? Math.min(safeStageDistM, indoorMaxDist)
     : clipPrefDist;
   // Blend clip preference with room stage depth while staying strictly inside the room
   const smartDistM = clampNum(
     isRealRoom ? Math.min(indoorMaxDist, 0.45 * clipPrefDist + 0.55 * targetStageDist) : clipPrefDist,
-    videoBgRemoved ? 0.9 : 0.92,
-    2.25
+    0.90,
+    2.35
   );
 
-  // 3. Natural shot-type & camera-pitch adaptive vertical placement inside the room (Item 14):
-  //    - `full_body`: feet stand firmly on `floorY` (+0.04m cushion), full floor cast shadow (`shadowScale = 1.0`).
-  //    - `half_body` / `closeup`: comfortable seated/standing eye-level height with camera-pitch alignment,
-  //      soft bottom fade (`bustBottomFade = true`) so cropped waists/shoulders never show a sharp cut,
-  //      and attenuated ambient floor presence (`shadowScale = 0.36 / 0.16`).
+  // 3. Unified physical vertical placement (IDENTICAL for BG-ON & BG-OFF in real rooms):
+  //    - `full_body`: feet stand firmly on `floorY` (+0.04m cushion) at true 180cm/135cm eye-height standard,
+  //      so toggling background removal NEVER teleports the subject vertically into furniture!
+  //    - `half_body` / `closeup`: comfortable eye-level height with camera-pitch alignment.
+  //    - `wide_scene` (landscape): head near adult eye level, lower frame grounded cleanly above floor.
   let baseYOffsetM = 0.0;
   const bustBottomFade = Boolean(
     videoBgRemoved && (shotType === 'closeup' || shotType === 'half_body' || (shotType !== 'full_body' && aspect >= 1.15))
@@ -1016,22 +1018,25 @@ export function computeSmartClipSceneMatch(clipMeta, roomMeta, opts = {}) {
   const shadowScale = shotType === 'full_body'
     ? 1.0
     : (shotType === 'half_body' ? 0.36 : (shotType === 'closeup' ? 0.16 : 0.45));
-  if (isRealRoom && videoBgRemoved) {
+  if (isRealRoom) {
     if (shotType === 'closeup') {
       baseYOffsetM = clampNum(-0.06 + pitchYComp, -0.18, 0.08);
     } else if (shotType === 'half_body') {
-      baseYOffsetM = clampNum(-0.10 + pitchYComp, -0.24, 0.06);
+      baseYOffsetM = clampNum(-0.08 + pitchYComp, -0.15, 0.08);
     } else if (shotType === 'full_body') {
-      const bottomNorm = Array.isArray(rso?.subject_bbox_norm) ? rso.subject_bbox_norm[3] : 0.98;
+      const bottomNorm = Array.isArray(rso?.subject_bbox_norm) ? rso.subject_bbox_norm[3] : 0.96;
       const footLocalY = (0.5 - clampNum(bottomNorm, 0.65, 1.0)) * physicalHeightM;
-      baseYOffsetM = clampNum(floorY - footLocalY + 0.04 + pitchYComp * 0.45, -0.52, -0.05);
+      const minFloorOff = Math.min(-0.52, floorY + physicalHeightM * 0.40);
+      baseYOffsetM = clampNum(floorY - footLocalY + 0.04 + pitchYComp * 0.45, minFloorOff, -0.05);
     } else {
-      baseYOffsetM = aspect >= 1.15
-        ? clampNum(-0.06 + pitchYComp, -0.18, 0.08)
-        : clampNum(floorY + physicalHeightM * 0.5 + 0.04, -0.52, -0.05);
+      if (aspect >= 1.15) {
+        const minWideOff = Math.min(-0.24, floorY + physicalHeightM * 0.50 + 0.04);
+        baseYOffsetM = clampNum(floorY + physicalHeightM * 0.72 + pitchYComp, minWideOff, -0.06);
+      } else {
+        const minFloorOff = Math.min(-0.52, floorY + physicalHeightM * 0.40);
+        baseYOffsetM = clampNum(floorY + physicalHeightM * 0.5 + 0.04, minFloorOff, -0.05);
+      }
     }
-  } else if (isRealRoom) {
-    baseYOffsetM = clampNum((aspect < 0.85 ? -0.08 : 0.0) + pitchYComp * 0.5, -0.22, 0.12);
   }
 
   // 4. Smart clip-to-scene lighting, white-balance, directional rim & cast shadow harmony (Items 2 & 14)

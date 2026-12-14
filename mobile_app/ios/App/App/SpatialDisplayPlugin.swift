@@ -1764,8 +1764,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
         let label = (call.getString("label") ?? "我的真实房间").trimmingCharacters(in: .whitespacesAndNewlines)
-        let floorY = call.getDouble("floorY") ?? -1.35
-        let ceilY = call.getDouble("ceilY") ?? 1.40
+        let floorY = call.getDouble("floorY") ?? -1.80
+        let ceilY = call.getDouble("ceilY") ?? 1.15
         let dMinM = call.getDouble("dMinM") ?? 0.95
         let dMaxM = call.getDouble("dMaxM") ?? 8.50
         let rx = call.getDouble("rx") ?? 2.35
@@ -1800,8 +1800,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             let clampedRx = min(max(rx.isFinite && rx > 0 ? rx : 2.35, 1.20), 6.00)
             let clampedRz = min(max(rz.isFinite && rz > 0 ? rz : 2.55, 1.20), 6.00)
-            let clampedFloorY = min(max(floorY.isFinite ? floorY : -1.35, -2.20), -0.65)
-            let clampedCeilY = min(max(ceilY.isFinite ? ceilY : 1.40, 0.95), 2.60)
+            let clampedFloorY = min(max(floorY.isFinite ? floorY : -1.80, -2.20), -0.65)
+            let clampedCeilY = min(max(ceilY.isFinite ? ceilY : 1.15, 0.90), 2.60)
             let roomMetricsDict: [String: Any] = [
                 "floorY": clampedFloorY,
                 "ceilY": clampedCeilY,

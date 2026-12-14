@@ -2107,7 +2107,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float viewAtt = isOpaque ? viewReliefAttenBg : viewReliefAtten;
         float absCos = clamp(u.obliqueParams.x, 0.05f, 1.0f);
         if (portalPlaneZ > 0.05f) {
-            float flatTarget = isOpaque ? max(portalPlaneZ + 0.005f, bgFlatZ) : portalPlaneZ;
+            float flatTarget = isOpaque
+                ? max(portalPlaneZ + 0.005f, bgFlatZ)
+                : ((zFgRef > 0.05f) ? zFgRef : portalPlaneZ);
             // Smooth slope-gated mid-oblique (15 deg..72 deg) + steep grazing depth-cliff guard:
             // Keeps frontal views (absCos >= 0.965) 100% sculptural while preventing internal foreground cliffs
             // (e.g., held objects over torso or jawline over collar) from tearing into horizontal streaks in 6DoF rooms!
@@ -2807,15 +2809,27 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return float4(outCol, 1.0f);
     }
 
-    // Living Environment (Water / Sky / Rain) shared helpers (Metal vErp = 0 at top row, WebGL vErp = 1 - Metal vErp)
+    // Living Environment (Water / Sky / Breeze / Rain) shared helpers (Metal vErp = 0 at top row, WebGL vErp = 1 - Metal vErp)
     inline float2 aliveWaterUvMtl(float2 uv, float w, float t, thread float& glint) {
         glint = 0.0f;
         if (w <= 0.02f) { return uv; }
         float vW = 1.0f - uv.y;
-        float r1 = sin(t * 1.30f + vW * 1700.0f + sin(uv.x * 820.0f + t * 0.70f) * 2.2f);
-        float r2 = cos(t * 1.65f + uv.x * 2400.0f + vW * 380.0f);
-        glint = w * r1 * r2;
-        return uv + w * float2(0.00018f * r2, -0.00050f * r1);
+        float swell = sin(t * 0.85f + vW * 170.0f + sin(uv.x * 92.0f - t * 0.36f) * 1.8f);
+        float r1 = sin(t * 1.32f + vW * 580.0f + uv.x * 110.0f + sin(uv.x * 290.0f + t * 0.62f) * 1.6f);
+        float r2 = cos(t * 1.65f + uv.x * 760.0f + vW * 220.0f - t * 0.34f);
+        float spark = max(0.0f, r1 * r2);
+        spark = spark * spark * spark;
+        glint = w * (0.42f * r1 * r2 + 0.35f * swell + 1.15f * spark);
+        return uv + w * float2(0.00022f * r2 + 0.00020f * swell, -(0.00038f * r1 + 0.00030f * swell));
+    }
+
+    inline float2 aliveBreezeUvMtl(float2 uv, float bw, float t, bool full3dSky, float rainAmt, float snowAmt, thread float& sunPulse) {
+        sunPulse = 0.0f;
+        if (!full3dSky || rainAmt > 0.001f || snowAmt > 0.001f || bw <= 0.02f) { return uv; }
+        float vW = 1.0f - uv.y;
+        float sway = sin(t * 1.15f + vW * 92.0f + uv.x * 135.0f) * 0.65f + cos(t * 0.68f - uv.x * 62.0f) * 0.35f;
+        sunPulse = bw * sin(t * 0.78f + uv.x * 48.0f + vW * 28.0f);
+        return uv + bw * float2(0.00082f * sway, -0.00024f * sway);
     }
 
     inline float3 aliveSkyMixMtl(
@@ -2933,9 +2947,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float2 uvBase = float2(panoU, panoV);
                 float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase, level(0.0f)).rgb : float3(0.0f);
                 float glint = 0.0f;
+                float breezePulse = 0.0f;
                 float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                uvE = aliveBreezeUvMtl(uvE, aliveM.b, u.aliveParams.y, u.aliveSnow.y > 0.5f, u.aliveExtra.z, u.aliveSnow.x, breezePulse);
                 float3 panoSrgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
-                panoSrgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(panoSrgb, float3(0.333f)));
+                panoSrgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(panoSrgb, float3(0.333f))) + 0.024f * breezePulse;
                 panoSrgb = aliveSkyMixMtl(panoSrgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, skySamp, float2(0.0f), float2(0.0f), false);
                 panoSrgb = aliveRainMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
                 panoSrgb = aliveSnowMixMtl(panoSrgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
@@ -3712,9 +3728,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float2 uvBase = float2(uErp, vErp);
                 float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase).rgb : float3(0.0f);
                 float glint = 0.0f;
+                float breezePulse = 0.0f;
                 float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
+                uvE = aliveBreezeUvMtl(uvE, aliveM.b, u.aliveParams.y, isFull3dSkyOnly, u.aliveExtra.z, u.aliveSnow.x, breezePulse);
                 srgb = clamp(panoTex.sample(panoSamp, uvE, gradient2d(ddxUv, ddyUv)).rgb, 0.0f, 1.0f);
-                srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
+                srgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(srgb, float3(0.333f))) + 0.024f * breezePulse;
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, ddxUv, ddyUv, true);
                 srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
                 srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
@@ -3726,7 +3744,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 float glint = 0.0f;
                 float2 uvE = aliveWaterUvMtl(uvBase, aliveM.r, u.aliveParams.y, glint);
                 srgb = clamp(panoTex.sample(panoSamp, uvE, level(0.0f)).rgb, 0.0f, 1.0f);
-                srgb *= 1.0f + 0.045f * glint * smoothstep(0.35f, 0.85f, dot(srgb, float3(0.333f)));
+                srgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(srgb, float3(0.333f)));
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, shellDx, shellDy, true);
                 srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
                 srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
@@ -7227,7 +7245,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 v2SmartDistM = nil
             }
             if let by = SpatialHdrMetalView.numericFloat(sm["baseYOffsetM"]), by.isFinite {
-                v2SmartBaseYOffsetM = min(max(by, -0.75), 0.35)
+                // Support 180cm standing eye height (`floorY = -1.80`, full-body baseYOffsetM down to ~ -1.05m)!
+                v2SmartBaseYOffsetM = min(max(by, -1.25), 0.35)
             } else if sm["baseYOffsetM"] != nil {
                 v2SmartBaseYOffsetM = nil
             }
@@ -8216,10 +8235,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let isUpright = abs(placementPitchDeg) <= 12.0 && abs(placementRollDeg) <= 12.0
 
         let baseYOffsetM: Float
-        if videoBgRemoved && isUpright {
-            baseYOffsetM = min(max(roomFloorY + halfH + 0.06, -0.52), -0.05)
-        } else if !videoBgRemoved {
-            baseYOffsetM = (aspect < 0.85) ? -0.08 : 0.0
+        if isUpright {
+            // Unified BG-ON & BG-OFF vertical grounding (zero vertical shift on toggle, supports 180cm floorY=-1.80!)
+            let minFloorOff = min(-0.52, roomFloorY + halfH * 0.80)
+            baseYOffsetM = min(max(roomFloorY + halfH + 0.04, minFloorOff), -0.05)
         } else {
             baseYOffsetM = 0.0
         }
@@ -8723,7 +8742,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         immersiveTheater: Bool,
         spatialMeta: [String: Any],
         isRealRoom: Bool = false,
-        roomFloorY: Float = -1.35,
+        roomFloorY: Float = -1.80,
         videoBgRemoved: Bool = false,
         placementPitchDeg: Float = 0.0,
         placementRollDeg: Float = 0.0,
@@ -8832,29 +8851,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let isUprightPlacement = abs(placementPitchDeg) <= 12.0 && abs(placementRollDeg) <= 12.0
         var effWinDistM = winDistM
         if isIndoorRoom && !effImmersive && winDistOverride == nil, let sd = smartDistM, sd.isFinite && sd > 0.65 {
-            let maxInside = (frontWallDistM != nil && frontWallDistM! > 0.85) ? (frontWallDistM! - 0.18) : sd
+            let maxInside = (frontWallDistM != nil && frontWallDistM! > 0.85) ? (frontWallDistM! - 0.45) : sd
             if effWinDistM > maxInside {
-                effWinDistM = min(max(sd, 0.80), 2.40)
+                effWinDistM = min(max(min(effWinDistM, maxInside), 0.80), 2.40)
             }
         }
         var effBaseYOffsetM = baseYOffsetM
         if isRealRoom && !effImmersive && isUprightPlacement, let sby = smartBaseYOffsetM, sby.isFinite {
-            effBaseYOffsetM = min(max(sby, -0.75), 0.35)
+            effBaseYOffsetM = min(max(sby, -1.25), 0.35)
         }
         let isBustOrCloseupFrame = (canonicalShotType == "half_body" || canonicalShotType == "closeup")
-            || (canonicalShotType == "wide_scene" && aspect >= 1.15)
-        if isRealRoom && videoBgRemoved && isUprightPlacement && isBustOrCloseupFrame && smartBaseYOffsetM == nil {
-            effBaseYOffsetM = (canonicalShotType == "closeup") ? (-0.04 + pitchYComp) : (-0.08 + pitchYComp)
+        if isRealRoom && isUprightPlacement && isBustOrCloseupFrame && smartBaseYOffsetM == nil {
+            effBaseYOffsetM = (canonicalShotType == "closeup") ? (-0.06 + pitchYComp) : (-0.08 + pitchYComp)
         }
-        if isRealRoom && videoBgRemoved && isUprightPlacement && isBustOrCloseupFrame {
-            // Cropped bust / upper-body cutout: keep natural eye-level height matching 3DGS `scene` mode.
-            effBaseYOffsetM = min(max(effBaseYOffsetM, -0.08), 0.08)
+        if isRealRoom && isUprightPlacement && isBustOrCloseupFrame {
+            // Identical eye-level bust/closeup height in BOTH BG-ON and BG-OFF (exact parity with WebGL2 & Android!)
+            let minBustY: Float = (canonicalShotType == "closeup") ? -0.18 : -0.15
+            effBaseYOffsetM = min(max(effBaseYOffsetM, minBustY), 0.08)
         }
 
         let winW: Float
         let winH: Float
         if isRealRoom && !effImmersive {
-            // Depth-invariant physical world height (meters) matched to real room architecture & furniture!
+            // Depth-invariant 1:1 adult physical world height (meters) matched to real 180cm room architecture & furniture!
             // Moving winDistM / offsetZ farther away obeys true perspective instead of inflating into giants.
             let basePhysH: Float
             if let sph = smartPhysicalHeightM, sph.isFinite && sph > 0.35 {
@@ -8862,18 +8881,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             } else if targetFrameHRaw.isFinite && targetFrameHRaw > 0.35 {
                 basePhysH = targetFrameHRaw
             } else if framingKind == "portrait_closeup" {
-                basePhysH = 0.86
+                basePhysH = 0.90
             } else if framingKind == "full_body" {
-                basePhysH = 1.60
+                basePhysH = 1.92
             } else if framingKind == "medium_body" {
-                basePhysH = 1.24
+                basePhysH = 1.36
             } else {
-                basePhysH = aspect >= 1.0 ? 1.12 : 1.32
+                basePhysH = aspect >= 1.0 ? 1.54 : 1.76
             }
-            var clampedH = min(max(basePhysH, 0.68), 1.85) * scale
+            var clampedH = min(max(basePhysH, 0.68), 2.18) * scale
             var clampedW = clampedH * aspect
-            if clampedW > 2.35 {
-                clampedW = 2.35
+            if clampedW > 2.45 {
+                clampedW = 2.45
                 clampedH = clampedW / aspect
             }
             winH = min(max(clampedH, 0.32), 2.40)
@@ -9295,14 +9314,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let winFeatherM = floatParam(v2SpatialMeta, "winFeatherM", min(max(minHalf * 2.0 * featherRatio, 0.020), 0.074))
         let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(v2SpatialMeta, "daylightMode", envSpec.defaultDaylight)
 
-        // Exact LDI3 rigid portal pivot transform matching visionWindowRenderer.js (_buildNativeHdrFrameState)
-        // so placementPose (pitch/yaw/roll/offset) transforms BOTH window portal AND 3D LDI3 room coherently.
-        let zNearRaw = posFloat(boxDict, "z_near_m", zFgRef * 0.88)
-        let zNearPortal = min(zFgRef, max(0.15, zNearRaw))
-        let zWinMeta = posFloat(winDict, "z_win_m", zFgRef)
-        let zPortalVal: Float = videoBgRemovedEarly
-            ? max(0.15, zFgRef)
-            : max(0.15, min(max(zNearPortal * 0.92, zNearPortal - 0.10), max(zFgRef * 0.84, zFgRef - 0.17), zWinMeta))
+        // Unified world-coordinate anchor across BOTH BG-ON and BG-OFF:
+        // Anchor LDI3 subject plane `z = zFgRef` at `Z_local = 0` (`winCenterW`) in both modes so
+        // toggling background removal NEVER shifts the subject forward/backward or alters scale!
+        let zPortalVal: Float = videoBgRemovedEarly ? max(0.15, zFgRef) : max(0.15, zFgRef)
         let cropX0 = floatParam(winDict, "crop_x0", 0.0)
         let cropY0 = floatParam(winDict, "crop_y0", 0.0)
         let cropX1Raw = floatParam(winDict, "crop_x1", srcW)
@@ -9350,10 +9365,41 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let sinThetaObl = sqrtf(max(0.0, 1.0 - absCosTheta * absCosTheta))
         let tanThetaObl = sinThetaObl / max(absCosTheta, 0.15)
         let tanBoundedInternal = min(max(0.28 / max(tanThetaObl, 0.28), 0.14), 1.0)
-        let internalReliefAtten = min(
+        // Close-up & lateral-scan anti-magnification / anti-stretch relief stabilization (exact parity with WebGL2):
+        // Prevents extreme 3-5x local bulging & rubbery stretching when stepping close or scanning across the subject!
+        let depthModeStr = (v2SpatialMeta["depth_mode"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let physicalDepthVal = (depthModeStr == "metric_v1" || depthModeStr == "metric_v2")
+        let dzToSubject = max(0.10, simd_dot(eyeToWinVec, winNormalW))
+        let localHxWin = simd_dot(eyeToWinVec, winRightW)
+        let localHyWin = simd_dot(eyeToWinVec, winUpW)
+        let macroStartDz = max(0.62, winDistM * 0.80)
+        let macroEndDz = max(0.32, winDistM * 0.38)
+        let macroFracRaw = min(max((macroStartDz - dzToSubject) / max(0.22, macroStartDz - macroEndDz), 0.0), 1.0)
+        let macroCloseVal = macroFracRaw * macroFracRaw * (3.0 - 2.0 * macroFracRaw)
+        let closeT = min(max((dzToSubject - 0.22) / 0.63, 0.0), 1.0)
+        let closeSmooth = closeT * closeT * (3.0 - 2.0 * closeT)
+        let basePerspRatio: Float = physicalDepthVal ? 0.21 : 0.165
+        let effPerspRatio: Float = 0.115 + (basePerspRatio - 0.115) * closeSmooth
+        let zScaleW = max(0.25, scaleSz)
+        let perspectiveSafeL1 = max(0.014, (dzToSubject * effPerspRatio) / zScaleW)
+        let latScanTan = hypotf(localHxWin, localHyWin) / max(0.22, dzToSubject)
+        let closeProxW = 1.0 - closeSmooth
+        let closeLatDamp: Float = 1.0 - closeProxW * min(max((latScanTan - 0.18) * 0.65, 0.0), 0.55)
+        let baseInternalAtten = min(
             SpatialHdrMetalView.cubicSmoothstep01(edge0: 0.20, edge1: 0.70, x: absCosTheta),
             tanBoundedInternal
         )
+        let internalReliefAtten = baseInternalAtten * (physicalDepthVal ? (1.0 - 0.32 * macroCloseVal) : (1.0 - 0.65 * macroCloseVal)) * closeLatDamp
+        let l1MaxDeltaZVal: Float = (physicalDepthVal
+            ? min(zFgRef * (0.215 - 0.065 * macroCloseVal), perspectiveSafeL1)
+            : min(zFgRef * (0.140 - 0.085 * macroCloseVal), perspectiveSafeL1)) * closeLatDamp
+        let l0MaxDeltaZVal: Float = physicalDepthVal
+            ? (zFgRef * (0.85 + 2.65 * max(0.55, baseInternalAtten)) * (1.0 - 0.18 * macroCloseVal))
+            : (zFgRef * (0.30 + 0.34 * baseInternalAtten) * (1.0 - 0.72 * macroCloseVal))
+        let isoRatioVal = scaleS / max(0.15, scaleSz)
+        let fgReliefIsoVal = min(1.42, max(1.0, isoRatioVal))
+        let cliffGuardMinVal: Float = physicalDepthVal ? 0.52 : 0.22
+        let bgFlatZVal: Float = zFgRef + l1MaxDeltaZVal + 0.048
         let jambsActive = (!videoBgRemovedEff) && usePortalStencil && (showBoxFrameEff || v2ShowFrustumWalls) && (absCosTheta < 0.94)
 
         var out: [String: Any] = [
@@ -9391,6 +9437,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "portalPlaneZ": NSNumber(value: zFgRef),
             "depthAnchorZ": NSNumber(value: zFgRef),
             "depthRelief": NSNumber(value: v2ReliefScale),
+            "l1MaxDeltaZ": NSNumber(value: l1MaxDeltaZVal),
+            "l0MaxDeltaZ": NSNumber(value: l0MaxDeltaZVal),
+            "fgReliefIso": NSNumber(value: fgReliefIsoVal),
+            "cliffGuardMin": NSNumber(value: cliffGuardMinVal),
+            "physicalDepth": physicalDepthVal,
+            "bgFlatZ": NSNumber(value: bgFlatZVal),
             "absCosTheta": NSNumber(value: absCosTheta),
             "viewReliefAtten": NSNumber(value: viewReliefAtten),
             "viewReliefAttenBg": NSNumber(value: viewReliefAttenBg),
@@ -9551,7 +9603,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             effScale = min((sceneWinH * heightFill) / rawH, wScaleLim) * bScale
             if isUprightScene3d && !isBustOrCloseup3d {
                 let subHalfH = 0.5 * rawH * effScale
-                baseAnchorY = min(max(effectiveRoomFloorY + subHalfH + 0.06, -0.52), -0.05)
+                let minFloorOff3d = min(-0.52, effectiveRoomFloorY + subHalfH * 0.80)
+                baseAnchorY = min(max(effectiveRoomFloorY + subHalfH + 0.06, minFloorOff3d), -0.05)
             } else if isUprightScene3d {
                 // Close-up bust / upper-body / landscape subject in a real 6DoF room: keep natural eye-level height
                 // matching videoBgRemoved so the subject sits cleanly above foreground benches/beds without clipping!
@@ -10128,7 +10181,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     winCenterAndBounce: roomWinCenterAndBounce,
                     aliveParams: aliveState.aliveParams,
                     aliveExtra: aliveState.aliveExtra,
-                    aliveSnow: aliveState.aliveSnow
+                    aliveSnow: SIMD4<Float>(aliveState.aliveSnow.x, isFull3dArchRoom ? 1.0 : 0.0, 0.0, 0.0)
                 )
                 enc.setRenderPipelineState(rPipe)
                 enc.setDepthStencilState(dsRead)
@@ -10229,12 +10282,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             let portalParams = SIMD4<Float>(winHalfW, winHalfH, winCornerR, winFeatherM)
 
-            // 2.8. Apple Vision Spatial Portal Depth-Clear (1:1 parity with WebGL2 Pass B+C & `!bgRemoved` clear!):
-            // In framed/immersive video mode (`!videoBgRemoved`), reset depth to 1.0 inside the portal aperture
-            // (when `usePortalStencilEff`) or across the full frame (when glass is dissolved / passed through)
-            // without touching RGB color, so 3D room shell walls/floors/furniture never chop across deep L0/L1 video!
-            // Strictly skipped in `videoBgRemoved` mode so 3D cutout subjects depth-test against room walls & furniture.
-            if !videoBgRemoved && use3dRoomShell,
+            // 2.8. Apple Vision Spatial Portal & Person-Priority Depth-Clear (1:1 parity with WebGL2):
+            // - In framed mode (`usePortalStencilEff == true`), resets depth to 1.0 strictly inside the portal aperture.
+            // - In immersive OR `videoBgRemoved` mode (`usePortalStencilEff == false`), resets depth to 1.0 across
+            //   the viewport WITHOUT touching room/furniture/shadow RGB color, so the person layer ALWAYS displays
+            //   cleanly on top of inevitably overlapping room furniture while preserving 100% of L1 self-occlusion!
+            if (use3dRoomShell || isFull3dArchRoom),
                let pdcPipe = activePortalDepthClearPipe,
                let dsAlwaysW = depthStateAlwaysWrite {
                 var pdcu = RoomBackdropUniforms(
@@ -12295,14 +12348,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             func encodeSplatEye(viewMat: simd_float4x4, projMat: simd_float4x4, ox: Int, w: Int, h: Int) {
                 enc1.setViewport(MTLViewport(originX: Double(ox), originY: 0, width: Double(w), height: Double(h), znear: 0, zfar: 1))
                 enc1.setScissorRect(MTLScissorRect(x: ox, y: 0, width: w, height: h))
-                if use3dRoomShell && !activeRoomMeshes.isEmpty, let mdPipe = roomMeshDepthPipeline {
-                    encodeRoomMeshesDepthOnly(
-                        enc: enc1,
-                        depthPipe: mdPipe,
-                        dsWrite: dsWrite,
-                        vp: projMat * viewMat
-                    )
-                }
+                // Person-priority rendering in 3DGS `scene` mode: skip room-furniture depth prepass so the
+                // 3DGS subject always displays cleanly in front of inevitably overlapping room furniture!
                 enc1.setRenderPipelineState(sPipe)
                 enc1.setDepthStencilState(dsRead)
                 enc1.setCullMode(.none)
@@ -13571,11 +13618,11 @@ private enum SpzCodec {
                     envKind: 4,
                     panoName: "cozy_pink_bedroom_erp.jpg",
                     depthName: "cozy_pink_bedroom_depth.png",
-                    dMinM: 1.15,
-                    dMaxM: 28.0,
-                    uCenterOffset: 0.50,
-                    exposure: 1.0,
-                    defaultFloorY: -1.35,
+                    dMinM: 1.05,
+                    dMaxM: 32.0,
+                    uCenterOffset: 0.75,
+                    exposure: 0.98,
+                    defaultFloorY: -1.80,
                     defaultDaylight: 1.0
                 )
             case "seaside_villa_suite":
@@ -13584,11 +13631,11 @@ private enum SpzCodec {
                     envKind: 5,
                     panoName: "seaside_villa_suite_erp.jpg",
                     depthName: "seaside_villa_suite_depth.png",
-                    dMinM: 1.15,
-                    dMaxM: 48.0,
-                    uCenterOffset: 0.50,
+                    dMinM: 1.20,
+                    dMaxM: 32.0,
+                    uCenterOffset: 0.75,
                     exposure: 1.0,
-                    defaultFloorY: -1.35,
+                    defaultFloorY: -1.80,
                     defaultDaylight: 1.0
                 )
             case "sky_lounge":
@@ -14551,155 +14598,107 @@ private enum SpzCodec {
         return [
             "cozy_pink_bedroom": RoomManifestEntry(
                 id: "cozy_pink_bedroom",
-                version: "",
+                version: "20261214-v2347",
                 erpFile: "cozy_pink_bedroom_erp.jpg",
                 depthFile: "cozy_pink_bedroom_depth.png",
-                dMinM: 1.06,
-                dMaxM: 3.28,
-                floorY: -1.35,
-                uCenterOffset: 0.50,
-                exposure: 1.0,
+                dMinM: 1.15,
+                dMaxM: 5.8,
+                floorY: -1.80,
+                uCenterOffset: 0.75,
+                exposure: 0.98,
                 props: [],
                 meshes: [
-                    RoomMeshSpec(
-                        id: "pink_single_daybed",
-                        mesh: "meshes/pink_single_daybed.sm3d",
-                        texture: "meshes/pink_single_daybed_albedo.jpg",
-                        normal: "meshes/pink_single_daybed_normal.jpg",
-                        orm: "meshes/pink_single_daybed_orm.jpg",
-                        pos: SIMD3<Float>(1.18, -1.35, -0.36),
-                        yawDeg: -8.0,
-                        scale: 1.00,
-                        shadowRadiusM: 0.86
-                    ),
-                    RoomMeshSpec(
-                        id: "oak_nightstand_lamp",
-                        mesh: "meshes/oak_nightstand_lamp.sm3d",
-                        texture: "meshes/oak_nightstand_lamp_albedo.jpg",
-                        normal: "meshes/oak_nightstand_lamp_normal.jpg",
-                        orm: "meshes/oak_nightstand_lamp_orm.jpg",
-                        pos: SIMD3<Float>(0.96, -1.35, -1.88),
-                        yawDeg: -28.0,
-                        scale: 0.90,
-                        shadowRadiusM: 0.30
-                    ),
-                    RoomMeshSpec(
-                        id: "blush_armchair",
-                        mesh: "meshes/blush_armchair.sm3d",
-                        texture: "meshes/blush_armchair_albedo.jpg",
-                        normal: "meshes/blush_armchair_normal.jpg",
-                        orm: "meshes/blush_armchair_orm.jpg",
-                        pos: SIMD3<Float>(-1.32, -1.35, -0.48),
-                        yawDeg: 55.0,
-                        scale: 0.98,
-                        shadowRadiusM: 0.42
-                    ),
-                    RoomMeshSpec(
-                        id: "fiddle_plant_basket",
-                        mesh: "meshes/fiddle_plant_basket.sm3d",
-                        texture: "meshes/fiddle_plant_basket_albedo.jpg",
-                        normal: "meshes/fiddle_plant_basket_normal.jpg",
-                        orm: "meshes/fiddle_plant_basket_orm.jpg",
-                        pos: SIMD3<Float>(-1.02, -1.35, -1.78),
-                        yawDeg: 32.0,
-                        scale: 0.92,
-                        shadowRadiusM: 0.32
-                    )
+                    RoomMeshSpec(id: "pink3d_floor_rug", mesh: "meshes/pink3d_floor_rug.sm3d", texture: "meshes/pink3d_floor_rug_albedo.jpg", normal: "meshes/pink3d_floor_rug_normal.jpg", orm: "meshes/pink3d_floor_rug_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_walls_ceil", mesh: "meshes/pink3d_walls_ceil.sm3d", texture: "meshes/pink3d_walls_ceil_albedo.jpg", normal: "meshes/pink3d_walls_ceil_normal.jpg", orm: "meshes/pink3d_walls_ceil_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_trim_window", mesh: "meshes/pink3d_trim_window.sm3d", texture: "meshes/pink3d_trim_window_albedo.jpg", normal: "meshes/pink3d_trim_window_normal.jpg", orm: "meshes/pink3d_trim_window_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink_master_bed", mesh: "meshes/pink_master_bed.sm3d", texture: "meshes/pink_master_bed_albedo.jpg", normal: "meshes/pink_master_bed_normal.jpg", orm: "meshes/pink_master_bed_orm.jpg", pos: SIMD3<Float>(0.05, -1.80, 1.90), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_foot_ottoman", mesh: "meshes/pink3d_foot_ottoman.sm3d", texture: "meshes/pink3d_foot_ottoman_albedo.jpg", normal: "meshes/pink3d_foot_ottoman_normal.jpg", orm: "meshes/pink3d_foot_ottoman_orm.jpg", pos: SIMD3<Float>(0.05, -1.80, 0.62), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_nightstand_l", mesh: "meshes/pink3d_nightstand.sm3d", texture: "meshes/pink3d_nightstand_albedo.jpg", normal: "meshes/pink3d_nightstand_normal.jpg", orm: "meshes/pink3d_nightstand_orm.jpg", pos: SIMD3<Float>(-1.36, -1.80, 2.70), yawDeg: 180.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_nightstand_r", mesh: "meshes/pink3d_nightstand.sm3d", texture: "meshes/pink3d_nightstand_albedo.jpg", normal: "meshes/pink3d_nightstand_normal.jpg", orm: "meshes/pink3d_nightstand_orm.jpg", pos: SIMD3<Float>(1.46, -1.80, 2.70), yawDeg: 180.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_vanity_console", mesh: "meshes/pink3d_vanity_console.sm3d", texture: "meshes/pink3d_vanity_console_albedo.jpg", normal: "meshes/pink3d_vanity_console_normal.jpg", orm: "meshes/pink3d_vanity_console_orm.jpg", pos: SIMD3<Float>(-2.32, -1.80, -0.58), yawDeg: 90.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_vanity_mirror", mesh: "meshes/pink3d_vanity_mirror.sm3d", texture: "meshes/pink3d_vanity_mirror_albedo.jpg", normal: "meshes/pink3d_vanity_mirror_normal.jpg", orm: "meshes/pink3d_vanity_mirror_orm.jpg", pos: SIMD3<Float>(-2.64, -1.80, -0.58), yawDeg: 90.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_armchair", mesh: "meshes/pink3d_armchair.sm3d", texture: "meshes/pink3d_armchair_albedo.jpg", normal: "meshes/pink3d_armchair_normal.jpg", orm: "meshes/pink3d_armchair_orm.jpg", pos: SIMD3<Float>(1.98, -1.80, -1.12), yawDeg: -132.0, scale: 0.88, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_side_table", mesh: "meshes/pink3d_side_table.sm3d", texture: "meshes/pink3d_side_table_albedo.jpg", normal: "meshes/pink3d_side_table_normal.jpg", orm: "meshes/pink3d_side_table_orm.jpg", pos: SIMD3<Float>(1.02, -1.80, -1.86), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_decor_props", mesh: "meshes/pink3d_decor_props.sm3d", texture: "meshes/pink3d_decor_props_albedo.jpg", normal: "meshes/pink3d_decor_props_normal.jpg", orm: "meshes/pink3d_decor_props_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "pink3d_plants", mesh: "meshes/pink3d_plants.sm3d", texture: "meshes/pink3d_plants_albedo.jpg", normal: "meshes/pink3d_plants_normal.jpg", orm: "meshes/pink3d_plants_orm.jpg", pos: SIMD3<Float>(-1.98, -1.80, -1.94), yawDeg: 35.0, scale: 1.02, shadowRadiusM: 0.0, bakedGi: true)
                 ],
-                ceilY: 1.38,
-                safeWalkRadiusM: 0.613,
-                frontWallDistM: 2.382,
+                ceilY: 1.15,
+                safeWalkRadiusM: 0.72,
+                frontWallDistM: 2.55,
                 isOutdoor: false,
-                ambientRgb: SIMD3<Float>(1.2015, 0.9934, 0.8051),
+                ambientRgb: SIMD3<Float>(1.14, 1.00, 0.92),
                 roomBox: RoomBoxSpec(
-                    front: 2.39, back: 1.10, left: 2.215, right: 2.161, floorY: -1.35, ceilY: 1.38, yawDeg: 0.0,
+                    front: 2.52, back: 2.98, left: 2.65, right: 2.65, floorY: -1.80, ceilY: 1.15, yawDeg: 0.0,
                     polygon: [
-                        SIMD2<Float>(-2.215, -0.717),
-                        SIMD2<Float>(-1.549, -2.39),
-                        SIMD2<Float>(1.521, -2.39),
-                        SIMD2<Float>(2.161, -0.717),
-                        SIMD2<Float>(2.161, 0.45),
-                        SIMD2<Float>(1.14, 1.10),
-                        SIMD2<Float>(-2.215, 1.10)
+                        SIMD2<Float>(-2.65, 2.98),
+                        SIMD2<Float>(-2.65, -2.44),
+                        SIMD2<Float>(-1.70, -2.44),
+                        SIMD2<Float>(-1.70, -2.52),
+                        SIMD2<Float>(1.70, -2.52),
+                        SIMD2<Float>(1.70, -2.44),
+                        SIMD2<Float>(2.65, -2.44),
+                        SIMD2<Float>(2.65, 2.98)
                     ]
-                )
+                ),
+                aliveFile: "cozy_pink_bedroom_alive.png",
+                skyFile: "cozy_pink_bedroom_sky.jpg",
+                skyBand: SIMD2<Float>(0.04, 0.492),
+                skyTurnsPerHour: 14.0,
+                full3dArch: true
             ),
             "seaside_villa_suite": RoomManifestEntry(
                 id: "seaside_villa_suite",
-                version: "",
+                version: "20261214-v2347",
                 erpFile: "seaside_villa_suite_erp.jpg",
                 depthFile: "seaside_villa_suite_depth.png",
-                dMinM: 1.23,
-                dMaxM: 4.93,
-                floorY: -1.35,
-                uCenterOffset: 0.50,
+                dMinM: 1.20,
+                dMaxM: 5.8,
+                floorY: -1.80,
+                uCenterOffset: 0.75,
                 exposure: 1.0,
                 props: [],
                 meshes: [
-                    RoomMeshSpec(
-                        id: "villa_white_bed",
-                        mesh: "meshes/villa_white_bed.sm3d",
-                        texture: "meshes/villa_white_bed_albedo.jpg",
-                        normal: "meshes/villa_white_bed_normal.jpg",
-                        orm: "meshes/villa_white_bed_orm.jpg",
-                        pos: SIMD3<Float>(-2.653, -1.35, 0.447),
-                        yawDeg: 86.0,
-                        scale: 0.78,
-                        shadowRadiusM: 1.18
-                    ),
-                    RoomMeshSpec(
-                        id: "rattan_lounge_chair",
-                        mesh: "meshes/rattan_lounge_chair.sm3d",
-                        texture: "meshes/rattan_lounge_chair_albedo.jpg",
-                        normal: "meshes/rattan_lounge_chair_normal.jpg",
-                        orm: "meshes/rattan_lounge_chair_orm.jpg",
-                        pos: SIMD3<Float>(-1.30, -1.35, 0.12),
-                        yawDeg: 78.0,
-                        scale: 0.62,
-                        shadowRadiusM: 0.49
-                    ),
-                    RoomMeshSpec(
-                        id: "palm_planter_lantern",
-                        mesh: "meshes/palm_planter_lantern.sm3d",
-                        texture: "meshes/palm_planter_lantern_albedo.jpg",
-                        normal: "meshes/palm_planter_lantern_normal.jpg",
-                        orm: "meshes/palm_planter_lantern_orm.jpg",
-                        pos: SIMD3<Float>(0.77, -1.35, -0.507),
-                        yawDeg: -45.0,
-                        scale: 0.62,
-                        shadowRadiusM: 0.36
-                    ),
-                    RoomMeshSpec(
-                        id: "teak_coffee_table",
-                        mesh: "meshes/teak_coffee_table.sm3d",
-                        texture: "meshes/teak_coffee_table_albedo.jpg",
-                        normal: "meshes/teak_coffee_table_normal.jpg",
-                        orm: "meshes/teak_coffee_table_orm.jpg",
-                        pos: SIMD3<Float>(-0.64, -1.35, -0.74),
-                        yawDeg: 22.0,
-                        scale: 0.54,
-                        shadowRadiusM: 0.39
-                    )
+                    RoomMeshSpec(id: "villa3d_floor_deck", mesh: "meshes/villa3d_floor_deck.sm3d", texture: "meshes/villa3d_floor_deck_albedo.jpg", normal: "meshes/villa3d_floor_deck_normal.jpg", orm: "meshes/villa3d_floor_deck_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_walls_ceil", mesh: "meshes/villa3d_walls_ceil.sm3d", texture: "meshes/villa3d_walls_ceil_albedo.jpg", normal: "meshes/villa3d_walls_ceil_normal.jpg", orm: "meshes/villa3d_walls_ceil_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_trim_balcony", mesh: "meshes/villa3d_trim_balcony.sm3d", texture: "meshes/villa3d_trim_balcony_albedo.jpg", normal: "meshes/villa3d_trim_balcony_normal.jpg", orm: "meshes/villa3d_trim_balcony_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa_white_bed", mesh: "meshes/villa_white_bed.sm3d", texture: "meshes/villa_white_bed_albedo.jpg", normal: "meshes/villa_white_bed_normal.jpg", orm: "meshes/villa_white_bed_orm.jpg", pos: SIMD3<Float>(-0.70, -1.80, 1.68), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "teak_coffee_table", mesh: "meshes/teak_coffee_table.sm3d", texture: "meshes/teak_coffee_table_albedo.jpg", normal: "meshes/teak_coffee_table_normal.jpg", orm: "meshes/teak_coffee_table_orm.jpg", pos: SIMD3<Float>(1.46, -1.80, -0.30), yawDeg: 90.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_cabinet", mesh: "meshes/villa3d_cabinet.sm3d", texture: "meshes/villa3d_cabinet_albedo.jpg", normal: "meshes/villa3d_cabinet_normal.jpg", orm: "meshes/villa3d_cabinet_orm.jpg", pos: SIMD3<Float>(-2.90, -1.80, -0.42), yawDeg: 90.0, scale: 0.84, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_nightstand_l", mesh: "meshes/villa3d_nightstand.sm3d", texture: "meshes/villa3d_nightstand_albedo.jpg", normal: "meshes/villa3d_nightstand_normal.jpg", orm: "meshes/villa3d_nightstand_orm.jpg", pos: SIMD3<Float>(-2.14, -1.80, 2.40), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_nightstand_r", mesh: "meshes/villa3d_nightstand.sm3d", texture: "meshes/villa3d_nightstand_albedo.jpg", normal: "meshes/villa3d_nightstand_normal.jpg", orm: "meshes/villa3d_nightstand_orm.jpg", pos: SIMD3<Float>(0.74, -1.80, 2.40), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_armchair_1", mesh: "meshes/villa3d_armchair.sm3d", texture: "meshes/villa3d_armchair_albedo.jpg", normal: "meshes/villa3d_armchair_normal.jpg", orm: "meshes/villa3d_armchair_orm.jpg", pos: SIMD3<Float>(2.50, -1.80, 0.48), yawDeg: -58.0, scale: 0.88, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_armchair_2", mesh: "meshes/villa3d_armchair.sm3d", texture: "meshes/villa3d_armchair_albedo.jpg", normal: "meshes/villa3d_armchair_normal.jpg", orm: "meshes/villa3d_armchair_orm.jpg", pos: SIMD3<Float>(2.50, -1.80, -0.96), yawDeg: -125.0, scale: 0.88, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_decor_props", mesh: "meshes/villa3d_decor_props.sm3d", texture: "meshes/villa3d_decor_props_albedo.jpg", normal: "meshes/villa3d_decor_props_normal.jpg", orm: "meshes/villa3d_decor_props_orm.jpg", pos: SIMD3<Float>(0.0, -1.80, 0.0), yawDeg: 0.0, scale: 1.0, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_plant_terrace", mesh: "meshes/villa3d_plant_terrace.sm3d", texture: "meshes/villa3d_plant_terrace_albedo.jpg", normal: "meshes/villa3d_plant_terrace_normal.jpg", orm: "meshes/villa3d_plant_terrace_orm.jpg", pos: SIMD3<Float>(2.36, -1.80, -3.76), yawDeg: -35.0, scale: 1.22, shadowRadiusM: 0.0, bakedGi: true),
+                    RoomMeshSpec(id: "villa3d_plant_interior", mesh: "meshes/villa3d_plant_interior.sm3d", texture: "meshes/villa3d_plant_interior_albedo.jpg", normal: "meshes/villa3d_plant_interior_normal.jpg", orm: "meshes/villa3d_plant_interior_orm.jpg", pos: SIMD3<Float>(2.44, -1.80, -2.02), yawDeg: 42.0, scale: 0.88, shadowRadiusM: 0.0, bakedGi: true)
                 ],
-                ceilY: 1.817,
-                safeWalkRadiusM: 0.713,
-                frontWallDistM: 1.312,
+                ceilY: 1.40,
+                safeWalkRadiusM: 1.50,
+                frontWallDistM: 2.65,
                 isOutdoor: false,
-                ambientRgb: SIMD3<Float>(1.1728, 1.0050, 0.8222),
+                ambientRgb: SIMD3<Float>(1.08, 1.02, 0.94),
                 roomBox: RoomBoxSpec(
-                    front: 1.28, back: 1.97, left: 3.93, right: 2.319, floorY: -1.35, ceilY: 1.817, yawDeg: 0.0,
+                    front: 4.50, back: 2.80, left: 3.20, right: 3.20, floorY: -1.80, ceilY: 1.40, yawDeg: 0.0,
                     polygon: [
-                        SIMD2<Float>(-3.93, -0.762),
-                        SIMD2<Float>(-1.635, -0.762),
-                        SIMD2<Float>(-1.635, -1.28),
-                        SIMD2<Float>(2.319, -1.28),
-                        SIMD2<Float>(2.319, 0.767),
-                        SIMD2<Float>(1.314, 0.767),
-                        SIMD2<Float>(1.314, 1.97),
-                        SIMD2<Float>(-3.93, 1.97)
+                        SIMD2<Float>(-3.20, 2.80),
+                        SIMD2<Float>(-3.20, -2.58),
+                        SIMD2<Float>(-2.42, -2.58),
+                        SIMD2<Float>(-2.42, -2.74),
+                        SIMD2<Float>(-3.28, -2.74),
+                        SIMD2<Float>(-3.28, -4.50),
+                        SIMD2<Float>(3.28, -4.50),
+                        SIMD2<Float>(3.28, -2.74),
+                        SIMD2<Float>(2.42, -2.74),
+                        SIMD2<Float>(2.42, -2.58),
+                        SIMD2<Float>(3.20, -2.58),
+                        SIMD2<Float>(3.20, 2.80)
                     ]
                 ),
-                aliveFile: "seaside_villa_suite_alive.png"
+                aliveFile: "seaside_villa_suite_alive.png",
+                skyFile: "seaside_villa_suite_sky.jpg",
+                skyBand: SIMD2<Float>(0.04, 0.492),
+                skyTurnsPerHour: 16.0,
+                full3dArch: true
             ),
             "alpine_terrace": RoomManifestEntry(
                 id: "alpine_terrace",
@@ -14898,7 +14897,7 @@ private enum SpzCodec {
             let defaultDepth: String? = isCustomRoom ? nil : norm.depthName
             let defaultDMin: Float = isCustomRoom ? 1.15 : norm.dMinM
             let defaultDMax: Float = isCustomRoom ? 36.0 : norm.dMaxM
-            let defaultFloorY: Float = isCustomRoom ? -1.35 : norm.defaultFloorY
+            let defaultFloorY: Float = isCustomRoom ? -1.80 : norm.defaultFloorY
             let defaultUOffset: Float = isCustomRoom ? 0.50 : norm.uCenterOffset
             let defaultExposure: Float = isCustomRoom ? 1.0 : norm.exposure
 

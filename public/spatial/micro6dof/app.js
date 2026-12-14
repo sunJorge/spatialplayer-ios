@@ -1635,7 +1635,7 @@ async function renderScannedRoomsListUi() {
     title.textContent = item.label;
     const sub = document.createElement('div');
     sub.className = 'room-scan-item-sub';
-    sub.textContent = `地面 ${Number(item.floorY || -1.35).toFixed(2)}m · 覆盖 ${item.coveredSectors || 12}/12 · 🔒本机沙盒`;
+    sub.textContent = `地面 ${Number(item.floorY || -1.80).toFixed(2)}m · 覆盖 ${item.coveredSectors || 12}/12 · 🔒本机沙盒`;
     info.append(title, sub);
 
     const actions = document.createElement('div');
@@ -1709,7 +1709,7 @@ document.getElementById('btn-vts-room-scan')?.addEventListener('click', () => {
 });
 document.getElementById('btn-room-scan-close')?.addEventListener('click', () => toggleRoomScanModal(false));
 roomScanEyeHeightEl?.addEventListener('input', () => {
-  const v = Number(roomScanEyeHeightEl.value) || 1.35;
+  const v = Number(roomScanEyeHeightEl.value) || 1.80;
   if (roomScanEyeHeightValEl) roomScanEyeHeightValEl.textContent = `${v.toFixed(2)} m`;
 });
 btnRoomScanStart?.addEventListener('click', async () => {
@@ -1742,7 +1742,7 @@ btnRoomScanCancel?.addEventListener('click', async () => {
 });
 btnRoomScanFinish?.addEventListener('click', async () => {
   const label = (roomScanNameInputEl?.value || '我的真实房间').trim() || '我的真实房间';
-  const eyeHeightM = Number(roomScanEyeHeightEl?.value) || 1.35;
+  const eyeHeightM = Number(roomScanEyeHeightEl?.value) || 1.80;
   if (roomScanStatusEl) roomScanStatusEl.textContent = '正在球面拼接全景、修补天顶/天底、生成轻量深度与环境光照并写入本机沙盒…';
   try {
     const res = await roomScanner.finishAndSaveScan({ label, eyeHeightM, activate: true });
@@ -3828,9 +3828,9 @@ function buildNativeV2ViewConfigPayload() {
   const nativeEffImmersive = Boolean(state.immersiveTheater && !state.videoBgRemoved);
   if (isIndoorArchRoom && !userCustomDist && !nativeEffImmersive && Number.isFinite(smartMatch?.smartDistM)) {
     const frontWallM = Number(roomMeta?.roomMetrics?.frontWallDistM);
-    const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.18) : smartMatch.smartDistM;
-    if (effWindowDistM > maxInsideM || (state.videoBgRemoved && effWindowDistM > smartMatch.smartDistM)) {
-      effWindowDistM = smartMatch.smartDistM;
+    const maxInsideM = Number.isFinite(frontWallM) && frontWallM > 0.85 ? (frontWallM - 0.45) : smartMatch.smartDistM;
+    if (effWindowDistM > maxInsideM) {
+      effWindowDistM = Math.min(effWindowDistM, maxInsideM);
     }
   }
   state._lastNativeWindowDistM = effWindowDistM;
@@ -5813,7 +5813,7 @@ function alignManualCameraToPlacement() {
   // at ANY horizontal yaw (e.g., pitch=-90°, yaw=+90°) with zero sideways twist!
   const steepHoriz = Math.abs(ny) > 0.72;
   const pullSign = steepHoriz ? -Math.sign(ny) : 0.0;
-  const pullAmt = steepHoriz ? 0.24 : 0.0;
+  const pullAmt = steepHoriz ? 0.18 : 0.0;
   const pullX = pullSign * ux * pullAmt;
   const pullZ = pullSign * uz * pullAmt;
   const aw = clampHeadPosToRoomAirWall([cx + nx * dist + pullX, cy + ny * dist, cz + nz * dist + pullZ], state.envId);
@@ -8115,6 +8115,28 @@ window.__MICRO6DOF_TEST__ = {
   },
 };
 
+function computeLiveDistToSubjectM() {
+  if (!state.nativePlayerV2Active) {
+    const diag = renderer?.getLastStereoState?.()?.portalDiagnostics;
+    if (Number.isFinite(diag?.dPhysToSubjectM) && diag.dPhysToSubjectM > 0.01) {
+      return Math.max(0.08, diag.dPhysToSubjectM);
+    }
+  }
+  const hp = state.headPos || [0, 0, 0];
+  const p = state.placementPose || {};
+  const winDistM = Number.isFinite(state._lastNativeWindowDistM) && state._lastNativeWindowDistM > 0.2
+    ? state._lastNativeWindowDistM
+    : (Number.isFinite(renderer?.winMetrics?.winDistM) ? renderer.winMetrics.winDistM : 1.58);
+  const baseY = Number.isFinite(state._lastNativeBaseYOffsetM)
+    ? state._lastNativeBaseYOffsetM
+    : (Number.isFinite(renderer?._lastSmartSceneMatch?.baseYOffsetM) ? renderer._lastSmartSceneMatch.baseYOffsetM : 0);
+  const sx = Number(p.offsetX) || 0;
+  const sy = baseY + (Number(p.offsetY) || 0);
+  const sz = -winDistM + (Number(p.offsetZ) || 0);
+  const d3 = Math.hypot((hp[0] || 0) - sx, (hp[1] || 0) - sy, (hp[2] || 0) - sz);
+  return Number.isFinite(d3) ? Math.max(0.08, Math.min(4.5, d3)) : 1.20;
+}
+
 bindMicro6dofControls({
   canvas,
   clipSelect,
@@ -8142,21 +8164,20 @@ bindMicro6dofControls({
   },
   onVideoPinchDelta(factor) {
     if (!Number.isFinite(factor) || factor <= 0) return;
-    const curZForward = -state.headPos[2];
-    const maxZForward = syncSubjectCloseUpLimit();
-    // Effortless continuous pinch through BOTH physical walk-in AND optical single-eye macro super-zoom!
-    const remM = Math.max(0.10, maxZForward - curZForward);
-    const stepGain = Math.min(0.76, Math.max(0.32, remM * 0.62));
+    const dPhys = computeLiveDistToSubjectM();
+    // Distance-proportional 1:1 physical approach speed (works identically on WebGL2 AND iOS/Android Native V2!):
+    // smoothly reduces step size at close range (down to ~0.06m/e-fold near subject) so close-up zooming matches
+    // real physical walking instead of feeling hyper-fast!
+    const stepGain = Math.min(0.54, Math.max(0.06, dPhys * 0.34));
     const dz = Math.log(factor) * stepGain;
     moveInteractivePose(0, 0, dz);
   },
   getPanScale() {
-    const diag = renderer?.getLastStereoState?.()?.portalDiagnostics;
-    if (!diag) return 1.0;
-    const dPhys = Number.isFinite(diag.dPhysToSubjectM) ? diag.dPhysToSubjectM : 0.90;
-    const mZoom = Math.max(1.0, Number.isFinite(diag.macroZoom) ? diag.macroZoom : 1.0);
-    // Smoothly increase precision as you approach a single eye so 1-finger pan centers effortlessly on an iris!
-    return Math.max(0.08, Math.min(1.0, (dPhys / 0.85) / mZoom));
+    const dPhys = computeLiveDistToSubjectM();
+    const diag = !state.nativePlayerV2Active ? renderer?.getLastStereoState?.()?.portalDiagnostics : null;
+    const mZoom = Math.max(1.0, Number.isFinite(diag?.macroZoom) ? diag.macroZoom : 1.0);
+    // Smoothly increase lateral scan precision as you approach the subject on BOTH WebGL2 and Native Metal/GLES!
+    return Math.max(0.06, Math.min(1.0, (dPhys / 1.05) / mZoom));
   },
   onLookDelta(dYawDeg, dPitchDeg) {
     poseController.addManualLookDelta(dYawDeg, dPitchDeg);
@@ -8251,11 +8272,9 @@ bindMicro6dofControls({
   },
   onBulletPinchScale(factor) {
     if (!renderer || !state.bulletActive || !Number.isFinite(factor) || factor <= 0) return;
-    // Seamless zero-air-wall pinch dolly + optical single-eye macro zoom in Bullet-Time 3DGS!
-    const curZForward = -state.headPos[2];
-    const maxZForward = syncSubjectCloseUpLimit();
-    const remM = Math.max(0.10, maxZForward - curZForward);
-    const stepGain = Math.min(0.76, Math.max(0.32, remM * 0.62));
+    // Distance-proportional 1:1 physical pinch dolly in Bullet-Time 3DGS (matches video close-up feel on Web + Native V2)
+    const dPhys = computeLiveDistToSubjectM();
+    const stepGain = Math.min(0.54, Math.max(0.06, dPhys * 0.34));
     const dz = Math.log(factor) * stepGain;
     moveInteractivePose(0, 0, dz);
   },

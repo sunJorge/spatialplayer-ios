@@ -289,7 +289,8 @@ export function bindMicro6dofControls(ctx) {
     (ev) => {
       ev.preventDefault();
       const rawDy = Number.isFinite(ev.deltaY) ? ev.deltaY : 0;
-      const dz = (rawDy < 0 ? 1 : -1) * 0.025;
+      const panMul = (typeof getPanScale === 'function') ? Math.max(0.10, Math.min(1.0, Number(getPanScale()) || 1.0)) : 1.0;
+      const dz = (rawDy < 0 ? 1 : -1) * 0.025 * panMul;
       if (isPlaceModeActive()) {
         const placeDz = Math.abs(rawDy) > 1
           ? Math.max(-0.14, Math.min(0.14, -rawDy * 0.0009))
