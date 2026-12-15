@@ -84,6 +84,32 @@ jobs:
           echo "=== Swift Compiler Version ==="
           swift --version
 
+      - name: Compile Embedded Apple Metal Shaders Offline (ios-metal2.4)
+        run: |
+          set -euo pipefail
+          MSL_OUT="$RUNNER_TEMP/SpatialHdrMetalShaders.metal"
+          AIR_OUT="$RUNNER_TEMP/SpatialHdrMetalShaders.air"
+          METALLIB_OUT="$RUNNER_TEMP/SpatialHdrMetalShaders.metallib"
+          python3 - "$MSL_OUT" <<'PY'
+          import re, sys, textwrap
+          src = open("mobile_app/ios/App/App/SpatialHdrMetalRenderer.swift", encoding="utf-8").read()
+          m = re.search(r'private static let metalShaderSource: String = """\r?\n(.*?)\r?\n[ \t]*"""', src, re.S)
+          assert m, "ERROR: Could not extract metalShaderSource from SpatialHdrMetalRenderer.swift"
+          msl = textwrap.dedent(m.group(1))
+          open(sys.argv[1], "w", encoding="utf-8").write(msl + "\n")
+          print(f"Extracted embedded MSL: {len(msl)} bytes, {msl.count(chr(10)) + 1} lines -> {sys.argv[1]}")
+          PY
+          if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo "Metal toolchain missing in active Xcode; downloading MetalToolchain component..."
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          echo "=== Active Apple Metal Compiler Version ==="
+          xcrun -sdk iphoneos metal --version
+          echo "=== Compiling embedded MSL with Apple Metal compiler (ios-metal2.4, -Werror) ==="
+          xcrun -sdk iphoneos metal -std=ios-metal2.4 -Werror -c "$MSL_OUT" -o "$AIR_OUT"
+          xcrun -sdk iphoneos metallib "$AIR_OUT" -o "$METALLIB_OUT"
+          ls -lh "$AIR_OUT" "$METALLIB_OUT"
+
       - name: Setup Node.js 24 & Cache npm
         uses: actions/setup-node@v4
         with:

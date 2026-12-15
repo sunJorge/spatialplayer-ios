@@ -48,6 +48,7 @@ import {
   ROOM_SCAN_MIN_SECTORS,
   synthesizeTestRoomSweepFrames,
 } from './roomScanner.js';
+import { TokenPoseSyncClient } from './tokenPoseSync.js';
 
 const SERVER_STORAGE_KEY = 'micro6dof_server_url';
 const SERVER_TOKEN_STORAGE_KEY = 'micro6dof_server_token';
@@ -133,6 +134,7 @@ const PLACEMENT_BY_POSTURE_STORAGE_KEY = 'micro6dof_spatial_placement_by_posture
 const ORIENTATION_MODE_STORAGE_KEY = 'micro6dof_orientation_mode_v1';
 const LAST_CLIP_STORAGE_KEY = 'micro6dof_last_clip_id_v1';
 const LAST_ENV_STORAGE_KEY = 'micro6dof_last_env_id_v1';
+const LAST_ACTIVE_TS_STORAGE_KEY = 'micro6dof_last_active_ts_v1';
 const CLIP_SCENE_TUNING_STORAGE_KEY = 'micro6dof_clip_scene_tuning_v1';
 const MAX_CLIP_SCENE_TUNING_ENTRIES = 64;
 
@@ -174,6 +176,15 @@ function readSavedLastEnvId() {
     return s || '';
   } catch (_) {
     return '';
+  }
+}
+
+function readSavedLastActiveTs() {
+  try {
+    const n = Number(localStorage.getItem(LAST_ACTIVE_TS_STORAGE_KEY) || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch (_) {
+    return 0;
   }
 }
 
@@ -379,7 +390,16 @@ function applyPostureMode(mode, { persist = true, recenterNow = true, toast = fa
   ) {
     alignManualCameraToPlacement();
   }
-  if (persist) persistDualPref(POSTURE_MODE_STORAGE_KEY, next);
+  if (persist) {
+    persistDualPref(POSTURE_MODE_STORAGE_KEY, next);
+    if (typeof state !== 'undefined' && state && state._bootInitialLoadDone && !state._applyingRemoteTokenSync && !state._restoringClipSceneTuning && !captureMode && !evalMode) {
+      if (state.clipId && state.envId && typeof saveCurrentClipSceneTuning === 'function') {
+        saveCurrentClipSceneTuning({ immediate: true });
+      } else if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+        tokenPoseSync.notifyLocalChange({ immediate: false, dirtyActive: true });
+      }
+    }
+  }
   if (toast && typeof vrBoxUi !== 'undefined' && vrBoxUi && state?.viewMode === 'sbs') {
     vrBoxUi.showToast(`体位：${POSTURE_LABELS[next] || next}`, 1600);
   }
@@ -589,7 +609,12 @@ const btnDragPlaceScaleDown = document.getElementById('btn-drag-place-scale-down
 const btnDragPlaceScaleUp = document.getElementById('btn-drag-place-scale-up');
 const btnDragPlaceHere = document.getElementById('btn-drag-place-here');
 const btnDragPlaceReset = document.getElementById('btn-drag-place-reset');
+const btnDragPlacePushSync = document.getElementById('btn-drag-place-push-sync');
 const btnDragPlaceDone = document.getElementById('btn-drag-place-done');
+const btnSyncPushNow = document.getElementById('btn-sync-push-now');
+const btnSyncPullNow = document.getElementById('btn-sync-pull-now');
+const tokenSyncStatusEl = document.getElementById('token-sync-status');
+const serverTokenSyncStatusEl = document.getElementById('server-token-sync-status');
 const placementTargetRowEl = document.getElementById('placement-target-row');
 const btnBulletPlacement = document.getElementById('btn-bullet-placement');
 const btnBulletRecenter = document.getElementById('btn-bullet-recenter');
@@ -918,6 +943,12 @@ const state = {
   monoHomePose: { ...DEFAULT_HOME_POSE },
   _restoringClipSceneTuning: false,
   _clipScenePersistTimer: 0,
+  _applyingRemoteTokenSync: false,
+  _lastAppliedRemoteFocusSeq: 0,
+  _lastLocalActiveTs: readSavedLastActiveTs(),
+  _bootInitialLoadDone: false,
+  tokenSyncStatus: null,
+  tokenSyncSummary: '',
   placementByPosture: initialPlacementsByPosture,
   placementPose: { ...initialPlacementsByPosture[initialPostureMode] },
   placementTarget: 'video', // 'video' | <avatar instanceId>
@@ -1285,6 +1316,7 @@ const vrBoxUi = new Micro6dofVrBoxUi({
     }
     if (modalKind === 'server') {
       refreshLocalCacheStatus().catch(() => {});
+      if (typeof syncTokenSyncUi === 'function') syncTokenSyncUi();
     }
   },
   isAnySubModalOpen() {
@@ -1434,14 +1466,28 @@ function updateAmbienceButtonHud() {
   btnAmbience.classList.toggle('is-active', on);
   btnAmbience.setAttribute('aria-pressed', on ? 'true' : 'false');
 }
+// Event-driven WebView rAF parking state (hoisted above early UI init to avoid TDZ before bootstrap())
+let _webviewLoopStarted = false;
+let _webviewRafId = 0;
+let _webviewSlowTimerId = 0;
+let _webviewRafParked = false;
+let _webviewLoopMode = 'raf'; // 'raf' | 'slow_timer' | 'parked'
+let _webviewRafTicks = 0;
+let _webviewSlowTimerTicks = 0;
+let _webviewSbsIdleTicks = 0;
+let _lastNativeVrFwdY = 0;
+let _lastIdleSbsGazeMs = 0;
+
 if (!captureMode) {
-  const unlockSpatialAudio = () => { spatialAudio.unlock(); };
+  const unlockSpatialAudio = () => { spatialAudio.unlock(); wakeWebviewLoop(); };
   ['pointerdown', 'touchend', 'keydown'].forEach((ev) => window.addEventListener(ev, unlockSpatialAudio, { passive: true }));
+  window.addEventListener('gamepadconnected', () => wakeWebviewLoop());
 }
 btnAmbience?.addEventListener('click', () => {
   spatialAudio.unlock();
   spatialAudio.setEnabled(!spatialAudio.isEnabled());
   updateAmbienceButtonHud();
+  wakeWebviewLoop();
 });
 updateAmbienceButtonHud();
 // Claude branch: Apple-style theater dim. While the clip plays in window/immersive mode the photoreal room's exposure
@@ -1467,6 +1513,7 @@ function setTheaterDimLevel(level) {
   theaterDimLevel = THEATER_DIM_LEVELS.includes(level) ? level : 'light';
   try { localStorage.setItem(THEATER_DIM_KEY, theaterDimLevel); } catch (_) {}
   updateTheaterDimButtonHud();
+  wakeWebviewLoop();
   return theaterDimLevel;
 }
 function computeTheaterDimTarget() {
@@ -1481,6 +1528,10 @@ function computeTheaterDimTarget() {
 }
 function updateTheaterDim(dtSec) {
   const target = computeTheaterDimTarget();
+  const targetClamped = +Math.max(0.2, Math.min(1.0, Number(target) || 1.0)).toFixed(3);
+  if (theaterDimValue === target && (!state.nativePlayerV2Active || Math.abs(theaterDimPushed - targetClamped) <= 1e-4)) {
+    return;
+  }
   const tau = target < theaterDimValue ? 0.45 : 0.3;
   const k = 1 - Math.exp(-Math.max(0, Math.min(0.1, Number(dtSec) || 0.016)) / tau);
   theaterDimValue += (target - theaterDimValue) * k;
@@ -1500,6 +1551,21 @@ updateTheaterDimButtonHud();
 vrBoxUi.onToast = (text, ms) => {
   if (!captureMode && state.viewMode !== 'sbs') monoToast.show(text, ms);
 };
+// Ensure any interactive VR UI summon/panel/toast immediately wakes WebView rAF from parked SBS idle mode.
+for (const mName of [
+  'openPanel', 'closePanel', 'summonDock', 'hideDock',
+  'toggleTouchPanel', 'toggleCalibModal', 'toggleServerModal',
+  'showToast', 'handlePhoneSbsTap', 'handlePhoneSbsLongPress', 'onRecenter',
+]) {
+  if (typeof vrBoxUi[mName] === 'function') {
+    const origFn = vrBoxUi[mName].bind(vrBoxUi);
+    vrBoxUi[mName] = (...args) => {
+      const res = origFn(...args);
+      if (state.viewMode === 'sbs') wakeWebviewLoop();
+      return res;
+    };
+  }
+}
 
 // Consumer Stratified UI: developer telemetry strip (#pose-readout, #pose-source-badge, #fps-readout)
 // stays hidden by default unless toggled on in Advanced drawer or requested via ?debug=1 / ?telemetry=1.
@@ -1523,6 +1589,7 @@ function setDevTelemetryVisible(visible, { persist = true } = {}) {
   if (persist) {
     try { localStorage.setItem(DEV_TELEMETRY_STORAGE_KEY, devTelemetryVisible ? '1' : '0'); } catch (_) {}
   }
+  wakeWebviewLoop();
   return devTelemetryVisible;
 }
 btnDevTelemetry?.addEventListener('click', () => {
@@ -2101,6 +2168,7 @@ try {
     },
     onAvatarSpeechSync(ev) {
       pushNativePlayerV2AvatarSpeech(ev);
+      if (ev?.active) wakeWebviewLoop();
     },
     onEnvAssetLoaded() {
       if (state.ready) renderCurrentFrame(false);
@@ -2112,6 +2180,9 @@ try {
   }
   if (isNativeGpuShellAtBoot && renderer?.spatialEnv && typeof renderer.spatialEnv.setExternalGpuManaged === 'function') {
     renderer.spatialEnv.setExternalGpuManaged(true);
+  }
+  if (isNativeGpuShellAtBoot && renderer?.avatarManager && typeof renderer.avatarManager.setExternalGpuManaged === 'function') {
+    renderer.avatarManager.setExternalGpuManaged(true);
   }
   if (renderer?.spatialEnv && typeof renderer.spatialEnv.setOnCatalogUpdated === 'function') {
     renderer.spatialEnv.setOnCatalogUpdated((catalog) => {
@@ -2143,6 +2214,13 @@ try {
     },
   });
   if (renderer?.avatarManager) {
+    if (typeof renderer.avatarManager.setOnLocalPersist === 'function') {
+      renderer.avatarManager.setOnLocalPersist(() => {
+        if (state._bootInitialLoadDone && !state._applyingRemoteTokenSync && typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+          tokenPoseSync.notifyLocalChange({ immediate: false, dirtyAvatars: true });
+        }
+      });
+    }
     // Restore persisted avatars cleanly at boot using built-in manifest (zero extra boot network latency);
     // live avatars_manifest.json refreshes on-demand when opening the Digital Human panel.
     Promise.resolve()
@@ -2339,19 +2417,55 @@ function getEnvLabel(envId) {
 
 function updatePoseHud(force = false) {
   const now = performance.now();
-  if (!force && (now - lastHudTs < 120 || document.body.classList.contains('hud-hidden'))) return;
+  const hudHidden = Boolean(
+    state.hudHidden
+    || document.body.classList.contains('is-hud-hidden')
+    || document.body.classList.contains('hud-hidden')
+    || state.viewMode === 'sbs'
+  );
+  if (!force && (now - lastHudTs < 120 || hudHidden)) return;
   lastHudTs = now;
 
   const hx = state.headPos[0];
   const hy = state.headPos[1];
   const dzWorld = -state.headPos[2];
-  const euler = quatToEulerDeg(state.headQuat);
-  if (poseReadout) {
-    const showYaw = Math.abs(euler.yawDeg) >= 0.5 || poseController.source === 'native' || poseController.source === 'replay';
-    const yawSuffix = showYaw ? ` · ${euler.yawDeg >= 0 ? '+' : ''}${Math.round(euler.yawDeg)}°` : '';
-    poseReadout.textContent = `X ${hx >= 0 ? '+' : ''}${hx.toFixed(2)}  Y ${hy >= 0 ? '+' : ''}${hy.toFixed(2)}  Z ${dzWorld >= 0 ? '+' : ''}${dzWorld.toFixed(2)} m${yawSuffix}`;
+  const telemetryShown = Boolean(devTelemetryVisible && !captureMode && state.viewMode !== 'sbs' && !hudHidden);
+  if (telemetryShown || force) {
+    const euler = quatToEulerDeg(state.headQuat);
+    if (poseReadout) {
+      const showYaw = Math.abs(euler.yawDeg) >= 0.5 || poseController.source === 'native' || poseController.source === 'replay';
+      const yawSuffix = showYaw ? ` · ${euler.yawDeg >= 0 ? '+' : ''}${Math.round(euler.yawDeg)}°` : '';
+      const nextPoseText = `X ${hx >= 0 ? '+' : ''}${hx.toFixed(2)}  Y ${hy >= 0 ? '+' : ''}${hy.toFixed(2)}  Z ${dzWorld >= 0 ? '+' : ''}${dzWorld.toFixed(2)} m${yawSuffix}`;
+      if (poseReadout.textContent !== nextPoseText) {
+        poseReadout.textContent = nextPoseText;
+      }
+    }
+    if (poseSourceBadge) {
+      const srcTag = poseController.source === 'native'
+        ? (poseController.nativeMode === 'imu_3dof' || poseController.nativeDof === 3
+          ? 'IMU 3DoF'
+          : `AR 6DoF${poseController.poseHz > 0 ? ` ${Math.round(poseController.poseHz)}Hz` : ''}`)
+        : poseController.source === 'web_gyro'
+          ? 'GYRO 3DoF'
+          : poseController.source === 'replay'
+            ? 'REPLAY 6DoF'
+            : 'MANUAL';
+      const nextBadgeText = `6DoF: ${srcTag}`;
+      if (poseSourceBadge.textContent !== nextBadgeText) {
+        poseSourceBadge.textContent = nextBadgeText;
+      }
+    }
+    if (fpsReadout) {
+      const srcFps = state.meta?.fps ? `${Math.round(state.meta.fps)}p` : '';
+      const nextFpsText = state.fps > 0
+        ? `${Math.round(state.fps)} fps${srcFps ? ` · ${srcFps}` : ''}`
+        : '-- fps';
+      if (fpsReadout.textContent !== nextFpsText) {
+        fpsReadout.textContent = nextFpsText;
+      }
+    }
   }
-  if (sliderZ) {
+  if (sliderZ && (!hudHidden || force)) {
     const zMin = Number(sliderZ.min);
     const zMax = Number(sliderZ.max);
     const rawSliderVal = captureMode ? state.physPose.dzM : dzWorld;
@@ -2359,27 +2473,14 @@ function updatePoseHud(force = false) {
       Number.isFinite(zMin) ? zMin : -0.50,
       Math.min(Number.isFinite(zMax) ? zMax : 1.35, rawSliderVal)
     );
-    sliderZ.value = clampedSlider.toFixed(2);
+    const nextSliderVal = clampedSlider.toFixed(2);
+    if (sliderZ.value !== nextSliderVal) {
+      sliderZ.value = nextSliderVal;
+    }
   }
-  if (poseSourceBadge) {
-    const srcTag = poseController.source === 'native'
-      ? (poseController.nativeMode === 'imu_3dof' || poseController.nativeDof === 3
-        ? 'IMU 3DoF'
-        : `AR 6DoF${poseController.poseHz > 0 ? ` ${Math.round(poseController.poseHz)}Hz` : ''}`)
-      : poseController.source === 'web_gyro'
-        ? 'GYRO 3DoF'
-        : poseController.source === 'replay'
-          ? 'REPLAY 6DoF'
-          : 'MANUAL';
-    poseSourceBadge.textContent = `6DoF: ${srcTag}`;
+  if (!hudHidden || force) {
+    updateAngleGuideHud();
   }
-  if (fpsReadout) {
-    const srcFps = state.meta?.fps ? `${Math.round(state.meta.fps)}p` : '';
-    fpsReadout.textContent = state.fps > 0
-      ? `${Math.round(state.fps)} fps${srcFps ? ` · ${srcFps}` : ''}`
-      : '-- fps';
-  }
-  updateAngleGuideHud();
 }
 
 const AIR_WALL_LABELS = Object.freeze({
@@ -3092,6 +3193,7 @@ function setHudHidden(hidden) {
   const next = Boolean(hidden) && state.viewMode === 'mono' && !state.bulletActive && !captureMode;
   state.hudHidden = next;
   document.body.classList.toggle('is-hud-hidden', next);
+  if (!next) wakeWebviewLoop();
   return next;
 }
 
@@ -3440,6 +3542,33 @@ function ingestNativePoseTelemetryEvent(ev) {
     airWall: parsedAw,
     ts: performance.now(),
   };
+  // Track world-forward Y component of head gaze (`q * (0,0,-1)` -> y = 2*(qw*qx - qy*qz))
+  _lastNativeVrFwdY = 2 * (qw * qx - qy * qz);
+  if (state.nativePlayerV2Active) {
+    state.headPos[0] = rawPos[0];
+    state.headPos[1] = rawPos[1];
+    state.headPos[2] = rawPos[2];
+    state.headQuat[0] = qx;
+    state.headQuat[1] = qy;
+    state.headQuat[2] = qz;
+    state.headQuat[3] = qw;
+    if (state.meta) {
+      const clampedTel = clampPhysPose(rawPos[0], rawPos[1], -rawPos[2], state.meta.pose_limits);
+      state.physPose.dxM = clampedTel.dxM;
+      state.physPose.dyM = clampedTel.dyM;
+      state.physPose.dzM = clampedTel.dzM;
+    }
+    if (state.viewMode !== 'sbs') {
+      const hudHiddenNow = Boolean(
+        state.hudHidden
+        || document.body.classList.contains('is-hud-hidden')
+        || document.body.classList.contains('hud-hidden')
+      );
+      if (!hudHiddenNow || devTelemetryVisible) {
+        updatePoseHud(false);
+      }
+    }
+  }
   if (rawAw && state.viewMode !== 'sbs') {
     updateAirWallHud();
   }
@@ -3603,6 +3732,9 @@ async function probeNativeCapabilities() {
   if (!canUseNativePlayerV2() && renderer?.spatialEnv && typeof renderer.spatialEnv.setExternalGpuManaged === 'function') {
     renderer.spatialEnv.setExternalGpuManaged(false);
   }
+  if (!canUseNativePlayerV2() && renderer?.avatarManager && typeof renderer.avatarManager.setExternalGpuManaged === 'function') {
+    renderer.avatarManager.setExternalGpuManaged(false);
+  }
   syncNativeV2VrOverlayClass();
   if (canUseNativePlayerV2() && !state._nativeV2ListenersRegistered && dispPlugin && typeof dispPlugin.addListener === 'function') {
     state._nativeV2ListenersRegistered = true;
@@ -3615,8 +3747,10 @@ async function probeNativeCapabilities() {
           return;
         }
         if (typeof ev.playing === 'boolean') {
+          const prevPlaying = state.nativeHdrPlaying;
           state.nativeHdrPlaying = ev.playing;
           updatePlayButtonHud();
+          if (prevPlaying !== ev.playing) wakeWebviewLoop();
         }
         if (Number.isFinite(ev.playbackRate) && ev.playbackRate > 0.1 && Math.abs(ev.playbackRate - state.playbackRate) > 0.01) {
           state.playbackRate = ev.playbackRate;
@@ -3638,6 +3772,9 @@ async function probeNativeCapabilities() {
         if (Number.isFinite(ev.effectiveEdrCap)) {
           state.liveEffectiveEdrCap = ev.effectiveEdrCap;
         }
+        if (Number.isFinite(ev.fps) && ev.fps > 0) {
+          state.fps = ev.fps;
+        }
         ingestNativePoseTelemetryEvent(ev);
       });
       if (h1) state._nativeV2ListenerHandles.push(h1);
@@ -3656,6 +3793,13 @@ async function probeNativeCapabilities() {
       const h3 = await dispPlugin.addListener('nativeVrPose', (ev) => {
         if (!ev || typeof ev !== 'object') return;
         ingestNativePoseTelemetryEvent(ev);
+        if (state.viewMode === 'sbs') {
+          if (isNativeVrOverlayActive() && !isSbsVrOverlayInteractiveNow() && !_webviewRafId) {
+            runIdleNativeSbsGazeStep();
+          } else {
+            wakeWebviewLoop();
+          }
+        }
       });
       if (h3) state._nativeV2ListenerHandles.push(h3);
     } catch (_) {}
@@ -3673,6 +3817,7 @@ async function probeNativeCapabilities() {
       const h5 = await dispPlugin.addListener('avatarSpeechState', (ev) => {
         if (!ev || typeof ev !== 'object') return;
         renderer?.avatarManager?.handleNativeSpeechState?.(ev);
+        if (ev.active) wakeWebviewLoop();
       });
       if (h5) state._nativeV2ListenerHandles.push(h5);
     } catch (_) {}
@@ -4248,7 +4393,7 @@ function getSavedClipSceneTuning(clipId = state.clipId, envId = state.envId, pos
   if (!key) return null;
   const map = loadClipSceneTuningMap();
   const entry = map[key];
-  if (!entry || typeof entry !== 'object') return null;
+  if (!entry || typeof entry !== 'object' || entry.deleted === true) return null;
   const curPosture = sanitizePostureMode(posture || getActivePostureMode());
   const byPosture = {};
   if (entry.placementByPosture && typeof entry.placementByPosture === 'object') {
@@ -4320,6 +4465,7 @@ function saveCurrentClipSceneTuning({ immediate = true } = {}) {
     : {};
   const cleanPlace = sanitizePlacementPose(state.placementPose, DEFAULT_PLACEMENT_POSE);
   prevByPosture[curPosture] = cleanPlace;
+  const nowTs = Math.max(Date.now(), (Number(prev?.ts) || 0) + 1);
   map[key] = {
     placementPose: prevByPosture.upright || cleanPlace,
     placementByPosture: prevByPosture,
@@ -4327,9 +4473,21 @@ function saveCurrentClipSceneTuning({ immediate = true } = {}) {
     windowScale: state.explicitCalibOverrides?.windowScale ? vrBoxUi.calib.windowScale : null,
     windowDistM: state.explicitCalibOverrides?.windowDistM ? vrBoxUi.calib.windowDistM : null,
     videoBgRemoved: Boolean(state.videoBgRemoved),
-    ts: Date.now(),
+    postureMode: curPosture,
+    ts: nowTs,
   };
   saveClipSceneTuningMap(map);
+  if (state._bootInitialLoadDone && !state._applyingRemoteTokenSync) {
+    state._lastLocalActiveTs = nowTs;
+    persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(nowTs));
+    if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+      tokenPoseSync.notifyLocalChange({
+        immediate: false,
+        dirtyKeys: [key],
+        dirtyActive: true,
+      });
+    }
+  }
   return true;
 }
 
@@ -4345,6 +4503,12 @@ function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = fal
   state._restoringClipSceneTuning = true;
   try {
     if (saved) {
+      if (saved.placementByPosture && typeof saved.placementByPosture === 'object') {
+        state.placementByPosture = {
+          ...(state.placementByPosture || {}),
+          ...saved.placementByPosture,
+        };
+      }
       if (saved.placementPose) {
         state.placementPose = sanitizePlacementPose(saved.placementPose, DEFAULT_PLACEMENT_POSE);
         if (renderer) renderer.setPlacementPose(state.placementPose);
@@ -4414,7 +4578,11 @@ function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = fal
     state.monoHomePose = { ...DEFAULT_HOME_POSE };
     if (!preserveExplicitPose) {
       poseController.setManualPose(state.monoHomePose);
-      pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+      if (resetToSmartOnMiss) {
+        clearNativeV2ManualPoses();
+      } else {
+        pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+      }
     }
     if (resetToSmartOnMiss) {
       state.videoBgRemoved = false;
@@ -4432,9 +4600,12 @@ function applyClipSceneTuningForPair(clipId, envId, { preserveExplicitPose = fal
 
 function resetCurrentClipSceneToSmartDefault({ toast = true } = {}) {
   const key = clipSceneTuningKey(state.clipId, state.envId);
+  let nowTs = Date.now();
   if (key) {
     const map = loadClipSceneTuningMap();
-    delete map[key];
+    const prevTs = Number(map[key]?.ts) || 0;
+    nowTs = Math.max(nowTs, prevTs + 1);
+    map[key] = { deleted: true, ts: nowTs };
     saveClipSceneTuningMap(map);
   }
   state.explicitCalibOverrides.windowScale = false;
@@ -4455,12 +4626,363 @@ function resetCurrentClipSceneToSmartDefault({ toast = true } = {}) {
   syncNativePlayerV2ViewConfig();
   if (state.ready) renderCurrentFrame(false);
   updatePoseHud(true);
+  if (key && !state._applyingRemoteTokenSync) {
+    state._lastLocalActiveTs = nowTs;
+    persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(nowTs));
+    if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+      tokenPoseSync.notifyLocalChange({
+        immediate: true,
+        dirtyKeys: [key],
+        dirtyActive: true,
+      });
+    }
+  }
   if (toast) {
     const msg = '已恢复当前作品+场景智能默认';
     if (state.viewMode === 'sbs') vrBoxUi.showToast(msg, 1800);
-    else if (typeof showMonoToast === 'function') showMonoToast(msg, 1800);
+    else monoToast.show(msg, 1800);
   }
   return { ok: true, key };
+}
+
+function getTokenSyncFetchOptions() {
+  if (state.usingNativeProxy) {
+    return { credentials: 'omit' };
+  }
+  const base = String(state.activeFetchBaseUrl || state.serverBaseUrl || '').trim();
+  const curOrigin = String(window.location?.origin || '').trim();
+  if (!base || !curOrigin || curOrigin === 'null') {
+    return { credentials: 'same-origin' };
+  }
+  try {
+    const targetOrigin = new URL(base, window.location?.href || 'http://127.0.0.1/').origin;
+    if (targetOrigin === curOrigin) {
+      return { credentials: 'same-origin' };
+    }
+    return { credentials: 'include' };
+  } catch (_) {
+    return { credentials: 'same-origin' };
+  }
+}
+
+function showTokenSyncToast(msg, ms = 2400) {
+  if (captureMode || !msg) return;
+  if (state.viewMode === 'sbs') {
+    vrBoxUi.showToast(msg, ms);
+  } else {
+    monoToast.show(msg, ms);
+  }
+}
+
+function syncTokenSyncUi() {
+  if (typeof tokenPoseSync === 'undefined' || !tokenPoseSync) return;
+  const st = tokenPoseSync.getStatus();
+  state.tokenSyncStatus = st;
+  state.tokenSyncSummary = st.summaryText || '';
+  const bindingPart = st.bindingTag
+    ? st.bindingTag
+    : (state.serverToken ? 'Token 已配置' : '同局域网绑定');
+  let detailText = '';
+  if (!st.enabled) {
+    detailText = '已关闭';
+  } else if (st.state === 'unsupported') {
+    detailText = '当前服务器暂不支持同步';
+  } else if (st.state === 'syncing') {
+    detailText = '同步中…';
+  } else if (st.state === 'offline') {
+    detailText = st.lastSyncText || '离线';
+  } else if (st.state === 'synced') {
+    detailText = st.rev > 0 ? `已同步 v${st.rev} · ${st.lastSyncText}` : `已就绪 · ${st.lastSyncText}`;
+  } else {
+    detailText = '等待连接后自动同步';
+  }
+  const line = `☁ 同 Token 同步（${bindingPart}）：${detailText}`;
+  if (tokenSyncStatusEl) tokenSyncStatusEl.textContent = line;
+  if (serverTokenSyncStatusEl) serverTokenSyncStatusEl.textContent = line;
+}
+
+async function applyRemoteTokenSyncState(
+  remoteData,
+  { forceApplyFocus = false, isInitial = false, silent = false, fromPush = false } = {}
+) {
+  if (!remoteData || typeof remoteData !== 'object') {
+    return { changed: false };
+  }
+  state._applyingRemoteTokenSync = true;
+  let anyVisibleChange = false;
+  let switchedEnv = false;
+  let switchedClip = false;
+  try {
+    // 1. Merge remote clipSceneTuning into local storage by LWW timestamp (honoring deleted tombstones)
+    const curPairKey = clipSceneTuningKey(state.clipId, state.envId);
+    const localMap = loadClipSceneTuningMap();
+    const prevCurSig = curPairKey && localMap[curPairKey] ? JSON.stringify(localMap[curPairKey]) : '';
+    const merged = { ...localMap };
+    let tuningMapChanged = false;
+    const remoteTuning = (remoteData.clipSceneTuning && typeof remoteData.clipSceneTuning === 'object')
+      ? remoteData.clipSceneTuning
+      : {};
+    for (const [k, rv] of Object.entries(remoteTuning)) {
+      if (!k || !rv || typeof rv !== 'object') continue;
+      const rTs = Number(rv.ts) || 0;
+      const lv = merged[k];
+      const lTs = Number(lv?.ts) || 0;
+      if (!lv || (rTs > 0 && rTs > lTs)) {
+        merged[k] = rv.deleted === true
+          ? { deleted: true, ts: rTs || Date.now() }
+          : { ...rv, ts: rTs || Date.now() };
+        tuningMapChanged = true;
+      }
+    }
+    if (tuningMapChanged) {
+      saveClipSceneTuningMap(merged);
+    }
+    const nextCurSig = curPairKey && merged[curPairKey] ? JSON.stringify(merged[curPairKey]) : '';
+    const curPairTuningChanged = Boolean(curPairKey && nextCurSig !== prevCurSig);
+
+    // 2. Check remote active clip/scene focus
+    const remoteActive = (remoteData.active && typeof remoteData.active === 'object') ? remoteData.active : null;
+    if (remoteActive) {
+      const rTsAny = Number(remoteActive.ts) || 0;
+      if (rTsAny > (Number(state._lastRemoteActiveTs) || 0)) {
+        state._lastRemoteActiveTs = rTsAny;
+      }
+    }
+    if (remoteActive && !fromPush) {
+      const remoteFocusSeq = Number(remoteActive.focusSeq) || 0;
+      const remoteActiveTs = Number(remoteActive.ts) || 0;
+      const remoteSourceId = String(remoteActive.sourceDeviceId || remoteData.lastDeviceId || '').trim();
+      const fromOtherDevice = !remoteSourceId || remoteSourceId !== tokenPoseSync.deviceId;
+      const shouldFollowBySeq = Boolean(
+        fromOtherDevice && (
+          forceApplyFocus ||
+          (tokenPoseSync.followActive && (
+            remoteFocusSeq > state._lastAppliedRemoteFocusSeq ||
+            remoteActiveTs > (Number(state._lastLocalActiveTs) || 0)
+          ))
+        )
+      );
+      const shouldFollowOnQiyuBoot = Boolean(
+        isInitial &&
+        isQiyuNative &&
+        remoteActive.clipId &&
+        !initialClipParam &&
+        fromOtherDevice &&
+        remoteActiveTs > (Number(state._lastLocalActiveTs) || 0)
+      );
+      if (remoteFocusSeq > state._lastAppliedRemoteFocusSeq) {
+        state._lastAppliedRemoteFocusSeq = remoteFocusSeq;
+      }
+
+      if (shouldFollowBySeq || shouldFollowOnQiyuBoot) {
+        if (remoteActiveTs > state._lastLocalActiveTs) {
+          state._lastLocalActiveTs = remoteActiveTs;
+          persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(state._lastLocalActiveTs));
+        }
+        const rawRemotePosture = typeof remoteActive.postureMode === 'string' ? remoteActive.postureMode.trim() : '';
+        if (rawRemotePosture) {
+          const normPosture = sanitizePostureMode(rawRemotePosture);
+          if (normPosture !== getActivePostureMode()) {
+            applyPostureMode(normPosture, { persist: true, recenterNow: false, toast: false });
+            anyVisibleChange = true;
+          }
+        }
+        const rawRemoteEnv = String(remoteActive.envId || '').trim();
+        if (rawRemoteEnv) {
+          const normEnv = normalizeSpatialEnvId(rawRemoteEnv);
+          const envCatalogIds = getSpatialEnvIds();
+          if (normEnv && envCatalogIds.includes(normEnv) && normEnv !== state.envId) {
+            setEnvironment(normEnv);
+            switchedEnv = true;
+            anyVisibleChange = true;
+          }
+        }
+        const rawRemoteClip = String(remoteActive.clipId || '').trim();
+        const clipExists = Boolean(
+          rawRemoteClip &&
+          Array.isArray(state.libraryClips) &&
+          state.libraryClips.some((c) => (c.clip_id || c.id) === rawRemoteClip)
+        );
+        if (clipExists && rawRemoteClip !== state.clipId) {
+          await loadClip(rawRemoteClip);
+          switchedClip = true;
+          anyVisibleChange = true;
+        }
+      }
+    }
+
+    // 3. Apply remote digital humans (after any envId switch so roomPlacements resolve in target room)
+    if (remoteData.avatars && typeof remoteData.avatars === 'object' && renderer?.avatarManager?.applySyncedState) {
+      const avRes = await renderer.avatarManager.applySyncedState(remoteData.avatars, {
+        force: Boolean(forceApplyFocus && !fromPush),
+      });
+      if (avRes?.changed) {
+        anyVisibleChange = true;
+        syncNativePlayerV2Avatars();
+        if (avatarPanelUi) avatarPanelUi.render(renderer.avatarManager.getStateSnapshot());
+      }
+    }
+
+    // 4. Re-apply current (clipId, envId) tuning if it changed or explicit pull was requested
+    const shouldReapplyPair = Boolean(
+      state.clipId && state.envId && !switchedClip && !switchedEnv && (
+        curPairTuningChanged || (forceApplyFocus && !fromPush)
+      )
+    );
+    if (shouldReapplyPair) {
+      const mergedEntry = curPairKey ? merged[curPairKey] : null;
+      if (mergedEntry && !mergedEntry.deleted && typeof mergedEntry.postureMode === 'string') {
+        const entryPosture = sanitizePostureMode(mergedEntry.postureMode);
+        if (entryPosture !== getActivePostureMode()) {
+          applyPostureMode(entryPosture, { persist: true, recenterNow: false, toast: false });
+          anyVisibleChange = true;
+        }
+      }
+      applyClipSceneTuningForPair(state.clipId, state.envId, {
+        preserveExplicitPose: false,
+        resetToSmartOnMiss: true,
+      });
+      if (curPairTuningChanged) anyVisibleChange = true;
+    }
+
+    // 5. Explicitly update BOTH WebGL2 and Native V2 / Qiyu immediately
+    if (anyVisibleChange || shouldReapplyPair) {
+      poseController.setManualPose(state.monoHomePose);
+      if (renderer) renderer.setPlacementPose(state.placementPose);
+      pushNativeV2InteractivePose(poseController.getManualPoseSnapshot());
+      syncNativePlayerV2ViewConfig();
+      syncNativePlayerV2Avatars();
+      syncPlacementUi();
+      syncRoom6DofUi(true);
+      updatePoseHud(true);
+      if (state.ready) renderCurrentFrame(false);
+      else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+    }
+
+    // 6. Notify user cleanly when another device pushed live changes
+    const isFromOther = Boolean(
+      remoteData.lastDeviceId && remoteData.lastDeviceId !== tokenPoseSync.deviceId
+    );
+    if (anyVisibleChange && !fromPush && isFromOther && !silent && !captureMode) {
+      const label = remoteData.lastDeviceLabel || '手机端';
+      showTokenSyncToast(`☁ 已同步 ${label} 的摆位与 6DoF 视角`, 2400);
+    } else if (anyVisibleChange && !fromPush && isFromOther && silent && !forceApplyFocus && !captureMode) {
+      const label = remoteData.lastDeviceLabel || '手机端';
+      showTokenSyncToast(`☁ 已同步 ${label} 的摆位与 6DoF 视角`, 2400);
+    }
+
+    return {
+      changed: anyVisibleChange,
+      tuningMapChanged,
+      curPairTuningChanged,
+      switchedEnv,
+      switchedClip,
+    };
+  } finally {
+    state._applyingRemoteTokenSync = false;
+  }
+}
+
+const tokenPoseSync = new TokenPoseSyncClient({
+  isEnabledByEnv: () => (
+    !captureMode &&
+    !evalMode &&
+    qs.get('simSmoke') !== '1' &&
+    qs.get('sync') !== '0' &&
+    (qs.get('sync') === '1' || state.serverSupportsTokenSync === true)
+  ),
+  isQiyu: isQiyuNative,
+  resolveApiUrl: (p) => apiUrl(p),
+  getFetchOptions: () => getTokenSyncFetchOptions(),
+  getLocalPayload: ({ pushFocus = false, full = false, dirtyKeys = null, dirtyAvatars = false, dirtyActive = false } = {}) => {
+    const out = {};
+    const allTuning = loadClipSceneTuningMap();
+    if (full) {
+      out.clipSceneTuning = allTuning;
+    } else if (dirtyKeys && dirtyKeys.size > 0) {
+      const partial = {};
+      for (const k of dirtyKeys) {
+        if (k in allTuning) partial[k] = allTuning[k];
+      }
+      if (Object.keys(partial).length > 0) {
+        out.clipSceneTuning = partial;
+      }
+    }
+    if (renderer?.avatarManager && typeof renderer.avatarManager.exportPersistableState === 'function') {
+      if (full || dirtyAvatars) {
+        out.avatars = renderer.avatarManager.exportPersistableState();
+      }
+    }
+    if (full || pushFocus || dirtyActive || (dirtyKeys && dirtyKeys.size > 0)) {
+      const baseTs = pushFocus
+        ? Math.max(Date.now(), (Number(state._lastRemoteActiveTs) || 0) + 1)
+        : (state._lastLocalActiveTs || Date.now());
+      out.active = {
+        clipId: state.clipId || '',
+        envId: state.envId || '',
+        postureMode: getActivePostureMode(),
+        pushFocus: Boolean(pushFocus),
+        ts: baseTs,
+      };
+    }
+    return out;
+  },
+  onRemoteState: (remoteData, meta) => applyRemoteTokenSyncState(remoteData, meta),
+  onStatusChange: () => syncTokenSyncUi(),
+});
+syncTokenSyncUi();
+
+async function triggerManualTokenSyncPush(triggerBtn = null) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  state.serverSupportsTokenSync = true;
+  try {
+    // Flush uncommitted placement/avatar changes without clobbering a freshly saved smart-default tombstone
+    if (dragPlacePersistTimer) {
+      flushPlacementPersist();
+    } else if (state.clipId && state.envId && !captureMode && !evalMode && (state._clipScenePersistTimer || hasActiveClipSceneTuning())) {
+      saveCurrentClipSceneTuning({ immediate: true });
+    }
+    if (renderer?.avatarManager?.flushPersist && (state.dragPlaceMode || avatarPlaceAccum !== null)) {
+      renderer.avatarManager.flushPersist();
+    }
+    state._lastLocalActiveTs = Math.max(Date.now(), (Number(state._lastRemoteActiveTs) || 0) + 1);
+    persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(state._lastLocalActiveTs));
+    const res = await tokenPoseSync.pushNow({ pushFocus: true });
+    if (res?.ok) {
+      showTokenSyncToast('☁ 已推送当前画面、摆位与 6DoF 视角到同 Token 设备（奇遇将自动同步）', 2800);
+    } else if (res?.unsupported) {
+      showTokenSyncToast('当前服务器版本暂不支持跨设备同步', 2400);
+    } else {
+      showTokenSyncToast(`同步推送失败：${res?.error || '请检查网络连接'}`, 2400);
+    }
+    return res;
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+async function triggerManualTokenSyncPull(triggerBtn = null) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  state.serverSupportsTokenSync = true;
+  try {
+    const res = await tokenPoseSync.pullNow({ forceFull: true, applyFocus: true, silent: true });
+    if (res?.ok) {
+      if (res.changed) {
+        showTokenSyncToast('☁ 已拉取并应用远端摆位与 6DoF 视角', 2400);
+      } else if (res.rev > 0) {
+        showTokenSyncToast('☁ 当前已是最新同步状态', 2000);
+      } else {
+        showTokenSyncToast('远端暂无已保存的摆位配置', 2000);
+      }
+    } else if (res?.unsupported) {
+      showTokenSyncToast('当前服务器版本暂不支持跨设备同步', 2400);
+    } else {
+      showTokenSyncToast(`拉取同步失败：${res?.error || '请检查网络连接'}`, 2400);
+    }
+    return res;
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
 }
 
 async function disableNativePlayerV2({ resumeWebgl = false } = {}) {
@@ -4481,6 +5003,8 @@ async function disableNativePlayerV2({ resumeWebgl = false } = {}) {
   if (renderer && typeof renderer.setNativePlayerV2Active === 'function') {
     renderer.setNativePlayerV2Active(false);
   }
+  poseController?.setDirectNativeConsumerActive?.(false);
+  wakeWebviewLoop();
   if (wasActive) {
     try {
       const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
@@ -4590,11 +5114,14 @@ async function configureNativePlayerV2({
       renderer.setHdrRenderMode(!effectiveHdr ? 0 : (isHlg ? 1 : 2), { edrHeadroom });
     }
   }
+  poseController?.setDirectNativeConsumerActive?.(true);
   syncNativePlayerV2ViewConfig();
   syncNativePlayerV2Avatars();
+  wakeWebviewLoop();
   updatePlayButtonHud();
   updateAudioButtonHud();
   updateHdrUi();
+  wakeWebviewLoop();
   return res;
 }
 
@@ -5198,6 +5725,7 @@ function setVideoBgRemoved(enabled, { toast = false, persist = true } = {}) {
     renderer.setVideoBgRemoved(next);
   }
   syncNativePlayerV2ViewConfig();
+  wakeWebviewLoop();
   updateVideoBgRemovedUi();
   if (persist) {
     saveCurrentClipSceneTuning({ immediate: true });
@@ -5325,6 +5853,8 @@ function buildVrGazeMetaState(sampled) {
     usingNativeProxy: state.usingNativeProxy,
     serverPresets: state.serverPresets,
     diagInfo: state.diagInfo,
+    tokenSyncStatus: state.tokenSyncStatus,
+    tokenSyncSummary: state.tokenSyncSummary,
   };
 }
 
@@ -5457,7 +5987,12 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     quatRotateVec3(_forwardWorld, vrPose.quat, _forwardLocal);
     const cap = renderer.getCapsuleWorldLayout();
     const gazeSampled = vrPose.fromNative
-      ? { ...sampled, pos: vrPose.pos, quat: vrPose.quat }
+      ? {
+          ...sampled,
+          pos: vrPose.pos,
+          quat: vrPose.quat,
+          trackingState: state.nativePoseTelemetry?.trackingState || sampled.trackingState,
+        }
       : sampled;
     gazeState = vrBoxUi.updateGaze(
       now,
@@ -5743,6 +6278,13 @@ function setEnvironment(rawEnvId) {
   pendingInitialEnvParam = '';
   if (!captureMode && !evalMode) {
     persistDualPref(LAST_ENV_STORAGE_KEY, next);
+    if (changed && state._bootInitialLoadDone && !state._applyingRemoteTokenSync) {
+      state._lastLocalActiveTs = Math.max(Date.now(), (Number(state._lastRemoteActiveTs) || 0) + 1, (Number(state._lastLocalActiveTs) || 0) + 1);
+      persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(state._lastLocalActiveTs));
+      if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+        tokenPoseSync.notifyLocalChange({ immediate: false, dirtyActive: true });
+      }
+    }
   }
   syncPoseTranslationGain(vrBoxUi.getCalib());
   renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
@@ -6390,6 +6932,7 @@ function togglePlacementModal(open) {
     if (vrBoxUi.serverOpen) vrBoxUi.toggleServerModal(false);
     syncHdrTuningUi();
     syncPlacementUi();
+    syncTokenSyncUi();
   } else {
     if (hdrTuneModalEl && hdrTuneModalEl.tagName === 'DETAILS' && hdrTuneModalEl.open) {
       hdrTuneModalEl.open = false;
@@ -6530,8 +7073,10 @@ async function setViewMode(mode) {
     clearNativeV2ManualHeadPoseOnly();
     pushNativeV2ManualOffset(preservedHomePose);
   }
+  poseController?.setDirectNativeConsumerActive?.(true);
   syncNativePlayerV2ViewConfig();
   syncNativePlayerV2Avatars();
+  wakeWebviewLoop();
   updateVrButton();
 
   if (next === 'sbs') {
@@ -6681,6 +7226,7 @@ function toggleReplayDemo() {
   updateReplayButton();
   updatePoseHud(true);
   if (state.ready) renderCurrentFrame(false);
+  wakeWebviewLoop();
   return state.replayActive;
 }
 
@@ -6859,6 +7405,7 @@ async function captureRafPngDataUrl(timeoutMs = 3000) {
       resolve(dataUrl);
     };
     state._pendingRafPngResolve = finish;
+    wakeWebviewLoop();
   });
 }
 
@@ -7139,6 +7686,24 @@ function handleVrAction(actionId, payload = null) {
       break;
     case 'resetClipSceneSmartDefault':
       resetCurrentClipSceneToSmartDefault({ toast: true });
+      break;
+    case 'pullRemoteTokenSync':
+      vrBoxUi.showToast('正在同步手机摆位...', 1800);
+      tokenPoseSync.pullNow({ forceFull: true, applyFocus: true, silent: true }).then((res) => {
+        if (res?.ok && res.changed) {
+          vrBoxUi.showToast('已同步手机摆位与 6DoF 视角', 2400);
+        } else if (res?.ok && res.rev > 0) {
+          vrBoxUi.showToast('已是最新手机摆位', 2000);
+        } else if (res?.unsupported) {
+          vrBoxUi.showToast('当前服务器暂不支持同步', 2400);
+        } else if (res?.ok) {
+          vrBoxUi.showToast('暂无可同步的手机摆位', 2200);
+        } else {
+          vrBoxUi.showToast(`同步失败: ${res?.error || '网络不可用'}`, 2400);
+        }
+      }).catch(() => {
+        vrBoxUi.showToast('同步手机摆位失败', 2200);
+      });
       break;
     case 'moveZ':
       moveInteractivePose(0, 0, Number(payload) || 0);
@@ -7668,6 +8233,13 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
         if (activeLoadAbort === ac) activeLoadAbort = null;
         if (!captureMode && !evalMode && state.clipId) {
           persistDualPref(LAST_CLIP_STORAGE_KEY, state.clipId);
+          if (!state._applyingRemoteTokenSync && state._bootInitialLoadDone) {
+            state._lastLocalActiveTs = Math.max(Date.now(), (Number(state._lastRemoteActiveTs) || 0) + 1, (Number(state._lastLocalActiveTs) || 0) + 1);
+            persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(state._lastLocalActiveTs));
+            if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+              tokenPoseSync.notifyLocalChange({ immediate: false, dirtyActive: true });
+            }
+          }
         }
         const clipAspectV2 = (meta.src_width || 1) / Math.max(1, meta.src_height || 1);
         const isLandscapeV2 = clipAspectV2 >= 1.25;
@@ -7900,6 +8472,13 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   updateAudioButtonHud();
   if (!captureMode && !evalMode && state.clipId) {
     persistDualPref(LAST_CLIP_STORAGE_KEY, state.clipId);
+    if (!state._applyingRemoteTokenSync && state._bootInitialLoadDone) {
+      state._lastLocalActiveTs = Math.max(Date.now(), (Number(state._lastRemoteActiveTs) || 0) + 1, (Number(state._lastLocalActiveTs) || 0) + 1);
+      persistDualPref(LAST_ACTIVE_TS_STORAGE_KEY, String(state._lastLocalActiveTs));
+      if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+        tokenPoseSync.notifyLocalChange({ immediate: false, dirtyActive: true });
+      }
+    }
   }
   const hasExplicitUrlPose = (
     qs.get('dx') !== null || qs.get('dy') !== null || qs.get('dz') !== null ||
@@ -7998,6 +8577,7 @@ async function populateLibrarySelect({ forceNetwork = false } = {}) {
     cached.origin === state.serverBaseUrl &&
     Date.now() - cached.ts < 10000
   ) {
+    state.serverSupportsTokenSync = Boolean(cached.tokenSync);
     state._prefetchedLibraryCache = null;
     return applyLibraryClips(cached.clips);
   }
@@ -8013,6 +8593,7 @@ async function populateLibrarySelect({ forceNetwork = false } = {}) {
       return [];
     }
     const data = await res.json();
+    state.serverSupportsTokenSync = Boolean(data?.tokenSync || data?.capabilities?.tokenSync);
     const clips = Array.isArray(data.clips) ? data.clips : (Array.isArray(data.assets) ? data.assets : []);
     return applyLibraryClips(clips);
   } catch (err) {
@@ -8032,6 +8613,10 @@ async function reloadLibraryAndCurrentClip() {
       targetClip = chooseInitialClipForDevice(clips);
     }
     if (targetClip) await loadClip(targetClip);
+    if (typeof tokenPoseSync !== 'undefined' && tokenPoseSync) {
+      if (tokenPoseSync._running) tokenPoseSync.onServerReconnected().catch(() => {});
+      else tokenPoseSync.start();
+    }
   } catch (err) {
     state.error = err;
     showError(err.message || String(err));
@@ -8083,6 +8668,7 @@ async function runRealtimeBench(durationSec = 2.0) {
   });
 
   state._benchActive = false;
+  wakeWebviewLoop();
   const totalSec = Math.max(0.001, (performance.now() - t0) / 1000);
   const q1 = (!usingNativeMedia && video.getVideoPlaybackQuality)
     ? video.getVideoPlaybackQuality()
@@ -8151,7 +8737,149 @@ function updateSpatialAudioFrame() {
   });
 }
 
+function hasConnectedGamepad() {
+  try {
+    const pads = navigator.getGamepads?.();
+    if (!pads) return false;
+    for (let i = 0; i < pads.length; i++) {
+      if (pads[i]) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
+function isSbsVrOverlayInteractiveNow() {
+  // Non-native transparent WebGL2 overlay fallback still requires active WebView rAF in SBS.
+  if (!isNativeVrOverlayActive()) return true;
+  // Ensure at least one initial SBS frame clears WebGL canvas & registers native VR overlay quads.
+  if (!state._nativeVrOverlaySentActive) return true;
+  if (
+    vrBoxUi._dockVisible
+    || Boolean(vrBoxUi.activePanel)
+    || vrBoxUi.touchPanelOpen
+    || vrBoxUi.calibOpen
+    || vrBoxUi.serverOpen
+  ) {
+    return true;
+  }
+  const now = performance.now();
+  if (Number(vrBoxUi._toastUntilMs || 0) > now) return true;
+  const gs = vrBoxUi.gazeState;
+  if (gs && (
+    (gs.capsuleAlpha || 0) > 0.002
+    || (gs.drawerAlpha || 0) > 0.002
+    || (gs.recenterAlpha || 0) > 0.002
+    || Boolean(gs.reticleVisible)
+    || (gs.dwellProgress || 0) > 0.001
+  )) {
+    return true;
+  }
+  // Looking down toward the folded leg-view summon badge -> wake 60fps immediately for zero-lag dwell!
+  if (_lastNativeVrFwdY < -0.26) return true;
+  if (hasConnectedGamepad()) return true;
+  return false;
+}
+
+function runIdleNativeSbsGazeStep() {
+  if (!state.nativePlayerV2Active || state.viewMode !== 'sbs' || captureMode || state._benchActive) return;
+  const now = performance.now();
+  const dtSec = _lastIdleSbsGazeMs > 0
+    ? Math.max(0.008, Math.min(0.12, (now - _lastIdleSbsGazeMs) * 0.001))
+    : (1 / 12);
+  _lastIdleSbsGazeMs = now;
+  _webviewSbsIdleTicks++;
+  try {
+    const bulletStandbyReady = Boolean(state.bulletActive && state.meta && renderer?.bulletTime?.ready);
+    if (state.ready || bulletStandbyReady) {
+      renderCurrentFrame(false, dtSec);
+      updateSpatialAudioFrame();
+      updateTheaterDim(dtSec);
+    }
+  } catch (err) {
+    console.error('[micro6dof] idle SBS gaze step error (recovered):', err);
+  }
+  if (needsActiveWebviewRaf()) {
+    wakeWebviewLoop();
+  }
+}
+
+function needsActiveWebviewRaf() {
+  if (!state.nativePlayerV2Active || captureMode || state._benchActive || !state.ready) {
+    return true;
+  }
+  if (state.viewMode === 'sbs' && isSbsVrOverlayInteractiveNow()) return true;
+  if (state.replayActive) return true;
+  if (state._pendingRafPngResolve) return true;
+  if (renderer?.avatarManager?.isSpeaking?.()) return true;
+  const dimTarget = computeTheaterDimTarget();
+  const dimTargetClamped = +Math.max(0.2, Math.min(1.0, Number(dimTarget) || 1.0)).toFixed(3);
+  if (Math.abs(dimTarget - theaterDimValue) >= 0.002 || Math.abs(theaterDimPushed - dimTargetClamped) > 1e-4) {
+    return true;
+  }
+  return false;
+}
+
+function needsSlowWebviewTimer() {
+  if (!state.nativePlayerV2Active || !state.ready || captureMode) return false;
+  if (spatialAudio.ctx && spatialAudio.ctx.state === 'running' && spatialAudio.isEnabled?.()) return true;
+  if (devTelemetryVisible && !state.hudHidden && !document.body.classList.contains('is-hud-hidden') && state.viewMode !== 'sbs') {
+    return true;
+  }
+  return false;
+}
+
+function runSlowWebviewHousekeepingTick() {
+  _webviewSlowTimerId = 0;
+  _webviewSlowTimerTicks++;
+  try {
+    if (needsActiveWebviewRaf()) {
+      scheduleNextWebviewTick();
+      return;
+    }
+    if (devTelemetryVisible) {
+      updatePoseHud(false);
+    }
+    updateSpatialAudioFrame();
+    updateTheaterDim(0.25);
+  } catch (err) {
+    console.error('[micro6dof] slow webview tick error (recovered):', err);
+  } finally {
+    scheduleNextWebviewTick();
+  }
+}
+
+function scheduleNextWebviewTick() {
+  if (_webviewRafId || _webviewSlowTimerId) return;
+  if (needsActiveWebviewRaf()) {
+    _webviewRafParked = false;
+    _webviewLoopMode = 'raf';
+    _webviewRafId = requestAnimationFrame(rafLoop);
+    return;
+  }
+  if (needsSlowWebviewTimer()) {
+    _webviewRafParked = false;
+    _webviewLoopMode = 'slow_timer';
+    _webviewSlowTimerId = setTimeout(runSlowWebviewHousekeepingTick, 250);
+    return;
+  }
+  _webviewRafParked = true;
+  _webviewLoopMode = 'parked';
+}
+
+function wakeWebviewLoop() {
+  if (!_webviewLoopStarted) return;
+  if (_webviewSlowTimerId && needsActiveWebviewRaf()) {
+    clearTimeout(_webviewSlowTimerId);
+    _webviewSlowTimerId = 0;
+  }
+  if (!_webviewRafId && !_webviewSlowTimerId) {
+    scheduleNextWebviewTick();
+  }
+}
+
 function rafLoop(now) {
+  _webviewRafId = 0;
+  _webviewRafTicks++;
   try {
     const dtSec = recordFrameDelta(now);
     if (!state._benchActive) {
@@ -8170,7 +8898,7 @@ function rafLoop(now) {
   } catch (err) {
     console.error('[micro6dof] rafLoop frame error (recovered):', err);
   } finally {
-    requestAnimationFrame(rafLoop);
+    scheduleNextWebviewTick();
   }
 }
 
@@ -8211,6 +8939,9 @@ window.__MICRO6DOF_TEST__ = {
   getMonoHomePose: () => ({ ...state.monoHomePose }),
   getClipSceneTuning: (clipId = state.clipId, envId = state.envId) => getSavedClipSceneTuning(clipId, envId),
   resetCurrentClipSceneToSmartDefault: (opts = {}) => resetCurrentClipSceneToSmartDefault({ toast: false, ...opts }),
+  getTokenSyncStatus: () => tokenPoseSync.getStatus(),
+  pushTokenSyncNow: (opts = {}) => tokenPoseSync.pushNow(opts),
+  pullTokenSyncNow: (opts = {}) => tokenPoseSync.pullNow(opts),
   setDisplayOrientation: (mode, opts = {}) => applyDisplayOrientationMode(mode, { persist: opts.persist !== false, toast: false }),
   getDisplayOrientation: () => state.orientationMode,
   getLastWatchedState: () => ({ clipId: readSavedLastClipId(), envId: readSavedLastEnvId() }),
@@ -8245,8 +8976,19 @@ window.__MICRO6DOF_TEST__ = {
   getAvatarHdrState: () => renderer?.avatarManager?.getHdrUniformsSnapshot?.() || null,
   setPlacementTarget: (targetId) => setPlacementTarget(targetId),
   getPlacementTarget: () => state.placementTarget || 'video',
-  speakAvatar: (instanceId, text, opts = {}) => renderer?.avatarManager?.speakAvatar?.(instanceId, text, opts),
+  speakAvatar: (instanceId, text, opts = {}) => {
+    const r = renderer?.avatarManager?.speakAvatar?.(instanceId, text, opts);
+    wakeWebviewLoop();
+    return r;
+  },
   stopAvatarSpeech: () => renderer?.avatarManager?.stopSpeech?.(),
+  getWebviewRafState: () => ({
+    parked: Boolean(_webviewRafParked),
+    mode: _webviewLoopMode,
+    rafTicks: _webviewRafTicks,
+    timerTicks: _webviewSlowTimerTicks,
+    sbsIdleTicks: _webviewSbsIdleTicks,
+  }),
   setShowAvatarsInVr: (enabled) => {
     const res = renderer?.avatarManager?.setShowAvatarsInVr?.(enabled);
     syncNativePlayerV2ViewConfig();
@@ -8265,8 +9007,8 @@ window.__MICRO6DOF_TEST__ = {
   getSpatialAudioEngine: () => spatialAudio,
   getTheaterDim: () => ({ level: theaterDimLevel, value: theaterDimValue, target: computeTheaterDimTarget() }),
   setTheaterDimLevel: (lv) => setTheaterDimLevel(lv),
-  forceTheaterDimPlaying: (on) => { theaterDimForce = on === null || on === undefined ? null : Boolean(on); return theaterDimForce; },
-  setSpatialAudioEnabled: (on) => { spatialAudio.unlock(); const r = spatialAudio.setEnabled(on); updateAmbienceButtonHud(); return r; },
+  forceTheaterDimPlaying: (on) => { theaterDimForce = on === null || on === undefined ? null : Boolean(on); wakeWebviewLoop(); return theaterDimForce; },
+  setSpatialAudioEnabled: (on) => { spatialAudio.unlock(); const r = spatialAudio.setEnabled(on); updateAmbienceButtonHud(); wakeWebviewLoop(); return r; },
   getEnvironment: () => state.envId,
   setVrCalib: (partial) => {
     const clean = (partial && typeof partial === 'object') ? { ...partial } : partial;
@@ -8385,6 +9127,7 @@ window.__MICRO6DOF_TEST__ = {
     state.replayActive = Boolean(res.ok);
     updateReplayButton();
     if (state.ready) renderCurrentFrame(false);
+    wakeWebviewLoop();
     return res;
   },
   stopReplayTrace: () => {
@@ -9038,6 +9781,14 @@ bindElClick('btn-placement-close', () => togglePlacementModal(false));
 bindElClick('btn-placement-align', () => recenterAll());
 bindElClick('btn-placement-reset', () => resetActivePlacementTarget({ persist: true, alignManualView: false, toast: true }));
 bindElClick('btn-placement-smart-reset', () => resetCurrentClipSceneToSmartDefault({ toast: true }));
+bindElClick('btn-sync-push-now', () => { triggerManualTokenSyncPush(btnSyncPushNow).catch(() => {}); });
+bindElClick('btn-sync-pull-now', () => { triggerManualTokenSyncPull(btnSyncPullNow).catch(() => {}); });
+if (btnDragPlacePushSync) {
+  btnDragPlacePushSync.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    triggerManualTokenSyncPush(btnDragPlacePushSync).catch(() => {});
+  });
+}
 bindElClick('btn-orientation-mode', () => cycleDisplayOrientationMode({ persist: true, toast: true }));
 for (const oriBtn of Array.from(document.querySelectorAll('.orient-mode-btn'))) {
   oriBtn.addEventListener('click', () => {
@@ -9368,7 +10119,7 @@ async function probeServerCandidate(parsed, displayPlugin, hasNativeProxy, timeo
     if (!res.ok) return { ok: false, usedProxy };
     const data = await res.json();
     const clips = Array.isArray(data?.clips) ? data.clips : (Array.isArray(data?.assets) ? data.assets : []);
-    return { ok: clips.length > 0, clips, usedProxy };
+    return { ok: clips.length > 0, clips, tokenSync: Boolean(data?.tokenSync || data?.capabilities?.tokenSync), usedProxy };
   } catch (_) {
     clearTimeout(libTimer);
     return { ok: false, usedProxy };
@@ -9422,12 +10173,14 @@ async function discoverFastLanServerFirst() {
         state.serverBaseUrl = parsed.origin;
         state.serverDisplayUrl = parsed.displayUrl || parsed.origin;
         state.serverToken = parsed.token || '';
+        state.serverSupportsTokenSync = Boolean(r.tokenSync);
         state._prefetchedLibraryCache = Array.isArray(r.clips) && r.clips.length > 0
-          ? { origin: parsed.origin, clips: r.clips, ts: Date.now() }
+          ? { origin: parsed.origin, clips: r.clips, tokenSync: Boolean(r.tokenSync), ts: Date.now() }
           : null;
         persistDualPref(SERVER_STORAGE_KEY, state.serverDisplayUrl);
         persistDualPref(SERVER_TOKEN_STORAGE_KEY, state.serverToken);
         await syncNativeRemoteServerProxy();
+        tokenPoseSync.onServerReconnected().catch(() => {});
         refreshOnlineSpatialRooms({ force: true }).catch(() => {});
         state.serverStatusText = `已直连局域网 (极速): ${parsed.origin}`;
         vrBoxUi.setServerModalState(state.serverDisplayUrl, state.serverStatusText);
@@ -9495,12 +10248,14 @@ async function autoDiscoverWorkingServer() {
         state.serverBaseUrl = parsed.origin;
         state.serverDisplayUrl = parsed.displayUrl || parsed.origin;
         state.serverToken = parsed.token || '';
+        state.serverSupportsTokenSync = Boolean(r.tokenSync);
         state._prefetchedLibraryCache = Array.isArray(r.clips) && r.clips.length > 0
-          ? { origin: parsed.origin, clips: r.clips, ts: Date.now() }
+          ? { origin: parsed.origin, clips: r.clips, tokenSync: Boolean(r.tokenSync), ts: Date.now() }
           : null;
         persistDualPref(SERVER_STORAGE_KEY, state.serverDisplayUrl);
         persistDualPref(SERVER_TOKEN_STORAGE_KEY, state.serverToken);
         await syncNativeRemoteServerProxy();
+        tokenPoseSync.onServerReconnected().catch(() => {});
         refreshOnlineSpatialRooms({ force: true }).catch(() => {});
         state.serverStatusText = isLan
           ? `已自动连接局域网: ${parsed.origin}`
@@ -9719,7 +10474,8 @@ async function runIosSimSmoke() {
     }
   }
   syncOtaStatusDisplay();
-  requestAnimationFrame(rafLoop);
+  _webviewLoopStarted = true;
+  wakeWebviewLoop();
   if (otaUpdater && typeof otaUpdater.notifyReady === 'function') {
     await otaUpdater.notifyReady().catch(() => {});
   } else {
@@ -9811,6 +10567,8 @@ async function runIosSimSmoke() {
       targetClip = chooseInitialClipForDevice(clips);
     }
     if (!targetClip) {
+      state._bootInitialLoadDone = true;
+      tokenPoseSync.start();
       if (state.viewMode === 'sbs' && !captureMode) {
         // Never deadlock in SBS VR when offline: open 3D Panel F (Server & Discovery) immediately!
         vrBoxUi.openPanel('server', { subTab: 'presets' });
@@ -9820,7 +10578,11 @@ async function runIosSimSmoke() {
       throw new Error('No Micro-6DoF clips found in spatial library');
     }
     await loadClip(targetClip);
+    state._bootInitialLoadDone = true;
+    tokenPoseSync.start();
   } catch (err) {
+    state._bootInitialLoadDone = true;
+    tokenPoseSync.start();
     state.error = err;
     if (state.viewMode === 'sbs' && !captureMode) {
       vrBoxUi.openPanel('server', { subTab: 'presets' });

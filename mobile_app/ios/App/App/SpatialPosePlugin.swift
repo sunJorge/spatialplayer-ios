@@ -55,6 +55,11 @@ public protocol SpatialNativePoseConsumer: AnyObject {
         imuHz: Double
     )
     func onNativeTrackingReset(reason: String, mode: String)
+    var prefersDirectNativePoseOnly: Bool { get }
+}
+
+public extension SpatialNativePoseConsumer {
+    var prefersDirectNativePoseOnly: Bool { false }
 }
 
 @objc(SpatialPosePlugin)
@@ -264,8 +269,14 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     private var imuWindowSamples: Int = 0
     private var imuBatchSamples: [[Double]] = []
     private var hasLinAccSample: Bool = false
-    private var lastLinAcc: [Double] = [0.0, 0.0, 0.0]
+    private var lastLinAccX: Double = 0.0
+    private var lastLinAccY: Double = 0.0
+    private var lastLinAccZ: Double = 0.0
     private var lastLinAccMag: Double = 0.0
+    private var lastBridgePoseEmitMs: Double = 0.0
+    private var lastBridgePoseState: String = ""
+    private var lastBridgePoseReason: String = ""
+    private var lastBridgePoseDof: Int = -1
     private var linAccOnlyStreamActive: Bool = false
     private var lastRawGyroDev: SIMD3<Double> = .zero
     private var lastRawGyroTsSec: TimeInterval = 0.0
@@ -843,6 +854,8 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     ) {
         stateLock.lock()
         let active = running && sessionToken == token
+        let scanActive = roomScanOverrideActive
+        let modeSnap = activeMode
         stateLock.unlock()
         guard active else { return }
 
@@ -862,7 +875,8 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             poseHz: poseHz
         )
 
-        nativePoseConsumer?.onNativePoseSample(
+        let consumer = nativePoseConsumer
+        consumer?.onNativePoseSample(
             monoMs: monoMs,
             cameraTimestampMs: cameraTimestampMs,
             coordinateSystem: coordinateSystem,
@@ -879,6 +893,28 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             relocalized: relocalized,
             dof: dof
         )
+
+        // When Native Metal V2 consumes 60Hz pose directly in Swift (and room scan / replay are inactive),
+        // throttle WebView bridge "pose" IPC from 60Hz -> 1Hz heartbeat (+ immediate state/dof/relocalized transitions).
+        let directOnly = (consumer?.prefersDirectNativePoseOnly == true) && !scanActive && (modeSnap != "replay")
+        if directOnly {
+            stateLock.lock()
+            let stateChanged = relocalized
+                || (stateStr != lastBridgePoseState)
+                || (reasonStr != lastBridgePoseReason)
+                || (dof != lastBridgePoseDof)
+            let due = stateChanged || (lastBridgePoseEmitMs <= 0.0) || ((monoMs - lastBridgePoseEmitMs) >= 1000.0)
+            if due {
+                lastBridgePoseEmitMs = monoMs
+                lastBridgePoseState = stateStr
+                lastBridgePoseReason = reasonStr
+                lastBridgePoseDof = dof
+            }
+            stateLock.unlock()
+            if !due {
+                return
+            }
+        }
 
         let payload: [String: Any] = [
             "t": monoMs,
@@ -907,7 +943,9 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         imuBatchSamples.removeAll(keepingCapacity: true)
         imuBatchSamples.reserveCapacity(4)
         hasLinAccSample = false
-        lastLinAcc = [0.0, 0.0, 0.0]
+        lastLinAccX = 0.0
+        lastLinAccY = 0.0
+        lastLinAccZ = 0.0
         lastLinAccMag = 0.0
         lastRawGyroDev = .zero
         lastRawGyroTsSec = 0.0
@@ -960,7 +998,9 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                     ax = -ayDev; ay = axDev
                 }
                 let mag = sqrt(ax * ax + ay * ay + az * az)
-                self.lastLinAcc = [ax, ay, az]
+                self.lastLinAccX = ax
+                self.lastLinAccY = ay
+                self.lastLinAccZ = az
                 self.lastLinAccMag = mag.isFinite ? mag : 0.0
                 self.hasLinAccSample = true
                 self.stateLock.unlock()
@@ -1031,10 +1071,28 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
 
             let tMs = tsSec * 1000.0
             let linAccMagForNative = self.hasLinAccSample ? self.lastLinAccMag : 0.0
+            let scanActiveSnap = self.roomScanOverrideActive
+            let consumer = self.nativePoseConsumer
+            let directOnlyImu = (consumer?.prefersDirectNativePoseOnly == true) && !scanActiveSnap
+            if directOnlyImu {
+                if !self.imuBatchSamples.isEmpty {
+                    self.imuBatchSamples.removeAll(keepingCapacity: true)
+                }
+                self.stateLock.unlock()
+                consumer?.onNativeImuSample(
+                    tMs: tMs,
+                    wx: gx,
+                    wy: gy,
+                    wz: gz,
+                    linAccMag: linAccMagForNative,
+                    imuHz: currentImuHz
+                )
+                return
+            }
             self.imuBatchSamples.append([tMs, gx, gy, gz])
             if self.imuBatchSamples.count < 4 {
                 self.stateLock.unlock()
-                self.nativePoseConsumer?.onNativeImuSample(
+                consumer?.onNativeImuSample(
                     tMs: tMs,
                     wx: gx,
                     wy: gy,
@@ -1047,11 +1105,11 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
             let batchToSend = self.imuBatchSamples
             self.imuBatchSamples = []
             self.imuBatchSamples.reserveCapacity(4)
-            let linAccSnap = self.hasLinAccSample ? self.lastLinAcc : nil
+            let linAccSnap: [Double]? = self.hasLinAccSample ? [self.lastLinAccX, self.lastLinAccY, self.lastLinAccZ] : nil
             let linAccMagSnap = self.hasLinAccSample ? self.lastLinAccMag : nil
             self.stateLock.unlock()
 
-            self.nativePoseConsumer?.onNativeImuSample(
+            consumer?.onNativeImuSample(
                 tMs: tMs,
                 wx: gx,
                 wy: gy,
@@ -1986,6 +2044,10 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         deviceMotion3DofActive = false
         replayLoopActive = false
         measuredPoseHz = 0.0
+        lastBridgePoseEmitMs = 0.0
+        lastBridgePoseState = ""
+        lastBridgePoseReason = ""
+        lastBridgePoseDof = -1
         stateLock.unlock()
 
         recordLock.lock()
@@ -2008,6 +2070,10 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
         currentTrackingState = "stopped"
         currentFailureReason = "none"
         measuredPoseHz = 0.0
+        lastBridgePoseEmitMs = 0.0
+        lastBridgePoseState = ""
+        lastBridgePoseReason = ""
+        lastBridgePoseDof = -1
         stateLock.unlock()
 
         recordLock.lock()

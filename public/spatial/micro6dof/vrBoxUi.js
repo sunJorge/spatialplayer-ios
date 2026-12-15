@@ -2169,6 +2169,18 @@ export class Micro6dofVrBoxUi {
       const oriMode = String(metaState.orientationMode || 'landscape_right');
       const oriLbl = oriMode === 'landscape_left' ? '横屏: 顶右(反转)' : (oriMode === 'auto' ? '横屏: 自动旋转' : '横屏: 顶左(锁定)');
       rects.push({ key: 'drw:calOri', x: 548, y: 18, w: 268, h: 48, label: oriLbl, action: 'cycleDisplayOrientation', active: oriMode !== 'landscape_right', font: '700 18px sans-serif' });
+      rects.push({
+        key: 'drw:calPullSync',
+        x: 826,
+        y: 18,
+        w: 170,
+        h: 48,
+        label: '☁ 同步手机摆位',
+        action: 'pullRemoteTokenSync',
+        bgColor: 'rgba(14, 165, 233, 0.28)',
+        accentColor: 'rgba(14, 165, 233, 0.42)',
+        font: '700 18px sans-serif',
+      });
 
       if (this.calibSubTab === 'placement') {
         const pl = sanitizePlacementPose(metaState.placementPose || DEFAULT_PLACEMENT_POSE);
@@ -2576,7 +2588,17 @@ export class Micro6dofVrBoxUi {
         const proxyStr = metaState.usingNativeProxy ? '原生流式代理' : '直连';
         ctx.fillText(`当前服务器: ${truncText(curUrl, 46)}  (${proxyStr})`, 30, 94, DRAWER_W - 60);
         ctx.fillStyle = metaState.serverOnline ? '#86efac' : '#fca5a5';
-        ctx.fillText(`连接状态: ${metaState.serverStatusText || (metaState.serverOnline ? '已连接' : '未连接')}`, 30, 124, DRAWER_W - 60);
+        const connLine = `连接状态: ${metaState.serverStatusText || (metaState.serverOnline ? '已连接' : '未连接')}`;
+        if (metaState.tokenSyncSummary) {
+          ctx.fillText(connLine, 30, 124, 480);
+          ctx.textAlign = 'right';
+          ctx.fillStyle = metaState.tokenSyncStatus?.state === 'synced' ? '#7dd3fc' : 'rgba(203, 213, 225, 0.9)';
+          ctx.font = '700 20px sans-serif';
+          ctx.fillText(truncText(metaState.tokenSyncSummary, 34), DRAWER_W - 30, 124, 460);
+          ctx.textAlign = 'left';
+        } else {
+          ctx.fillText(connLine, 30, 124, DRAWER_W - 60);
+        }
       } else if (this.serverSubTab === 'keyboard') {
         roundRectPath(ctx, 24, 82, DRAWER_W - 48, 56, 14);
         ctx.fillStyle = 'rgba(8, 12, 22, 0.94)';
@@ -3822,6 +3844,8 @@ export class Micro6dofVrBoxUi {
         metaState.diagInfo?.surfaceMode || '',
         metaState.diagInfo?.bundleStatus || '',
         metaState.diagInfo?.otaActionHint || '',
+        metaState.tokenSyncSummary || '',
+        metaState.tokenSyncStatus?.state || '',
       ].join('|');
       if (drwSig !== this._lastDrawDrawerSig) {
         this._lastDrawDrawerSig = drwSig;

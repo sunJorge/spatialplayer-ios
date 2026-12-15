@@ -1375,3 +1375,48 @@ body.is-capture .vr-divider {
 .cta-avatar-btn {
   border-color: rgba(125, 211, 252, 0.35);
 }
+
+/* Cross-Device Token Pose Sync Section & Actions */
+.token-sync-section {
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.token-sync-status {
+  color: #bae6fd;
+  line-height: 1.4;
+}
+
+.token-sync-actions {
+  margin-top: 2px;
+}
+
+.cta-sync-btn {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.32), rgba(56, 189, 248, 0.24));
+  border-color: rgba(125, 211, 252, 0.58);
+  color: #f0f9ff;
+}
+
+.cta-sync-btn:hover,
+.cta-sync-btn:active {
+  background: linear-gradient(135deg, rgba(14, 165, 233, 0.46), rgba(56, 189, 248, 0.36));
+  border-color: rgba(186, 230, 253, 0.85);
+}
+
+.cta-sync-btn:disabled {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+@media (max-width: 640px) {
+  .token-sync-section {
+    padding-top: 6px;
+    gap: 5px;
+  }
+  .token-sync-status {
+    font-size: 11px;
+  }
+}

@@ -254,6 +254,10 @@ export class SpatialAvatarManager {
     this._instances = []; // Array of runtime avatar instance records
     this._selectedInstanceId = null;
     this._nextSeq = 1;
+    this._lastPersistTs = 0;
+    this._suppressSyncTs = false;
+    this._applyingSyncedState = false;
+    this._onLocalPersist = null;
 
     // REQUIREMENT: Enter VR mode -> display added digital humans by default!
     this._showAvatarsInVr = true;
@@ -361,16 +365,79 @@ export class SpatialAvatarManager {
     }
   }
 
+  _releaseWebglResources() {
+    for (const inst of this._instances) {
+      if (inst.mixer) {
+        try { inst.mixer.stopAllAction(); } catch (_) {}
+        inst.mixer = null;
+      }
+      inst.actions.clear();
+      inst.activeActionName = '';
+      inst.morphMeshes = [];
+      if (inst.rootGroup) {
+        if (this._avatarRootGroup) {
+          this._avatarRootGroup.remove(inst.rootGroup);
+        }
+        inst.rootGroup = null;
+      }
+      inst.modelObj = null;
+      if (inst.shadowMesh) {
+        if (this._shadowGroup) {
+          this._shadowGroup.remove(inst.shadowMesh);
+        }
+        try { inst.shadowMesh.material?.dispose?.(); } catch (_) {}
+        inst.shadowMesh = null;
+      }
+      inst.loaded = true;
+    }
+    for (const rec of this._templateCache.values()) {
+      const root = rec?.gltf?.scene;
+      if (!root) continue;
+      try {
+        root.traverse((obj) => {
+          if (obj.isMesh) {
+            obj.geometry?.dispose?.();
+            const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+            for (const mat of mats) {
+              if (!mat) continue;
+              for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap']) {
+                mat[k]?.dispose?.();
+              }
+              mat.dispose?.();
+            }
+          }
+        });
+      } catch (_) {}
+    }
+    this._templateCache.clear();
+  }
+
   setExternalGpuManaged(flag) {
     const next = Boolean(flag);
     if (this._externalGpuManaged === next) return;
     this._externalGpuManaged = next;
     if (this._avatarRootGroup) this._avatarRootGroup.visible = !next;
     if (this._shadowGroup) this._shadowGroup.visible = !next;
+    if (next) {
+      this._releaseWebglResources();
+    } else if (this._avatarRootGroup) {
+      for (const inst of this._instances) {
+        if (!inst.rootGroup) {
+          const entry = this._catalog.get(inst.avatarId);
+          if (entry) {
+            this._attachWebglInstance(inst, entry).catch(() => {});
+          }
+        }
+      }
+    }
   }
 
   isExternalGpuManaged() {
     return this._externalGpuManaged;
+  }
+
+  isSpeaking() {
+    return Boolean(this._speechDriver?.active);
   }
 
   setAssetUrlResolver(fn) {
@@ -455,6 +522,18 @@ export class SpatialAvatarManager {
 
   get showAvatarsInVr() {
     return this._showAvatarsInVr;
+  }
+
+  get lastPersistTs() {
+    return this._lastPersistTs;
+  }
+
+  get isApplyingSyncedState() {
+    return this._applyingSyncedState;
+  }
+
+  setOnLocalPersist(cb) {
+    this._onLocalPersist = typeof cb === 'function' ? cb : null;
   }
 
   setShowAvatarsInVr(enabled) {
@@ -898,6 +977,10 @@ void main() {`
       : (Number.isFinite(Number(opts.yawDeg)) ? Number(opts.yawDeg) : slot.yawDeg);
     const scale = clampVal(Number(savedRoom?.scale ?? opts.scale) || 1.0, 0.45, 1.85);
     const instanceId = opts.instanceId ? String(opts.instanceId) : `av_${this._nextSeq++}`;
+    const seqMatch = /^av_(\d+)$/.exec(instanceId);
+    if (seqMatch) {
+      this._nextSeq = Math.max(this._nextSeq, Number(seqMatch[1]) + 1);
+    }
     const sameCount = this._instances.filter((x) => x.avatarId === entry.id).length + 1;
     const label = opts.label || (sameCount > 1 ? `${entry.label} #${sameCount}` : entry.label);
     const roomPlacements = (opts.roomPlacements && typeof opts.roomPlacements === 'object')
@@ -943,12 +1026,18 @@ void main() {`
       blinkNextAt: 2.0 + Math.random() * 2.5,
       blinkVal: 0,
       exprWeights: {},
+      _morphSettled: false,
+      _lastMorphExpr: String(opts.expression || entry.defaultExpression || 'neutral'),
     };
 
     this._instances.push(inst);
     this._selectedInstanceId = instanceId;
-    this._persistState();
-    this._emitChange();
+    if (!opts.skipPersist) {
+      this._persistState();
+    }
+    if (!opts.skipEmit) {
+      this._emitChange();
+    }
 
     if (!this._externalGpuManaged && this._avatarRootGroup) {
       await this._attachWebglInstance(inst, entry);
@@ -959,8 +1048,8 @@ void main() {`
   async _attachWebglInstance(inst, entry) {
     try {
       const tpl = await this._loadGlbTemplate(entry);
-      // Verify instance wasn't removed while loading
-      if (!this._instances.includes(inst)) return;
+      // Verify instance wasn't removed or handed off to Native GPU while loading
+      if (!this._instances.includes(inst) || this._externalGpuManaged) return;
       const cloned = this._cloneSkinnedObject ? this._cloneSkinnedObject(tpl.gltf.scene) : tpl.gltf.scene.clone(true);
       const group = new THREE.Group();
       group.name = `AvatarInstance_${inst.instanceId}`;
@@ -972,6 +1061,7 @@ void main() {`
         if (obj.isMesh) {
           obj.frustumCulled = false;
           if (obj.morphTargetDictionary && obj.morphTargetInfluences) {
+            obj._morphEntries = Object.entries(obj.morphTargetDictionary);
             morphMeshes.push(obj);
           }
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -1131,6 +1221,7 @@ void main() {`
     }
     if (patch.expression !== undefined) {
       inst.expression = String(patch.expression || 'neutral');
+      inst._morphSettled = false;
     }
     this._syncInstanceTransform(inst);
     if (persist) {
@@ -1171,7 +1262,7 @@ void main() {`
     return this._selectedInstanceId;
   }
 
-  removeAvatar(instanceId) {
+  removeAvatar(instanceId, { skipPersist = false, skipEmit = false } = {}) {
     const idx = this._instances.findIndex((x) => x.instanceId === String(instanceId || ''));
     if (idx < 0) return false;
     const [inst] = this._instances.splice(idx, 1);
@@ -1189,8 +1280,12 @@ void main() {`
     if (this._selectedInstanceId === inst.instanceId) {
       this._selectedInstanceId = this._instances[0]?.instanceId || null;
     }
-    this._persistState();
-    this._emitChange();
+    if (!skipPersist) {
+      this._persistState();
+    }
+    if (!skipEmit) {
+      this._emitChange();
+    }
     return true;
   }
 
@@ -1261,6 +1356,24 @@ void main() {`
    * Per-frame animation, expression, blink, and lip-sync update (WebGL2 + iOS speech sync).
    */
   tick(dtSec, nowSec, { isSbs = false, suppressForBullet3dgs = false, camera = null } = {}) {
+    if (this._externalGpuManaged) {
+      if (this._avatarRootGroup && this._avatarRootGroup.visible) this._avatarRootGroup.visible = false;
+      if (this._shadowGroup && this._shadowGroup.visible) this._shadowGroup.visible = false;
+      if (!this._speechDriver.active) return;
+      const dtExt = clampVal(Number(dtSec) || 1 / 60, 0.001, 0.08);
+      const nowMsExt = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      const speechSnapExt = this._speechDriver.evaluate(dtExt, nowMsExt);
+      if (this._onSpeechSync && speechSnapExt.active && (nowMsExt - this._lastSpeechSyncMs >= 33)) {
+        this._lastSpeechSyncMs = nowMsExt;
+        this._onSpeechSync({
+          active: true,
+          instanceId: speechSnapExt.instanceId,
+          progress: +speechSnapExt.progress.toFixed(3),
+          weights: speechSnapExt.weights,
+        });
+      }
+      return;
+    }
     if (camera) {
       this.syncViewerFillLight(camera);
     }
@@ -1281,6 +1394,7 @@ void main() {`
       // Evaluate automatic blink + expression preset + live speech visemes
       if (inst.morphMeshes.length > 0) {
         // Automatic natural blink every 2.8..5.2 seconds
+        const prevBlink = inst.blinkVal;
         if (nowSec >= inst.blinkNextAt) {
           const blinkPhase = (nowSec - inst.blinkNextAt) / 0.16;
           if (blinkPhase <= 1.0) {
@@ -1293,15 +1407,25 @@ void main() {`
           inst.blinkVal = 0;
         }
 
-        const exprPreset = AVATAR_EXPRESSION_PRESETS[inst.expression] || AVATAR_EXPRESSION_PRESETS.neutral;
         const isSpeakingThis = speechSnap.active && speechSnap.instanceId === inst.instanceId;
+        if (inst.blinkVal > 1e-4 || prevBlink > 1e-4 || isSpeakingThis || inst._lastMorphExpr !== inst.expression) {
+          inst._morphSettled = false;
+          inst._lastMorphExpr = inst.expression;
+        }
+        if (inst._morphSettled) continue;
+
+        const exprPreset = AVATAR_EXPRESSION_PRESETS[inst.expression] || AVATAR_EXPRESSION_PRESETS.neutral;
         const smoothAlpha = 1.0 - Math.exp(-dt * 14.0);
+        let maxResidual = 0;
 
         for (const mesh of inst.morphMeshes) {
           const dict = mesh.morphTargetDictionary;
           const inf = mesh.morphTargetInfluences;
           if (!dict || !inf) continue;
-          for (const [mName, mIdx] of Object.entries(dict)) {
+          const entries = mesh._morphEntries || (mesh._morphEntries = Object.entries(dict));
+          for (let ei = 0; ei < entries.length; ei++) {
+            const mName = entries[ei][0];
+            const mIdx = entries[ei][1];
             let tgt = Number(exprPreset[mName]) || 0;
             if (mName === 'eyeBlinkLeft' || mName === 'eyeBlinkRight') {
               tgt = Math.max(tgt, inst.blinkVal);
@@ -1314,22 +1438,19 @@ void main() {`
                 tgt = Math.min(1.0, tgt + speechSnap.weights[mName] * 0.5);
               }
             }
+            const clampedTgt = clampVal(tgt, 0, 1);
             const prev = inf[mIdx] || 0;
-            inf[mIdx] = prev + (clampVal(tgt, 0, 1) - prev) * smoothAlpha;
+            const diff = clampedTgt - prev;
+            const nextVal = Math.abs(diff) < 1e-4 ? clampedTgt : (prev + diff * smoothAlpha);
+            inf[mIdx] = nextVal;
+            const rem = Math.abs(clampedTgt - nextVal);
+            if (rem > maxResidual) maxResidual = rem;
           }
         }
+        if (maxResidual < 1e-4 && !isSpeakingThis && inst.blinkVal === 0) {
+          inst._morphSettled = true;
+        }
       }
-    }
-
-    // Stream live lip-sync viseme weights to iOS Metal at ~30Hz while speaking
-    if (this._externalGpuManaged && this._onSpeechSync && speechSnap.active && (nowMs - this._lastSpeechSyncMs >= 33)) {
-      this._lastSpeechSyncMs = nowMs;
-      this._onSpeechSync({
-        active: true,
-        instanceId: speechSnap.instanceId,
-        progress: +speechSnap.progress.toFixed(3),
-        weights: speechSnap.weights,
-      });
     }
   }
 
@@ -1408,40 +1529,229 @@ void main() {`
     };
   }
 
+  exportPersistableState() {
+    const saveable = this._instances
+      .filter((inst) => !this._catalog.get(inst.avatarId)?.isLocalCustom)
+      .map((inst) => ({
+        instanceId: inst.instanceId,
+        avatarId: inst.avatarId,
+        label: inst.label,
+        pos: [inst.pos[0], inst.pos[1], inst.pos[2]],
+        yawDeg: inst.yawDeg,
+        scale: inst.scale,
+        roomPlacements: inst.roomPlacements ? JSON.parse(JSON.stringify(inst.roomPlacements)) : {},
+        visible: Boolean(inst.visible),
+        animation: inst.animation,
+        expression: inst.expression,
+      }));
+    return {
+      v: 1,
+      ts: this._lastPersistTs || Date.now(),
+      showAvatarsInVr: Boolean(this._showAvatarsInVr),
+      instances: saveable,
+    };
+  }
+
   _persistState() {
-    if (typeof window === 'undefined' || !window.localStorage) return;
+    if (!this._suppressSyncTs) {
+      this._lastPersistTs = Date.now();
+    }
+    const payload = this.exportPersistableState();
+    const serialized = JSON.stringify(payload);
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem(AVATAR_STORAGE_KEY, serialized);
+      } catch (_) {}
+    }
     try {
-      const saveable = this._instances
-        .filter((inst) => !this._catalog.get(inst.avatarId)?.isLocalCustom)
-        .map((inst) => ({
-          instanceId: inst.instanceId,
-          avatarId: inst.avatarId,
-          label: inst.label,
-          pos: inst.pos,
-          yawDeg: inst.yawDeg,
-          scale: inst.scale,
-          roomPlacements: inst.roomPlacements || {},
-          visible: inst.visible,
-          animation: inst.animation,
-          expression: inst.expression,
-        }));
-      window.localStorage.setItem(
-        AVATAR_STORAGE_KEY,
-        JSON.stringify({
-          v: 1,
-          showAvatarsInVr: this._showAvatarsInVr,
-          instances: saveable,
-        })
-      );
+      window.__QIYU_NATIVE__?.savePref?.(AVATAR_STORAGE_KEY, serialized);
     } catch (_) {}
+    if (!this._suppressSyncTs && this._onLocalPersist) {
+      try {
+        this._onLocalPersist(payload);
+      } catch (_) {}
+    }
+  }
+
+  async applySyncedState(remoteAvatars, { force = false } = {}) {
+    if (!remoteAvatars || typeof remoteAvatars !== 'object') {
+      return { applied: false, changed: false };
+    }
+    const remoteTs = Number(remoteAvatars.ts) || 0;
+    if (!force && (remoteTs <= 0 || remoteTs <= this._lastPersistTs)) {
+      return { applied: false, changed: false };
+    }
+    const rawList = Array.isArray(remoteAvatars.instances)
+      ? remoteAvatars.instances.slice(0, MAX_SCENE_AVATARS)
+      : [];
+
+    const validTargets = [];
+    const targetById = new Map();
+    for (const raw of rawList) {
+      if (!raw || typeof raw !== 'object') continue;
+      const instanceId = String(raw.instanceId || '').trim();
+      const avatarId = String(raw.avatarId || '').trim();
+      if (!instanceId || !avatarId) continue;
+      if (targetById.has(instanceId)) continue;
+      const normalized = {
+        instanceId,
+        avatarId,
+        label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : '',
+        pos: Array.isArray(raw.pos) && raw.pos.length >= 3 ? raw.pos : null,
+        yawDeg: Number.isFinite(Number(raw.yawDeg)) ? Number(raw.yawDeg) : null,
+        scale: Number.isFinite(Number(raw.scale)) ? Number(raw.scale) : null,
+        roomPlacements: (raw.roomPlacements && typeof raw.roomPlacements === 'object' && !Array.isArray(raw.roomPlacements))
+          ? JSON.parse(JSON.stringify(raw.roomPlacements))
+          : {},
+        visible: raw.visible !== false,
+        animation: typeof raw.animation === 'string' && raw.animation.trim() ? raw.animation.trim() : '',
+        expression: typeof raw.expression === 'string' && raw.expression.trim() ? raw.expression.trim() : '',
+      };
+      targetById.set(instanceId, normalized);
+      validTargets.push(normalized);
+    }
+
+    let changed = false;
+    this._suppressSyncTs = true;
+    this._applyingSyncedState = true;
+    try {
+      if (typeof remoteAvatars.showAvatarsInVr === 'boolean' && remoteAvatars.showAvatarsInVr !== this._showAvatarsInVr) {
+        this._showAvatarsInVr = remoteAvatars.showAvatarsInVr;
+        changed = true;
+      }
+
+      // 1. Remove any non-custom instance that is no longer present (or switched avatarId)
+      const toRemove = this._instances.filter((inst) => {
+        if (this._catalog.get(inst.avatarId)?.isLocalCustom) return false;
+        const target = targetById.get(inst.instanceId);
+        return !target || target.avatarId !== inst.avatarId;
+      });
+      for (const inst of toRemove) {
+        this.removeAvatar(inst.instanceId, { skipPersist: true, skipEmit: true });
+        changed = true;
+      }
+
+      // 2. Update existing instances IN PLACE (zero GLB reload flicker) or add new ones
+      for (const item of validTargets) {
+        const existing = this._instances.find(
+          (x) => x.instanceId === item.instanceId && x.avatarId === item.avatarId
+        );
+        if (existing) {
+          const savedRoom = (item.roomPlacements && this._roomId && item.roomPlacements[this._roomId])
+            ? item.roomPlacements[this._roomId]
+            : null;
+          const rawPos = (savedRoom && Array.isArray(savedRoom.pos) && savedRoom.pos.length >= 3)
+            ? savedRoom.pos
+            : item.pos;
+          const nx = rawPos
+            ? +clampVal(Number(rawPos[0]) || 0, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3)
+            : existing.pos[0];
+          const ny = rawPos
+            ? +clampVal(Number.isFinite(Number(rawPos[1])) ? Number(rawPos[1]) : this._roomFloorY, this._roomBounds.minY, this._roomBounds.maxY).toFixed(3)
+            : existing.pos[1];
+          const nz = rawPos
+            ? +clampVal(Number(rawPos[2]) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3)
+            : existing.pos[2];
+
+          let nYaw = Number.isFinite(Number(savedRoom?.yawDeg))
+            ? Number(savedRoom.yawDeg)
+            : (item.yawDeg !== null ? item.yawDeg : existing.yawDeg);
+          while (nYaw > 180) nYaw -= 360;
+          while (nYaw < -180) nYaw += 360;
+          nYaw = +nYaw.toFixed(1);
+
+          const nScale = +clampVal(
+            Number.isFinite(Number(savedRoom?.scale))
+              ? Number(savedRoom.scale)
+              : (item.scale !== null ? item.scale : existing.scale),
+            0.45,
+            1.85
+          ).toFixed(2);
+          const nVis = Boolean(item.visible);
+          const nAnim = item.animation || existing.animation;
+          const nExpr = item.expression || existing.expression;
+          const nLabel = item.label || existing.label;
+
+          const prevRoomSig = JSON.stringify(existing.roomPlacements || {});
+          const nextRoomSig = JSON.stringify(item.roomPlacements || {});
+          const instChanged = (
+            Math.abs(nx - existing.pos[0]) > 1e-4 ||
+            Math.abs(ny - existing.pos[1]) > 1e-4 ||
+            Math.abs(nz - existing.pos[2]) > 1e-4 ||
+            Math.abs(nYaw - existing.yawDeg) > 1e-3 ||
+            Math.abs(nScale - existing.scale) > 1e-3 ||
+            nVis !== existing.visible ||
+            nAnim !== existing.animation ||
+            nExpr !== existing.expression ||
+            nLabel !== existing.label ||
+            prevRoomSig !== nextRoomSig
+          );
+
+          if (instChanged) {
+            existing.pos[0] = nx;
+            existing.pos[1] = ny;
+            existing.pos[2] = nz;
+            existing.yOffsetFromFloor = +(ny - this._roomFloorY).toFixed(3);
+            existing.yawDeg = nYaw;
+            existing.scale = nScale;
+            existing.roomPlacements = item.roomPlacements;
+            existing.visible = nVis;
+            existing.label = nLabel;
+            if (nAnim !== existing.animation) {
+              existing.animation = nAnim;
+              existing._preSpeechAnim = '';
+              this._applyInstanceAnimation(existing, existing.animation, false);
+            }
+            existing.expression = nExpr;
+            this._syncInstanceTransform(existing);
+            changed = true;
+          }
+        } else if (this._catalog.has(item.avatarId) && this._instances.length < MAX_SCENE_AVATARS) {
+          await this.addAvatar(item.avatarId, {
+            instanceId: item.instanceId,
+            pos: item.pos,
+            yawDeg: item.yawDeg,
+            scale: item.scale,
+            roomPlacements: item.roomPlacements,
+            visible: item.visible,
+            animation: item.animation || undefined,
+            expression: item.expression || undefined,
+            label: item.label || undefined,
+            skipPersist: true,
+            skipEmit: true,
+          });
+          changed = true;
+        }
+      }
+
+      if (remoteTs > 0) {
+        this._lastPersistTs = Math.max(this._lastPersistTs, remoteTs);
+      }
+      this._persistState();
+    } finally {
+      this._suppressSyncTs = false;
+      this._applyingSyncedState = false;
+    }
+
+    if (changed) {
+      this._emitChange();
+    }
+    return { applied: true, changed };
   }
 
   async restorePersistedState() {
     if (typeof window === 'undefined' || !window.localStorage) return;
+    this._suppressSyncTs = true;
     try {
       const raw = window.localStorage.getItem(AVATAR_STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw);
+      const savedTs = Number(parsed?.ts) || 0;
+      if (savedTs > 0) {
+        this._lastPersistTs = savedTs;
+      } else if (Array.isArray(parsed?.instances) && parsed.instances.length > 0) {
+        this._lastPersistTs = 1;
+      }
       if (typeof parsed?.showAvatarsInVr === 'boolean') {
         this._showAvatarsInVr = parsed.showAvatarsInVr;
       }
@@ -1449,6 +1759,7 @@ void main() {`
         for (const item of parsed.instances.slice(0, MAX_SCENE_AVATARS)) {
           if (item?.avatarId && this._catalog.has(item.avatarId)) {
             await this.addAvatar(item.avatarId, {
+              instanceId: item.instanceId || undefined,
               pos: item.pos,
               yawDeg: item.yawDeg,
               scale: item.scale,
@@ -1457,11 +1768,15 @@ void main() {`
               animation: item.animation,
               expression: item.expression,
               label: item.label,
+              skipPersist: true,
             });
           }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      this._suppressSyncTs = false;
+    }
   }
 
   _emitChange() {

@@ -6454,6 +6454,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   /** Claude branch: advance the living-environment clock (seconds). */
   tickAlive(timeSec) {
+    if (this._externalGpuManaged) return;
     this._tickSwitchFade();
     const u = this._panoMat?.uniforms;
     if (u?.uAliveTime) u.uAliveTime.value = (Number(timeSec) || 0) % 3600;

@@ -135,6 +135,7 @@
     <div class="drag-place-top-row">
       <div id="drag-place-target-row" class="drag-place-target-row" hidden aria-label="切换摆位对象"></div>
       <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位缩放 · 自动记忆</span>
+      <button id="btn-drag-place-push-sync" class="pill-btn cta-sync-btn" type="button" title="立即将当前画面、摆位与 6DoF 视角推送到同 Token 奇遇头显">☁ 推给奇遇</button>
       <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
     </div>
     <div id="drag-place-controls-row" class="drag-place-controls-row">
@@ -326,6 +327,7 @@
     <div id="server-url-status" class="modal-status"></div>
     <div id="ota-bundle-status" class="modal-status"></div>
     <div id="local-cache-status" class="modal-status"></div>
+    <div id="server-token-sync-status" class="modal-status"></div>
     <div class="modal-footer">
       <button id="btn-ota-check" class="pill-btn" type="button">🔄 检查热更新</button>
       <button id="btn-cache-clear" class="pill-btn" type="button">🧹 清理缓存</button>
@@ -478,6 +480,15 @@
         </div>
       </details>
       <div id="placement-memory-status" class="modal-status">已记忆到「正坐」：默认竖立（0°）</div>
+    </div>
+
+    <div class="vts-section token-sync-section">
+      <div class="vts-title">同 Token 跨设备同步（手机调校 → 奇遇自动同步）</div>
+      <div id="token-sync-status" class="modal-status token-sync-status">☁ 同 Token 同步：等待连接…</div>
+      <div class="preset-chip-row token-sync-actions">
+        <button id="btn-sync-push-now" class="pill-btn cta-sync-btn" type="button" title="立即将当前作品、场景、摆位、6DoF 视角与数字人推送到同 Token 设备">☁ 推送到奇遇</button>
+        <button id="btn-sync-pull-now" class="pill-btn" type="button" title="从同 Token 远端立即拉取并应用最新摆位与 6DoF 视角">↻ 拉取远端</button>
+      </div>
     </div>
 
     <div class="modal-footer">

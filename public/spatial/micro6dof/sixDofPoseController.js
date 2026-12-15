@@ -785,6 +785,7 @@ export class SixDofPoseController {
     this._stalePoseTimeoutMs = Number.isFinite(options.stalePoseTimeoutMs)
       ? Math.max(50, Number(options.stalePoseTimeoutMs))
       : 300;
+    this._directNativeConsumerActive = false;
     this._slerpAlpha = clamp(Number(options.slerpAlpha ?? 0.14), 0.02, 1.0);
     this._positionSmoothing = Boolean(options.positionSmoothing);
     this._oneEuroMinCutoff = clamp(Number(options.oneEuroMinCutoff ?? 1.6), 0.3, 25.0);
@@ -1210,6 +1211,11 @@ export class SixDofPoseController {
       this.recenter({ postureMode: next, lieDown: this._lieDownRecenter, preserveManualOffset });
     }
     return this.postureMode;
+  }
+
+  setDirectNativeConsumerActive(active) {
+    this._directNativeConsumerActive = Boolean(active);
+    return this._directNativeConsumerActive;
   }
 
   setTranslationGain({ xyGain, zGain } = {}) {
@@ -3316,18 +3322,23 @@ export class SixDofPoseController {
         quatCopy(out.quat, this._qNativeFused);
       }
 
-      // Stale native pose detection (live native ARCore/ARKit only, not JS replay or camera-free night_6dof)
+      // Stale native pose detection (live native ARCore/ARKit only, not JS replay or camera-free night_6dof).
+      // When Native Metal V2 consumes 60Hz pose directly in Swift, WebView "pose" bridge IPC is throttled to
+      // a 1Hz heartbeat — widen stale timeout to 2600ms so healthy 60Hz native tracking never false-strobes 'paused'!
+      const effStaleTimeoutMs = this._directNativeConsumerActive
+        ? Math.max(this._stalePoseTimeoutMs, 2600)
+        : this._stalePoseTimeoutMs;
       if (
         this.source === 'native' &&
         !this.nightModeActive &&
         this._nativeTrackingHealthy &&
         this._lastNativePoseHostMs >= 0 &&
-        nowMs - this._lastNativePoseHostMs > this._stalePoseTimeoutMs
+        nowMs - this._lastNativePoseHostMs > effStaleTimeoutMs
       ) {
         this._nativeTrackingHealthy = false;
         this.trackingState = 'paused';
         out.trackingState = 'paused';
-        this._lossStartMs = this._lastNativePoseHostMs + this._stalePoseTimeoutMs;
+        this._lossStartMs = this._lastNativePoseHostMs + effStaleTimeoutMs;
         quatCopy(this._qAnchorAtLoss, this._qNativePredicted);
         this._nightEstimator.resetLinearState();
         this._zPendingCredit = 0;
