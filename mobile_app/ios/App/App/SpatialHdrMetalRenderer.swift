@@ -11368,7 +11368,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let effectiveRoomFloorY: Float = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
         let videoBgRemovedEarly = (!is3dgs) && v2VideoBgRemoved
         let winMetrics = SpatialHdrMetalView.computeWindowWorldMetrics(
-            parsedMeta: meta,
+            parsedMeta: parsedV2Meta,
             winDistOverride: v2WindowDistOverride,
             winScaleOverride: v2WindowScaleOverride,
             immersiveTheater: v2ImmersiveTheater,
@@ -17977,24 +17977,17 @@ private enum SpzCodec {
         // Simultaneously proves 0 open boundary edges, 0 odd-valence non-manifold fins, and 100% consistent winding!
         var edgeBalance: [UInt64: Int32] = [:]
         edgeBalance.reserveCapacity(triCount * 2)
-        var unbalancedEdges = 0
         var signedVol6: Double = 0.0
         var ccwTris = 0
         var validNormTris = 0
 
         @inline(__always)
-        func recordEdge(_ a: UInt32, _ b: UInt32) {
+        func recordEdge(_ a: UInt32, _ b: UInt32, into balance: inout [UInt64: Int32]) {
             let lo = min(a, b)
             let hi = max(a, b)
             let eKey = (UInt64(lo) << 32) | UInt64(hi)
-            let prev = edgeBalance[eKey] ?? 0
-            let next = prev &+ (a < b ? 1 : -1)
-            if prev == 0 && next != 0 {
-                unbalancedEdges += 1
-            } else if prev != 0 && next == 0 {
-                unbalancedEdges -= 1
-            }
-            edgeBalance[eKey] = next
+            let prev = balance[eKey] ?? 0
+            balance[eKey] = prev &+ (a < b ? 1 : -1)
         }
 
         for t in 0..<triCount {
@@ -18007,9 +18000,9 @@ private enum SpzCodec {
             let s2 = spatialIds[i2]
             if s0 == s1 || s1 == s2 || s2 == s0 { continue }
 
-            recordEdge(s0, s1)
-            recordEdge(s1, s2)
-            recordEdge(s2, s0)
+            recordEdge(s0, s1, into: &edgeBalance)
+            recordEdge(s1, s2, into: &edgeBalance)
+            recordEdge(s2, s0, into: &edgeBalance)
 
             let b0 = i0 * 12
             let b1 = i1 * 12
@@ -18036,7 +18029,9 @@ private enum SpzCodec {
             }
         }
 
-        if unbalancedEdges != 0 { return false }
+        for bal in edgeBalance.values {
+            if bal != 0 { return false }
+        }
         if signedVol6 <= 6e-4 { return false }
         guard validNormTris > 0 else { return false }
         return (Float(ccwTris) / Float(validNormTris)) >= 0.92

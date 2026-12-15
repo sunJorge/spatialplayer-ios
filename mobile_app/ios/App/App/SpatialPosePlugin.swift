@@ -1219,7 +1219,9 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                 lax = -ayDev; lay = axDev
             }
             let linMag = sqrt(lax * lax + lay * lay + laz * laz)
-            self.lastLinAcc = [lax, lay, laz]
+            self.lastLinAccX = lax
+            self.lastLinAccY = lay
+            self.lastLinAccZ = laz
             self.lastLinAccMag = linMag.isFinite ? linMag : 0.0
             self.hasLinAccSample = true
             if self.poseWindowStartMs == 0.0 {
