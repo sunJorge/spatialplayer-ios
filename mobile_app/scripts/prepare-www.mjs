@@ -183,7 +183,7 @@ function copyDirRecursive(
   dstDir,
   { rewriteBareImports = false, transpileJs = true, shouldIncludeFile = null, _relPrefix = '' } = {}
 ) {
-  fs.mkdirSync(dstDir, { recursive: true });
+  let createdDst = false;
   for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
     if (entry.name.startsWith('.') || INFLIGHT_TEMP_NAME_RE.test(entry.name)) continue;
     const srcPath = path.join(srcDir, entry.name);
@@ -198,6 +198,10 @@ function copyDirRecursive(
       });
     } else if (entry.isFile()) {
       if (shouldIncludeFile && !shouldIncludeFile(relPath)) continue;
+      if (!createdDst) {
+        fs.mkdirSync(dstDir, { recursive: true });
+        createdDst = true;
+      }
       if (entry.name.endsWith('.js') || entry.name.endsWith('.mjs')) {
         let code = fs.readFileSync(srcPath, 'utf8');
         if (rewriteBareImports) {

@@ -1930,7 +1930,7 @@ public final class SpatialGameLoopRunner {
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await waitRoomReady14('cl_rain_reading_room');
             if (typeof api.updateAvatar === 'function') {
-              api.updateAvatar(lanId, { pos: [0.84, -1.35, -1.28], yawDeg: -22, scale: 1.0, visible: true });
+              api.updateAvatar(lanId, { pos: [0.62, -1.35, -1.28], yawDeg: -18, scale: 1.0, visible: true });
               api.updateAvatar(ohId, { pos: [-1.10, -1.35, -1.35], yawDeg: 22, scale: 1.0, visible: false, animation: 'idle' });
             }
             const rainCenterPose = { x: 0.0, y: -0.05, z: 0.55, yawDeg: 0, pitchDeg: -6, rollDeg: 0 };

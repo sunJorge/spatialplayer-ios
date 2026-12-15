@@ -285,6 +285,7 @@ function syncPostureModeUi(mode) {
 let dragPlaceAccum = null;
 let dragPlacePersistTimer = 0;
 let avatarPlaceAccum = null;
+let _inAvatarAccumUpdate = false;
 let _lastPlaceTargetSig = '';
 const _placeDeltaWorldScratch = new Float32Array(3);
 
@@ -2087,6 +2088,7 @@ try {
     }),
     avatarAssetUrlResolver: (relPath) => apiUrl(relPath),
     onAvatarsChange(snap) {
+      if (!_inAvatarAccumUpdate) avatarPlaceAccum = null;
       if (avatarPanelUi) avatarPanelUi.render(snap);
       if (typeof syncPlacementUi === 'function') syncPlacementUi();
       syncNativePlayerV2Avatars();
@@ -5872,7 +5874,7 @@ function getSafeRenderer() {
 }
 
 function getActivePlacementTargetAvatar() {
-  if (!state || state.bulletActive || !state.placementTarget || state.placementTarget === 'video') {
+  if (!state || state.bulletActive || state.viewMode === 'sbs' || !state.placementTarget || state.placementTarget === 'video') {
     return null;
   }
   const r = getSafeRenderer();
@@ -5912,17 +5914,52 @@ function setPlacementTarget(targetId) {
   return state.placementTarget;
 }
 
-function applyViewerRelativeAvatarDelta(inst, dxRight, dyUp, dzNear, { dYawDeg = 0, dScale = 0, persist = false } = {}) {
+function applyViewerRelativeAvatarDelta(inst, dxRight, dyUp, dzNear, { dYawDeg = 0, dScale = 0, persist = false, fromDrag = true } = {}) {
   const mgr = renderer?.avatarManager;
   if (!mgr || !inst) return null;
   const bounds = typeof mgr.getRoomBounds === 'function'
     ? mgr.getRoomBounds()
     : { minX: -2.4, maxX: 2.4, minY: -2.2, maxY: 1.4, minZ: -3.2, maxZ: 2.2, floorY: -1.8 };
   const viewer = getActiveViewerPoseForPlacement();
-  projectViewerPlaceDeltaToWorld(dxRight, dyUp, dzNear, viewer.quat, _placeDeltaWorldScratch);
+  // Project horizontal motion (left/right & near/far) strictly onto the floor XZ plane using viewer yaw,
+  // and vertical motion (up/down) strictly along world Y, so pitched cameras NEVER float/sink standing avatars!
+  const fwd = projectViewerPlaceDeltaToWorld(0, 0, -1, viewer.quat);
+  let fx = fwd[0];
+  let fz = fwd[2];
+  let hLen = Math.hypot(fx, fz);
+  let rx = 1;
+  let rz = 0;
+  if (hLen > 1e-4) {
+    fx /= hLen;
+    fz /= hLen;
+    rx = -fz;
+    rz = fx;
+  } else {
+    const right3 = projectViewerPlaceDeltaToWorld(1, 0, 0, viewer.quat);
+    const rLen = Math.hypot(right3[0], right3[2]);
+    if (rLen > 1e-4) {
+      rx = right3[0] / rLen;
+      rz = right3[2] / rLen;
+      fx = rz;
+      fz = -rx;
+    } else {
+      fx = 0;
+      fz = -1;
+      rx = 1;
+      rz = 0;
+    }
+  }
+  const dRight = Number(dxRight) || 0;
+  const dUp = Number(dyUp) || 0;
+  const dNear = Number(dzNear) || 0;
+  const dWorldX = rx * dRight - fx * dNear;
+  const dWorldY = dUp;
+  const dWorldZ = rz * dRight - fz * dNear;
   const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  if (!avatarPlaceAccum || avatarPlaceAccum.instanceId !== inst.instanceId) {
-    avatarPlaceAccum = {
+  const useAccum = Boolean(fromDrag);
+  const base = (useAccum && avatarPlaceAccum && avatarPlaceAccum.instanceId === inst.instanceId)
+    ? avatarPlaceAccum
+    : {
       instanceId: inst.instanceId,
       x: Number(inst.pos[0]) || 0,
       y: Number.isFinite(Number(inst.pos[1])) ? Number(inst.pos[1]) : bounds.floorY,
@@ -5930,21 +5967,37 @@ function applyViewerRelativeAvatarDelta(inst, dxRight, dyUp, dzNear, { dYawDeg =
       yawDeg: Number(inst.yawDeg) || 0,
       scale: Number(inst.scale) || 1.0,
     };
-  }
-  avatarPlaceAccum.x = clampVal(avatarPlaceAccum.x + _placeDeltaWorldScratch[0], bounds.minX, bounds.maxX);
-  avatarPlaceAccum.y = clampVal(avatarPlaceAccum.y + _placeDeltaWorldScratch[1], bounds.minY, bounds.maxY);
-  avatarPlaceAccum.z = clampVal(avatarPlaceAccum.z + _placeDeltaWorldScratch[2], bounds.minZ, bounds.maxZ);
-  let nextYaw = avatarPlaceAccum.yawDeg + (Number(dYawDeg) || 0);
+  const nextX = clampVal(base.x + dWorldX, bounds.minX, bounds.maxX);
+  const nextY = clampVal(base.y + dWorldY, bounds.minY, bounds.maxY);
+  const nextZ = clampVal(base.z + dWorldZ, bounds.minZ, bounds.maxZ);
+  let nextYaw = base.yawDeg + (Number(dYawDeg) || 0);
   while (nextYaw > 180) nextYaw -= 360;
   while (nextYaw < -180) nextYaw += 360;
-  avatarPlaceAccum.yawDeg = nextYaw;
-  avatarPlaceAccum.scale = clampVal(avatarPlaceAccum.scale + (Number(dScale) || 0), 0.45, 1.85);
+  const nextScale = clampVal(base.scale + (Number(dScale) || 0), 0.45, 1.85);
+  if (useAccum) {
+    avatarPlaceAccum = {
+      instanceId: inst.instanceId,
+      x: nextX,
+      y: nextY,
+      z: nextZ,
+      yawDeg: nextYaw,
+      scale: nextScale,
+    };
+  } else {
+    avatarPlaceAccum = null;
+  }
   // Note: mgr.updateAvatar triggers onAvatarsChange -> syncPlacementUi() + syncNativePlayerV2Avatars() synchronously!
-  const updated = mgr.updateAvatar(inst.instanceId, {
-    pos: [avatarPlaceAccum.x, avatarPlaceAccum.y, avatarPlaceAccum.z],
-    yawDeg: avatarPlaceAccum.yawDeg,
-    scale: avatarPlaceAccum.scale,
-  }, { persist });
+  _inAvatarAccumUpdate = useAccum;
+  let updated = null;
+  try {
+    updated = mgr.updateAvatar(inst.instanceId, {
+      pos: [nextX, nextY, nextZ],
+      yawDeg: nextYaw,
+      scale: nextScale,
+    }, { persist });
+  } finally {
+    _inAvatarAccumUpdate = false;
+  }
   if (state.ready) renderCurrentFrame(false);
   else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
   return updated;
@@ -5953,7 +6006,7 @@ function applyViewerRelativeAvatarDelta(inst, dxRight, dyUp, dzNear, { dYawDeg =
 function applyViewerRelativePlacementDelta(dxRight, dyUp, dzNear, { persist = false, fromDrag = true } = {}) {
   const targetAv = getActivePlacementTargetAvatar();
   if (targetAv) {
-    return applyViewerRelativeAvatarDelta(targetAv, dxRight, dyUp, dzNear, { persist });
+    return applyViewerRelativeAvatarDelta(targetAv, dxRight, dyUp, dzNear, { persist, fromDrag });
   }
   const bounds = getActivePlacementBounds();
   const viewer = getActiveViewerPoseForPlacement();

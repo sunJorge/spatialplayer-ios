@@ -16095,20 +16095,24 @@ private enum SpzCodec {
                    let remoteParsed = parseRoomManifestPayload(remoteData),
                    !remoteParsed.rooms.isEmpty {
                     let remoteRootCmp = compareManifestRev(remoteParsed.rev, cachedBundledManifestInfo.rev)
+                    var remoteHasStaleRoom = false
                     for (k, remoteEntry) in remoteParsed.rooms {
                         if let bundledEntry = cachedBundledManifestInfo.rooms[k] {
                             let remoteVer = remoteEntry.version.isEmpty ? remoteParsed.rev : remoteEntry.version
                             let bundledVer = bundledEntry.version.isEmpty ? cachedBundledManifestInfo.rev : bundledEntry.version
                             if compareManifestRev(remoteVer, bundledVer) >= 0 {
                                 merged[k] = remoteEntry
+                            } else {
+                                remoteHasStaleRoom = true
                             }
                         } else {
                             merged[k] = remoteEntry
                         }
                     }
-                    // Persist updated manifest + meta to Library/Caches/SpatialRooms/ ONLY when remote rev >= bundled rev!
+                    // Persist updated manifest + meta to Library/Caches/SpatialRooms/ ONLY when remote rev >= bundled rev
+                    // and no bundled room has a newer per-room version than the remote manifest!
                     if let dir = cacheDir, let cmUrl = cachedManifestUrl, let metaUrl = cachedMetaUrl {
-                        if remoteRootCmp < 0 {
+                        if remoteRootCmp < 0 || remoteHasStaleRoom {
                             invalidateStaleCachedManifestAndAssets(
                                 cacheDir: dir,
                                 staleDiskParsed: diskParsed,
@@ -16132,8 +16136,9 @@ private enum SpzCodec {
                         }
                     }
                     overlayLocalUserScannedRooms(&merged)
-                    let finalRev = (remoteRootCmp >= 0) ? remoteParsed.rev : activeRev
-                    let finalHash = (remoteRootCmp >= 0) ? remoteParsed.contentHash : activeHash
+                    let useRemoteMeta = (remoteRootCmp >= 0 && !remoteHasStaleRoom)
+                    let finalRev = useRemoteMeta ? remoteParsed.rev : activeRev
+                    let finalHash = useRemoteMeta ? remoteParsed.contentHash : activeHash
                     return ParsedRoomManifest(rev: finalRev, contentHash: finalHash, rooms: merged)
                 }
             }
