@@ -2363,11 +2363,15 @@ export class VisionWindowRenderer {
     const meta = getRoomMetadata(envId);
     const bounds = getRoomWalkableBounds(meta || envId);
     const floorY = Number.isFinite(meta?.floorY) ? meta.floorY : (Number.isFinite(this._activeEnvFloorY) ? this._activeEnvFloorY : -1.8);
+    const ceilY = Number.isFinite(meta?.ceilY) ? meta.ceilY : (Number.isFinite(bounds?.ceilY) ? bounds.ceilY : Math.max(floorY + 2.8, 1.6));
     this.avatarManager.setRoomContext({
+      envId,
       floorY,
+      ceilY,
       bounds,
       keyDir: meta?.lighting?.keyDir || null,
       keyRgb: meta?.lighting?.keyRgb || null,
+      meanLumaLin: meta?.lighting?.meanLumaLin ?? null,
       envDim: this.spatialEnv?._envDim ?? 1.0,
     });
   }
@@ -3040,6 +3044,9 @@ export class VisionWindowRenderer {
     scratch.scRgbOutput = Boolean(scRgbOutput && !this.captureMode);
     if (this.spatialEnv && typeof this.spatialEnv.setHdrLightingHarmony === 'function') {
       this.spatialEnv.setHdrLightingHarmony(scratch);
+    }
+    if (this.avatarManager && typeof this.avatarManager.setHdrLightingHarmony === 'function') {
+      this.avatarManager.setHdrLightingHarmony(scratch);
     }
     this._syncLdiRoomAmbientUniforms();
   }
@@ -5169,6 +5176,7 @@ export class VisionWindowRenderer {
         // so avatars placed behind beds/chairs/tables/walls NEVER X-ray pop over room furniture when videoBgRemoved === true!
         this._restoreRoomDepthForAvatars(r, this.worldCamera);
       }
+      this.avatarManager.syncViewerFillLight(this.worldCamera);
       r.render(this.avatarScene, this.worldCamera);
     }
     if (drawBullet3dgs) {
@@ -5489,6 +5497,7 @@ export class VisionWindowRenderer {
     r.setScissor(0, 0, halfW, bufH);
     r.render(this.worldScene, this._sbsCamL);
     if (this.avatarManager && this.avatarManager.hasVisibleAvatars(true)) {
+      this.avatarManager.syncViewerFillLight(this._sbsCamL);
       r.render(this.avatarScene, this._sbsCamL);
     }
     if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
@@ -5499,6 +5508,7 @@ export class VisionWindowRenderer {
     r.setScissor(halfW, 0, rightW, bufH);
     r.render(this.worldScene, this._sbsCamR);
     if (this.avatarManager && this.avatarManager.hasVisibleAvatars(true)) {
+      this.avatarManager.syncViewerFillLight(this._sbsCamR);
       r.render(this.avatarScene, this._sbsCamR);
     }
     if (this.capsuleMesh.visible || this.drawerMesh.visible || (this.recenterMesh && this.recenterMesh.visible) || this.reticleMesh.visible) {
@@ -5590,6 +5600,7 @@ export class VisionWindowRenderer {
     }
     r.render(this.worldScene, this.worldCamera);
     if (this.avatarManager && this.avatarManager.hasVisibleAvatars(false)) {
+      this.avatarManager.syncViewerFillLight(this.worldCamera);
       r.render(this.avatarScene, this.worldCamera);
     }
 

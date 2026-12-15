@@ -1601,6 +1601,7 @@
     },
     {
       "id": "cl_rain_reading_room",
+      "version": "20261215-v2354",
       "label": "雨天阅读室",
       "shortLabel": "雨天阅读室",
       "erp": "cl_rain_reading_room_erp.jpg",

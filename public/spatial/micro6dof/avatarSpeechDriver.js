@@ -109,7 +109,7 @@ function resolveDefaultNativeSpeechBridge() {
   if (!sd || typeof sd.speakAvatarText !== 'function') return null;
   const isNative = typeof cap?.isNativePlatform === 'function' ? cap.isNativePlatform() : true;
   const plat = typeof cap?.getPlatform === 'function' ? String(cap.getPlatform() || '').toLowerCase() : 'ios';
-  if (!isNative || (plat && plat !== 'ios')) return null;
+  if (!isNative || (plat && plat !== 'ios' && plat !== 'android')) return null;
   return sd;
 }
 

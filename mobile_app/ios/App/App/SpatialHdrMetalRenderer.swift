@@ -1436,6 +1436,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var sh7: SIMD4<Float> = .zero
         var sh8: SIMD4<Float> = .zero
         var airWallPos: SIMD4<Float> = .zero
+        var matFactors: SIMD4<Float> = SIMD4<Float>(1.0, 1.0, 0.0, 1.0) // (roughnessMul, metallicMul, isAvatarPortrait, portraitKeyGain)
     }
 
     private struct WorldQuadUniforms {
@@ -1642,6 +1643,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float4 sh7;
         float4 sh8;
         float4 airWallPos;
+        float4 matFactors;
     };
 
     struct RoomMeshVsOut {
@@ -3707,28 +3709,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     duDy -= round(duDy);
                     ddxUv = float2(duDx, dfdx(vErp));
                     ddyUv = float2(duDy, dfdy(vErp));
-                    if (u.aliveExtra.w > 0.5f && u.aliveParams.x > 0.5f) {
-                        // Window view at infinity (alive B): sample by eye view direction (zero head parallax & stereo disparity)
-                        float3 toFragI = in.worldPos - u.eyeWorldAndFloor.xyz;
-                        float3 rdI = toFragI * rsqrt(max(dot(toFragI, toFragI), 1e-10f));
-                        float uRawI = atan2(rdI.x, -rdI.z) / (2.0f * M_PI_F) + uCenter;
-                        float u1I = fract(uRawI);
-                        float u2I = fract(uRawI + 0.5f);
-                        float vI = clamp(acos(clamp(rdI.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
-                        float2 dx1I = float2(dfdx(u1I), dfdx(vI));
-                        float2 dx2I = float2(dfdx(u2I), dfdx(vI));
-                        float2 dy1I = float2(dfdy(u1I), dfdy(vI));
-                        float2 dy2I = float2(dfdy(u2I), dfdy(vI));
-                        if (aliveTex.sample(aliveSamp, float2(uErp, vErp)).b > 0.5f &&
-                            aliveTex.sample(aliveSamp, float2(u1I, vI)).b > 0.5f) {
-                            uErp = u1I;
-                            vErp = vI;
-                            ddxUv = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
-                            ddyUv = (abs(dy1I.x) < abs(dy2I.x)) ? dy1I : dy2I;
-                        }
-                    }
                 }
                 float2 uvBase = float2(uErp, vErp);
+                // Keep base ERP scenery strictly on single-layer continuous analytical room-box UV (uvBase):
+                // never snap discontinuously between eye-ray (u1I, vI) and wall-ray (uvBase), which previously
+                // exposed dual-layer overlapping trees & duplicate window frames when moving camera!
+                // Apply infinite eye-ray parallax strictly to procedural rain/snow layers (seamless across 360 deg).
+                float2 weatherUv = uvBase;
+                if (!isFull3dSkyOnly && u.aliveExtra.w > 0.5f && u.aliveParams.x > 0.5f) {
+                    float3 toFragI = in.worldPos - u.eyeWorldAndFloor.xyz;
+                    float3 rdI = toFragI * rsqrt(max(dot(toFragI, toFragI), 1e-10f));
+                    float uRawI = atan2(rdI.x, -rdI.z) / (2.0f * M_PI_F) + uCenter;
+                    float u1I = fract(uRawI);
+                    float vI = clamp(acos(clamp(rdI.y, -1.0f, 1.0f)) / M_PI_F, 0.001f, 0.999f);
+                    weatherUv = float2(u1I, vI);
+                }
                 float3 aliveM = (u.aliveParams.x > 0.5f) ? aliveTex.sample(aliveSamp, uvBase).rgb : float3(0.0f);
                 float glint = 0.0f;
                 float breezePulse = 0.0f;
@@ -3737,8 +3732,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 srgb = clamp(panoTex.sample(panoSamp, uvE, gradient2d(ddxUv, ddyUv)).rgb, 0.0f, 1.0f);
                 srgb *= 1.0f + 0.085f * glint * smoothstep(0.28f, 0.84f, dot(srgb, float3(0.333f))) + 0.036f * breezePulse;
                 srgb = aliveSkyMixMtl(srgb, uvBase, aliveM.g, u.aliveParams, u.aliveExtra, skyTex, panoSamp, ddxUv, ddyUv, true);
-                srgb = aliveRainMixMtl(srgb, uvBase, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
-                srgb = aliveSnowMixMtl(srgb, uvBase, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
+                srgb = aliveRainMixMtl(srgb, weatherUv, aliveM.b, u.aliveExtra.z, u.aliveParams.y);
+                srgb = aliveSnowMixMtl(srgb, weatherUv, aliveM.b, u.aliveSnow.x, u.aliveParams.y);
             } else {
                 float2 uvBase = float2(in.uv.x, clamp(in.uv.y, 0.001f, 0.999f));
                 float2 shellDx = dfdx(uvBase);
@@ -4125,8 +4120,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             return float4(outCol, 1.0f);
         }
 
-        // Full Cook-Torrance GGX PBR + 4K Room Panorama IBL (or Architectural Baked-GI + Live Specular) in Real Apple XDR EDR
-        float3 albedo = isBakedGi
+        // Full Cook-Torrance GGX PBR + 4K Room Panorama IBL (or Architectural Baked-GI / Digital Human Portrait PBR) in Real Apple XDR EDR
+        bool isAvatarPortrait = (u.matFactors.z > 0.5f);
+        float avatarKeyGain = max(u.matFactors.w, 0.55f);
+        float3 albedo = (isBakedGi || isAvatarPortrait)
             ? srgbToLinear(clamp(albedoSrgb, 0.0f, 1.0f))
             : pow(max(albedoSrgb, float3(1e-6f)), float3(2.2f));
         if (u.pbrFlags.y > 0.5f) {
@@ -4147,31 +4144,70 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float ao = 1.0f;
         float roughness = 0.68f;
         float metallic = 0.02f;
+        float roughMul = clamp(u.matFactors.x, 0.05f, 1.0f);
+        float metalMul = clamp(u.matFactors.y, 0.0f, 1.0f);
         if (u.pbrFlags.z > 0.5f) {
             float3 orm = ormTex.sample(samp, in.uv).rgb;
             ao = clamp(orm.r, 0.08f, 1.0f);
-            roughness = clamp(orm.g, 0.06f, 1.0f);
-            metallic = clamp(orm.b, 0.0f, 1.0f);
+            roughness = clamp(orm.g * roughMul, 0.06f, 1.0f);
+            metallic = clamp(orm.b * metalMul, 0.0f, 1.0f);
+        }
+        if (isAvatarPortrait) {
+            // Keep human skin & silk softly diffuse (never hard chrome mirror hotspots even on low-roughness maps)
+            roughness = mix(max(roughness, 0.24f), max(roughness, 0.14f), metallic);
         }
 
         float3 toCam = u.camPosAndMaxMip.xyz - in.worldPos;
         float vLen = length(toCam);
         float3 V = (vLen > 1e-5f) ? (toCam / vLen) : float3(0.0f, 0.0f, 1.0f);
         float NdotV = max(dot(N, V), 0.001f);
-        float3 F0 = mix(float3(0.04f), albedo, metallic);
+        float3 F0 = mix(isAvatarPortrait ? float3(0.024f) : float3(0.04f), albedo, metallic);
 
         float3 keyDirRaw = u.keyDirAndUnused.xyz;
         float kLen = length(keyDirRaw);
         float3 L = (kLen > 1e-5f) ? (keyDirRaw / kLen) : normalize(float3(0.20f, 0.65f, -0.73f));
         float3 keyColor = u.keyColorAndUnused.xyz;
-        float3 H = normalize(V + L);
-        float NdotL = max(dot(N, L), 0.0f);
+        float3 H_raw = V + L;
+        float hLen = length(H_raw);
+        float3 H = (hLen > 1e-5f) ? (H_raw / hLen) : N;
+        float rawNdotL = dot(N, L);
+        float NdotL = max(rawNdotL, 0.0f);
         float NdotH = max(dot(N, H), 0.0f);
         float HdotV = max(dot(H, V), 0.0f);
 
         float3 direct = float3(0.0f);
         float3 directSpec = float3(0.0f);
-        if (NdotL > 0.0f) {
+        if (isAvatarPortrait) {
+            // Portrait-grade wrapped skin/fabric diffuse + warm subsurface terminator + controlled GGX sheen
+            float NdotL_wrap = clamp((rawNdotL + 0.42f) / 1.42f, 0.0f, 1.0f);
+            float3 F_key = F_Schlick(HdotV, F0);
+            float3 kD_key = (float3(1.0f) - F_key) * (1.0f - metallic);
+            float sssBand = pow(clamp(1.0f - abs(rawNdotL), 0.0f, 1.0f), 2.0f) * 0.08f * (1.0f - metallic);
+            float3 sssTint = float3(1.0f, 0.48f, 0.34f);
+            float3 diffKey = kD_key * (albedo / M_PI_F) * keyColor * (NdotL_wrap + sssTint * sssBand);
+            float3 specKey = float3(0.0f);
+            if (NdotL > 0.0f) {
+                float D = D_GGX(NdotH, roughness);
+                float G = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
+                specKey = ((D * G * F_key) / max(4.0f * NdotV * NdotL, 1e-4f)) * keyColor * NdotL * 0.55f;
+            }
+            // Viewer-hemisphere soft studio fill light (eliminates pitch-black nose/cheek/chin shadows from ANY 360 deg viewing angle!)
+            float3 upW = float3(0.0f, 1.0f, 0.0f);
+            float3 rightCamRaw = cross(upW, V);
+            float rightCamLen = length(rightCamRaw);
+            float3 rightCam = (rightCamLen > 1e-4f) ? (rightCamRaw / rightCamLen) : float3(1.0f, 0.0f, 0.0f);
+            float3 L_fill = normalize(-rightCam * 0.34f + upW * 0.32f + V * 0.88f);
+            float backlitBoost = 1.0f + (1.0f - smoothstep(-0.55f, 0.15f, dot(V, L))) * 0.72f;
+            float fillWrap = clamp((dot(N, L_fill) + 0.50f) / 1.50f, 0.0f, 1.0f);
+            float3 fillDiff = (1.0f - metallic) * (albedo / M_PI_F) * (float3(0.97f, 0.98f, 1.01f) * (1.05f * avatarKeyGain * backlitBoost)) * fillWrap;
+            // Subtle back/top separation rim light relative to viewer so hair & shoulders pop cleanly from any room angle
+            float3 L_rim = normalize(-rightCam * 0.35f + upW * 0.62f - V * 0.78f);
+            float rimFres = pow(1.0f - NdotV, 3.0f);
+            float rimAlign = clamp((dot(N, L_rim) + 0.35f) / 1.35f, 0.0f, 1.0f);
+            float3 rimCol = (albedo * 0.45f + float3(0.55f)) * (keyColor / max(2.35f * avatarKeyGain, 0.5f)) * (0.34f * avatarKeyGain) * rimFres * rimAlign;
+            direct = diffKey + specKey + fillDiff + rimCol;
+            directSpec = specKey * ao;
+        } else if (NdotL > 0.0f) {
             float D = D_GGX(NdotH, roughness);
             float G = G_SchlickGGX(NdotV, roughness) * G_SchlickGGX(NdotL, roughness);
             float3 F = F_Schlick(HdotV, F0);
@@ -4188,7 +4224,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             float3 diff2 = (1.0f - metallic) * (albedo / M_PI_F) * wrapNdotL2;
             float3 spec2 = float3(0.0f);
             if (rawNdotL2 > 0.0f) {
-                float3 H2 = normalize(V + L2);
+                float3 H2_raw = V + L2;
+                float h2Len = length(H2_raw);
+                float3 H2 = (h2Len > 1e-5f) ? (H2_raw / h2Len) : N;
                 float NdotH2 = max(dot(N, H2), 0.0f);
                 float HdotV2 = max(dot(H2, V), 0.0f);
                 float roughArea = clamp(roughness + 0.14f, 0.18f, 1.0f);
@@ -4207,11 +4245,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float3 kD_env = (float3(1.0f) - kS_env) * (1.0f - metallic);
 
         float3 R = reflect(-V, N);
-        float specLod = roughness * max(maxMip - 0.35f, 0.0f);
-        float3 envSpec = sampleEnvLinear(envErpTex, envSamp, R, specLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
         float envBrdf = mix(0.88f, 0.32f, roughness * roughness);
         float specAO = clamp(pow(max(NdotV + ao, 1e-4f), exp2(-16.0f * roughness - 1.0f)) - 1.0f + ao, 0.0f, 1.0f);
-        float3 specularIBL = envSpec * kS_env * envBrdf * specAO * 1.12f;
+        float3 specularIBL;
+        if (isAvatarPortrait) {
+            // Soft studio specular dome (80%) + bounded desaturated high-mip env (20%) for dielectrics:
+            // NEVER pastes sharp green trees/window silhouettes or full3dArch outdoor sky onto skin or silk!
+            float avatarSpecLod = clamp(mix(maxMip * 0.78f, maxMip, roughness), max(maxMip - 2.0f, 0.0f), maxMip);
+            float3 envSpecRaw = sampleEnvLinear(envErpTex, envSamp, R, avatarSpecLod, hasEnv, maxMip, envCenterOffset, 1.0f);
+            float envSpecY = dot(max(envSpecRaw, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+            float3 envSpecSoft = min(mix(float3(envSpecY), envSpecRaw, 0.22f), float3(1.15f));
+            float3 studioSpec = mix(float3(0.28f, 0.26f, 0.25f), float3(0.86f, 0.85f, 0.84f), 0.5f + 0.5f * R.y) * avatarKeyGain;
+            float3 avatarSpecCol = mix(mix(studioSpec, envSpecSoft, 0.20f), envSpecSoft, metallic);
+            float specWeight = mix(0.32f, 0.90f, metallic);
+            specularIBL = avatarSpecCol * kS_env * envBrdf * specAO * specWeight;
+        } else {
+            float specLod = roughness * max(maxMip - 0.35f, 0.0f);
+            float3 envSpec = sampleEnvLinear(envErpTex, envSamp, R, specLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            specularIBL = envSpec * kS_env * envBrdf * specAO * 1.12f;
+        }
 
         if (isBakedGi) {
             // Preserve sunlit Cycles baked-GI brightness (avoid double-darkening by full kD_env * ao)
@@ -4241,19 +4293,55 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             irr = max(shIrr, float3(0.015f));
         } else {
             float diffLod = max(maxMip - 0.5f, 0.0f);
-            float3 ePx = sampleEnvLinear(envErpTex, envSamp, float3( 1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
-            float3 eNx = sampleEnvLinear(envErpTex, envSamp, float3(-1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
-            float3 ePy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
-            float3 eNy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f, -1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
-            float3 ePz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f,  1.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
-            float3 eNz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f, -1.0f), diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 ePx = sampleEnvLinear(envErpTex, envSamp, float3( 1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
+            float3 eNx = sampleEnvLinear(envErpTex, envSamp, float3(-1.0f,  0.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
+            float3 ePy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
+            float3 eNy = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f, -1.0f,  0.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
+            float3 ePz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f,  1.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
+            float3 eNz = sampleEnvLinear(envErpTex, envSamp, float3( 0.0f,  0.0f, -1.0f), diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
             float3 shL0 = (ePx + eNx + ePy + eNy + ePz + eNz) * (1.0f / 6.0f);
             float3 shDir = max( N.x, 0.0f) * ePx + max(-N.x, 0.0f) * eNx
                          + max( N.y, 0.0f) * ePy + max(-N.y, 0.0f) * eNy
                          + max( N.z, 0.0f) * ePz + max(-N.z, 0.0f) * eNz;
-            float3 envN = sampleEnvLinear(envErpTex, envSamp, N, diffLod, hasEnv, maxMip, envCenterOffset, roomHdrPeak);
+            float3 envN = sampleEnvLinear(envErpTex, envSamp, N, diffLod, hasEnv, maxMip, envCenterOffset, isAvatarPortrait ? 1.0f : roomHdrPeak);
             irr = shL0 * 0.34f + shDir * 0.42f + envN * 0.24f;
         }
+
+        if (isAvatarPortrait) {
+            // Desaturate room SH9 by 70% toward neutral luminance & blend with studio hemisphere bounce:
+            // prevents green garden cast in cl_rain_reading_room & pitch-black faces in cl_home_cinema!
+            float shY = dot(max(irr, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+            float3 irrDesat = mix(float3(shY), irr, 0.30f);
+            float3 hemiCol = mix(float3(0.46f, 0.43f, 0.41f), float3(0.72f, 0.71f, 0.70f), 0.5f + 0.5f * N.y) * avatarKeyGain;
+            float3 irrPortrait = max(irrDesat * 0.52f + hemiCol * 0.62f, float3(0.32f * avatarKeyGain));
+            float3 diffuseIBL = kD_env * albedo * irrPortrait * ao * 0.94f;
+            float3 lin = (direct * mix(0.65f, 1.0f, ao) + diffuseIBL + specularIBL) * expAdapt * wbTint + videoFill;
+
+            // TRUE Apple XDR Filmic Translucent Portrait EDR (exact WebGL2/Android parity; zero ACES skin darkening!)
+            // u.hdrHarmony0.x carries dedicated hero avatarHdrPeak (up to 2.85x from liveHeadroom).
+            if (roomHdrPeak > 1.02f) {
+                float avatarPeak = roomHdrPeak;
+                float y = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+                float edrSpan = min(avatarPeak - 1.0f, 1.85f);
+                float midLift = 1.0f + edrSpan * 0.24f * smoothstep(0.08f, 0.52f, y);
+                float hiT = smoothstep(0.28f, 0.88f, y);
+                float hiBoost = 1.0f + edrSpan * hiT * hiT * 1.10f;
+                lin *= midLift * hiBoost;
+                float yOut = dot(max(lin, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+                float knee = avatarPeak * 0.84f;
+                if (yOut > knee) {
+                    float head = max(avatarPeak - knee, 0.05f);
+                    float ySoft = knee + head * ((yOut - knee) / ((yOut - knee) + head));
+                    lin *= (ySoft / max(yOut, 1e-6f));
+                }
+            } else {
+                lin = softShoulderSdrRoom(lin);
+            }
+            float3 linP3 = linearRec709ToDisplayP3(lin) * sdrWhite;
+            float3 outCol = encodeMetalOutputColor(linP3, in.position.xy, isBgra8Out);
+            return float4(outCol, 1.0f);
+        }
+
         float3 diffuseIBL = kD_env * albedo * irr * ao * 0.94f;
 
         float3 color = (direct * mix(0.45f, 1.0f, ao) + diffuseIBL + specularIBL) * wbTint + videoFill;
@@ -4489,7 +4577,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     // Spatial Digital Humans (SMAV v1) runtime state & GPU caches (default visible in VR!)
     private var v2ShowAvatarsInVr: Bool = true
-    private var avatarManifestRev: String = "20261214-v2350"
+    private var avatarManifestRev: String = "20261215-v2354"
     private var activeSceneAvatars: [SceneAvatarInstanceSpec] = []
     private var loadedAvatarAssets: [String: LoadedSmavAsset] = [:]
     private var avatarLoadSources: [String: String] = [:]
@@ -10320,8 +10408,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         // HDR Unified Room <-> Video Lighting, Dynamic Range & Color Harmony (Native Apple XDR EDR)
         let hdrActiveNow = isHdrActiveNow()
         let roomHdrPeak: Float = hdrActiveNow ? min(max(1.0 + (liveHeadroom - 1.0) * 0.62, 1.0), 1.85) : 1.0
+        // Hero Digital Humans receive subject-grade XDR headroom (up to 2.85x, matching Spatial Video & WebGL2 1:1)
+        let avatarHdrPeak: Float = hdrActiveNow ? min(max(1.0 + (liveHeadroom - 1.0) * 0.82, 1.0), 2.85) : 1.0
         let bounceStrengthEff: Float = envSpec.isRoomShellEnv ? 1.0 : ((envSpec.envKind == 2) ? 0.85 : 0.0)
         let roomHdrHarmony0 = SIMD4<Float>(roomHdrPeak, hdrActiveNow ? 1.0 : 0.0, liveVideoLuma, hdrTuningVec.x)
+        let avatarHdrHarmony0 = SIMD4<Float>(avatarHdrPeak, hdrActiveNow ? 1.0 : 0.0, liveVideoLuma, hdrTuningVec.x)
         let roomHdrHarmony1 = SIMD4<Float>(liveVideoTint.x, liveVideoTint.y, liveVideoTint.z, 0.0)
         let roomWinCenterAndBounce = SIMD4<Float>(winCenterWorld.x, winCenterWorld.y, winCenterWorld.z, bounceStrengthEff)
 
@@ -10343,7 +10434,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let use3dRoomShell = renderRoomBackdrop && envSpec.isRoomShellEnv && (roomShellVertBuf != nil) && (roomShellIdxBuf != nil) && (roomShellIdxCount > 0)
         let roomFloorY = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomFloorY : envSpec.defaultFloorY
         let switchFade = captures.isEmpty ? evaluateRoomSwitchFade(canonicalEnvId: envSpec.canonicalId, isRoomShell: envSpec.isRoomShellEnv, hasPano: hasPano) : 1.0
-        let roomExposure = ((activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure) * v2EnvDim * switchFade
+        let baseRoomExposure = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomExposure : envSpec.exposure
+        let roomExposure = baseRoomExposure * v2EnvDim * switchFade
+        // Never dim hero Digital Humans with theater background v2EnvDim (keeps portraits radiant like Spatial Video!)
+        let avatarExposure = min(max(baseRoomExposure, 0.88), 1.20) * switchFade
         let roomUCenterOffset = (activeRoomShellEnvId == envSpec.canonicalId) ? activeRoomUCenterOffset : envSpec.uCenterOffset
         let isFull3dArchRoom = (activeRoomShellEnvId == envSpec.canonicalId && activeFull3dArch)
         let wrappedUCenter = ((roomUCenterOffset.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0)
@@ -10516,22 +10610,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 if !activeSceneAvatars.isEmpty && (!isSbs || v2ShowAvatarsInVr) {
                     for av in activeSceneAvatars where av.visible {
                         let shR = max(0.32, 0.42 * av.scale)
-                        encodeFloorContactShadow(
-                            enc: enc,
-                            shadowPipe: shPipe,
-                            dsRead: dsRead,
-                            vp: vpShell,
-                            centerX: av.pos.x,
-                            floorY: roomFloorY + 0.007,
-                            centerZ: av.pos.z,
-                            radiusX: shR,
-                            radiusZ: shR,
-                            shadowAlpha: (daylightMode > 0.5) ? 0.36 : 0.28,
-                            ringAlpha: 0.0,
-                            daylight: daylightMode,
-                            isBgra8Out: preDistortBgraFlag,
-                            castVecXZ: subjLight.castVecXZ
-                        )
+                        let effY = av.pos.y.isFinite ? av.pos.y : roomFloorY
+                        let liftH = max(0.0, effY - roomFloorY)
+                        let baseAlpha: Float = (daylightMode > 0.5) ? 0.36 : 0.28
+                        let shadowA = baseAlpha * expf(-liftH * 1.4)
+                        if shadowA > 0.01 {
+                            encodeFloorContactShadow(
+                                enc: enc,
+                                shadowPipe: shPipe,
+                                dsRead: dsRead,
+                                vp: vpShell,
+                                centerX: av.pos.x,
+                                floorY: roomFloorY + 0.007,
+                                centerZ: av.pos.z,
+                                radiusX: shR,
+                                radiusZ: shR,
+                                shadowAlpha: shadowA,
+                                ringAlpha: 0.0,
+                                daylight: daylightMode,
+                                isBgra8Out: preDistortBgraFlag,
+                                castVecXZ: subjLight.castVecXZ
+                            )
+                        }
                     }
                 }
             }
@@ -10727,10 +10827,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     envErpTex: hasPano ? activePanoTex : nil,
                     hasEnv: hasPano,
                     envCenterOffset: roomUCenterOffset,
-                    exposure: roomExposure,
+                    exposure: avatarExposure,
                     sdrWhite: 1.0,
                     isBgra8Out: preDistortBgraFlag,
-                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony0: avatarHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
                     winCenterAndBounce: roomWinCenterAndBounceShell
                 )
@@ -10826,10 +10926,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     envErpTex: hasPano ? activePanoTex : nil,
                     hasEnv: hasPano,
                     envCenterOffset: roomUCenterOffset,
-                    exposure: roomExposure,
+                    exposure: avatarExposure,
                     sdrWhite: 1.0,
                     isBgra8Out: preDistortBgraFlag,
-                    hdrHarmony0: roomHdrHarmony0,
+                    hdrHarmony0: avatarHdrHarmony0,
                     hdrHarmony1: roomHdrHarmony1,
                     winCenterAndBounce: roomWinCenterAndBounceShell
                 )
@@ -18014,6 +18114,8 @@ private struct LoadedSmavSubmesh {
     var albedoTexture: MTLTexture
     var hasAlbedo: Bool
     var ormTexture: MTLTexture?
+    var roughnessFactor: Float
+    var metallicFactor: Float
     var morphs: [SmavSubmeshMorph]
 }
 
@@ -18559,16 +18661,29 @@ extension SpatialHdrMetalView {
                 // so EVERY avatar submesh (e.g., Lan's hands + sleeves, open_humanoid, untextured Blender parts)
                 // shares the exact same unified GGX PBR + SH9 + IBL + XDR EDR shading pipeline!
                 if albedoTexOpt == nil {
-                    let cr = UInt8(clamping: Int((min(max(sm.baseColorFactor.x, 0.0), 1.0) * 255.0).rounded()))
-                    let cg = UInt8(clamping: Int((min(max(sm.baseColorFactor.y, 0.0), 1.0) * 255.0).rounded()))
-                    let cb = UInt8(clamping: Int((min(max(sm.baseColorFactor.z, 0.0), 1.0) * 255.0).rounded()))
+                    // glTF 2.0 baseColorFactor is linear; encode to sRGB before packing .rgba8Unorm so fragment
+                    // srgbToLinear() recovers the exact intended albedo without double-linear darkening!
+                    func linToSrgbByte(_ v: Float) -> UInt8 {
+                        let c = min(max(v, 0.0), 1.0)
+                        let s: Float = (c <= 0.0031308) ? (c * 12.92) : (1.055 * powf(c, 1.0 / 2.4) - 0.055)
+                        return UInt8(clamping: Int((min(max(s, 0.0), 1.0) * 255.0).rounded()))
+                    }
+                    let cr = linToSrgbByte(sm.baseColorFactor.x)
+                    let cg = linToSrgbByte(sm.baseColorFactor.y)
+                    let cb = linToSrgbByte(sm.baseColorFactor.z)
                     albedoTexOpt = SmavCodec.makeSolidTexture2x2(device: dev, r: cr, g: cg, b: cb, a: 255)
                 }
+                let hadExplicitOrmTex = (ormTexOpt != nil)
                 if ormTexOpt == nil {
                     let rByte = UInt8(clamping: Int((min(max(sm.roughnessFactor, 0.08), 1.0) * 255.0).rounded()))
                     let mByte = UInt8(clamping: Int((min(max(sm.metallicFactor, 0.0), 1.0) * 255.0).rounded()))
                     ormTexOpt = SmavCodec.makeSolidTexture2x2(device: dev, r: 255, g: rByte, b: mByte, a: 255)
                 }
+                // Apply glTF 2.0 roughnessFactor & metallicFactor multipliers strictly when an explicit ORM texture
+                // is bound (guaranteeing B=255 dummy channels with metallicFactor=0 NEVER become mirror chrome!),
+                // and use 1.0 when factors were already baked into the synthesized 2x2 solid ORM texture.
+                let effRoughMul: Float = hadExplicitOrmTex ? min(max(sm.roughnessFactor, 0.08), 1.0) : 1.0
+                let effMetalMul: Float = hadExplicitOrmTex ? min(max(sm.metallicFactor, 0.0), 1.0) : 1.0
 
                 loadedSubs.append(LoadedSmavSubmesh(
                     name: sm.name,
@@ -18584,6 +18699,8 @@ extension SpatialHdrMetalView {
                     albedoTexture: albedoTexOpt ?? fallbackTex,
                     hasAlbedo: albedoTexOpt != nil,
                     ormTexture: ormTexOpt,
+                    roughnessFactor: effRoughMul,
+                    metallicFactor: effMetalMul,
                     morphs: sm.morphs
                 ))
             }
@@ -18762,21 +18879,30 @@ extension SpatialHdrMetalView {
         let mEntry = parsedRoomManifest[envCanonicalId] ?? SpzCodec.bundledRoomEntry(envCanonicalId)
         roomAssetLock.unlock()
 
-        // Portrait-balanced room lighting for avatars: ensure front-facing (+Z) interior bounce fill so
-        // digital humans standing in front of sunlit windows are warmly lit instead of backlit silhouettes!
+        // Portrait-balanced studio + room-harmonized lighting for digital humans (exact WebGL2/Android parity):
+        // - Always keep key light in viewer-facing (+Z) hemisphere with warm-neutral tint (72% desaturated from room keyRgb)
+        //   so bright green exterior foliage (cl_rain_reading_room) NEVER tints skin/clothes green!
+        // - Perceptual sqrt luminance adaptation with 0.76 floor prevents dark/black faces in cinema & night rooms!
         let rawKd = mEntry?.keyDir ?? SIMD3<Float>(0.22, 0.65, 0.72)
-        let portraitKd = SIMD3<Float>(rawKd.x * 0.65 + 0.18, max(0.58, rawKd.y), max(0.55, abs(rawKd.z) * 0.72))
-        let kdLen = simd_length(portraitKd)
-        let keyDir = (kdLen > 1e-4) ? (portraitKd / kdLen) : simd_normalize(SIMD3<Float>(0.22, 0.65, 0.72))
-        let rawKr = mEntry?.keyRgb ?? SIMD3<Float>(1.0, 0.97, 0.94)
-        let krMean = max(0.35, (rawKr.x + rawKr.y + rawKr.z) / 3.0)
-        let meanLuma = mEntry?.meanLumaLin ?? 0.30
-        let keyGain = min(max(meanLuma / 0.20, 0.42), 1.05)
-        let keyColor = SIMD3<Float>(
-            min(2.65, max(1.15 * keyGain, (rawKr.x / krMean) * 2.15 * keyGain)),
-            min(2.65, max(1.15 * keyGain, (rawKr.y / krMean) * 2.15 * keyGain)),
-            min(2.65, max(1.15 * keyGain, (rawKr.z / krMean) * 2.15 * keyGain))
+        let portraitKd = SIMD3<Float>(
+            rawKd.x * 0.45 + 0.26,
+            min(max(rawKd.y * 0.55 + 0.34, 0.42), 0.78),
+            max(0.58, abs(rawKd.z) * 0.62 + 0.36)
         )
+        let kdLen = simd_length(portraitKd)
+        let keyDir = (kdLen > 1e-4) ? (portraitKd / kdLen) : simd_normalize(SIMD3<Float>(0.28, 0.60, 0.75))
+        let rawKr = mEntry?.keyRgb ?? SIMD3<Float>(1.0, 0.985, 0.965)
+        let krMean = max(0.35, (rawKr.x + rawKr.y + rawKr.z) / 3.0)
+        let normKr = rawKr / krMean
+        let warmWhite = SIMD3<Float>(1.0, 0.985, 0.965)
+        let keyTint = SIMD3<Float>(
+            min(max(warmWhite.x * 0.72 + normKr.x * 0.28, 0.92), 1.08),
+            min(max(warmWhite.y * 0.72 + normKr.y * 0.28, 0.92), 1.08),
+            min(max(warmWhite.z * 0.72 + normKr.z * 0.28, 0.92), 1.08)
+        )
+        let meanLuma = mEntry?.meanLumaLin ?? 0.30
+        let keyGain = min(max(sqrtf(max(meanLuma, 0.04) / 0.28), 0.76), 1.15)
+        let keyColor = keyTint * (2.35 * keyGain)
         let shArr = mEntry?.sh9
         let hasSh9 = (shArr?.count ?? 0) >= 9
         func shVec(_ idx: Int, flag: Float = 0.0) -> SIMD4<Float> {
@@ -18811,11 +18937,12 @@ extension SpatialHdrMetalView {
             let yawRad = spec.yawDeg * Float.pi / 180.0
             let cy = cos(yawRad), sy = sin(yawRad)
             let s = spec.scale
+            let effPosY = spec.pos.y.isFinite ? spec.pos.y : roomFloorY
             let modelMat = simd_float4x4(columns: (
                 SIMD4<Float>(cy * s, 0, -sy * s, 0),
                 SIMD4<Float>(0, s, 0, 0),
                 SIMD4<Float>(sy * s, 0, cy * s, 0),
-                SIMD4<Float>(spec.pos.x, roomFloorY, spec.pos.z, 1)
+                SIMD4<Float>(spec.pos.x, effPosY, spec.pos.z, 1)
             ))
 
             let hasSkeleton = !asset.joints.isEmpty
@@ -18920,7 +19047,8 @@ extension SpatialHdrMetalView {
                     hdrHarmony1: hdrHarmony1,
                     winCenterAndBounce: winCenterAndBounce,
                     sh0: sh0, sh1: sh1, sh2: sh2, sh3: sh3, sh4: sh4, sh5: sh5, sh6: sh6, sh7: sh7, sh8: sh8,
-                    airWallPos: .zero
+                    airWallPos: .zero,
+                    matFactors: SIMD4<Float>(sm.roughnessFactor, sm.metallicFactor, 1.0, keyGain)
                 )
                 var isSkinnedFlag: UInt32 = (sm.skinned && hasSkeleton) ? 1 : 0
                 enc.setVertexBuffer(activeVb, offset: 0, index: 0)

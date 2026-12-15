@@ -257,15 +257,63 @@ body.is-mobile-perf .frosted-pill {
   left: 50%;
   transform: translateX(-50%);
   z-index: 32;
-  display: inline-flex;
+  display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
-  border-radius: 999px;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 18px;
   font-size: 11.5px;
   font-weight: 600;
   color: #e0f2fe;
-  max-width: calc(100vw - 20px);
+  width: max-content;
+  max-width: calc(100vw - 16px);
+}
+
+.drag-place-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  width: 100%;
+}
+
+.drag-place-target-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.drag-place-target-row[hidden],
+.placement-target-row[hidden] {
+  display: none !important;
+}
+
+.drag-place-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 5px;
+  width: 100%;
+}
+
+.drag-place-controls-row .pill-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+  min-height: 28px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.drag-place-banner .place-target-btn.is-active,
+.placement-target-row .place-target-btn.is-active {
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.34), rgba(99, 102, 241, 0.36));
+  border-color: rgba(125, 211, 252, 0.72);
+  color: #f8fafc;
 }
 
 .drag-place-banner[hidden] {
@@ -847,6 +895,25 @@ body.is-capture .vr-divider {
     padding: 0 5.5px;
     font-size: 10.5px;
   }
+  .drag-place-banner {
+    top: max(90px, calc(env(safe-area-inset-top) + 84px));
+    width: calc(100vw - 16px);
+    padding: 6px 8px;
+    gap: 4px;
+    border-radius: 14px;
+    font-size: 10.5px;
+  }
+  .drag-place-top-row {
+    gap: 4px 6px;
+  }
+  .drag-place-controls-row {
+    gap: 3px 4px;
+  }
+  .drag-place-controls-row .pill-btn {
+    padding: 2px 6px;
+    font-size: 10px;
+    min-height: 25px;
+  }
 }
 
 /* Compact mobile landscape Mono HUD (e.g. OnePlus 5 731x411 CSS px) so controls never cover subject's face */
@@ -914,6 +981,40 @@ body.is-capture .vr-divider {
   .hud-submenu {
     width: min(calc(100vw - 16px), 520px);
     padding: 7px 10px;
+  }
+  .drag-place-banner {
+    top: max(42px, calc(env(safe-area-inset-top) + 38px));
+    padding: 4px 8px;
+    gap: 3px;
+    border-radius: 13px;
+    font-size: 10.5px;
+    max-width: calc(100vw - 12px);
+  }
+  .drag-place-top-row {
+    gap: 4px 6px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .drag-place-top-row::-webkit-scrollbar,
+  .drag-place-controls-row::-webkit-scrollbar {
+    display: none;
+  }
+  .drag-place-top-row > * {
+    flex-shrink: 0;
+  }
+  .drag-place-controls-row {
+    gap: 3px 4px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    justify-content: flex-start;
+    scrollbar-width: none;
+  }
+  .drag-place-controls-row .pill-btn {
+    flex-shrink: 0;
+    padding: 2px 6px;
+    font-size: 10px;
+    min-height: 24px;
   }
   .pill-btn {
     height: 24px;

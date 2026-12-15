@@ -284,6 +284,9 @@ function syncPostureModeUi(mode) {
 
 let dragPlaceAccum = null;
 let dragPlacePersistTimer = 0;
+let avatarPlaceAccum = null;
+let _lastPlaceTargetSig = '';
+const _placeDeltaWorldScratch = new Float32Array(3);
 
 function restorePlacementForPosture(postureMode) {
   const key = sanitizePostureMode(postureMode);
@@ -577,12 +580,16 @@ const btnDragPlace = document.getElementById('btn-drag-place');
 const btnMonoMore = document.getElementById('btn-mono-more');
 const monoMoreMenuEl = document.getElementById('mono-more-menu');
 const dragPlaceBannerEl = document.getElementById('drag-place-banner');
+const dragPlaceTargetRowEl = document.getElementById('drag-place-target-row');
 const dragPlaceLabelEl = document.getElementById('drag-place-label');
 const btnDragPlaceNear = document.getElementById('btn-drag-place-near');
 const btnDragPlaceFar = document.getElementById('btn-drag-place-far');
+const btnDragPlaceScaleDown = document.getElementById('btn-drag-place-scale-down');
+const btnDragPlaceScaleUp = document.getElementById('btn-drag-place-scale-up');
 const btnDragPlaceHere = document.getElementById('btn-drag-place-here');
 const btnDragPlaceReset = document.getElementById('btn-drag-place-reset');
 const btnDragPlaceDone = document.getElementById('btn-drag-place-done');
+const placementTargetRowEl = document.getElementById('placement-target-row');
 const btnBulletPlacement = document.getElementById('btn-bullet-placement');
 const btnBulletRecenter = document.getElementById('btn-bullet-recenter');
 const btnBulletDragPlace = document.getElementById('btn-bullet-drag-place');
@@ -912,6 +919,7 @@ const state = {
   _clipScenePersistTimer: 0,
   placementByPosture: initialPlacementsByPosture,
   placementPose: { ...initialPlacementsByPosture[initialPostureMode] },
+  placementTarget: 'video', // 'video' | <avatar instanceId>
   placementOpen: false,
   dragPlaceMode: false,
   monoMoreOpen: false,
@@ -2080,6 +2088,7 @@ try {
     avatarAssetUrlResolver: (relPath) => apiUrl(relPath),
     onAvatarsChange(snap) {
       if (avatarPanelUi) avatarPanelUi.render(snap);
+      if (typeof syncPlacementUi === 'function') syncPlacementUi();
       syncNativePlayerV2Avatars();
       if (snap && typeof snap.showAvatarsInVr === 'boolean' && snap.showAvatarsInVr !== state._lastSyncedShowAvatarsInVr) {
         state._lastSyncedShowAvatarsInVr = snap.showAvatarsInVr;
@@ -2126,6 +2135,10 @@ try {
     getHeadPose: () => getHeadPose(),
     onToast: (msg) => vrBoxUi.showToast(msg),
     onSyncNative: () => syncNativePlayerV2Avatars(),
+    onOpenUnifiedPlace: (instanceId) => {
+      setPlacementTarget(instanceId);
+      setDragPlaceMode(true);
+    },
   });
   if (renderer?.avatarManager) {
     // Restore persisted avatars cleanly at boot using built-in manifest (zero extra boot network latency);
@@ -5732,6 +5745,10 @@ function setEnvironment(rawEnvId) {
   syncPoseTranslationGain(vrBoxUi.getCalib());
   renderer?.spatialEnv?.setDeferRoomAssetLoad?.(false);
   if (renderer) renderer.setEnvironment(next);
+  avatarPlaceAccum = null;
+  if (avatarPanelUi && renderer?.avatarManager) {
+    avatarPanelUi.render(renderer.avatarManager.getStateSnapshot());
+  }
   spatialAudio.setScene(next, getRoomMetadata(next));
   syncRoom6DofUi(true);
   if (changed && state.clipId && !captureMode && !evalMode) {
@@ -5846,9 +5863,98 @@ function getActiveViewerPoseForPlacement() {
   return resolveActiveVrGazePose(sampled, now);
 }
 
-const _placeDeltaWorldScratch = new Float32Array(3);
+function getSafeRenderer() {
+  try {
+    return renderer;
+  } catch (_) {
+    return null;
+  }
+}
+
+function getActivePlacementTargetAvatar() {
+  if (!state || state.bulletActive || !state.placementTarget || state.placementTarget === 'video') {
+    return null;
+  }
+  const r = getSafeRenderer();
+  const mgr = r?.avatarManager;
+  if (!mgr) {
+    state.placementTarget = 'video';
+    return null;
+  }
+  const snap = mgr.getStateSnapshot();
+  const hit = snap?.instances?.find((x) => x.instanceId === state.placementTarget) || null;
+  if (!hit) {
+    state.placementTarget = 'video';
+    avatarPlaceAccum = null;
+    return null;
+  }
+  return hit;
+}
+
+function setPlacementTarget(targetId) {
+  const raw = String(targetId || 'video').trim() || 'video';
+  const r = getSafeRenderer();
+  if (raw === 'video' || !r?.avatarManager) {
+    state.placementTarget = 'video';
+  } else {
+    const snap = r.avatarManager.getStateSnapshot();
+    const hit = snap?.instances?.find((x) => x.instanceId === raw) || null;
+    if (hit) {
+      state.placementTarget = hit.instanceId;
+      r.avatarManager.selectAvatar(hit.instanceId);
+    } else {
+      state.placementTarget = 'video';
+    }
+  }
+  avatarPlaceAccum = null;
+  dragPlaceAccum = state.dragPlaceMode ? { ...state.placementPose } : null;
+  syncPlacementUi();
+  return state.placementTarget;
+}
+
+function applyViewerRelativeAvatarDelta(inst, dxRight, dyUp, dzNear, { dYawDeg = 0, dScale = 0, persist = false } = {}) {
+  const mgr = renderer?.avatarManager;
+  if (!mgr || !inst) return null;
+  const bounds = typeof mgr.getRoomBounds === 'function'
+    ? mgr.getRoomBounds()
+    : { minX: -2.4, maxX: 2.4, minY: -2.2, maxY: 1.4, minZ: -3.2, maxZ: 2.2, floorY: -1.8 };
+  const viewer = getActiveViewerPoseForPlacement();
+  projectViewerPlaceDeltaToWorld(dxRight, dyUp, dzNear, viewer.quat, _placeDeltaWorldScratch);
+  const clampVal = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  if (!avatarPlaceAccum || avatarPlaceAccum.instanceId !== inst.instanceId) {
+    avatarPlaceAccum = {
+      instanceId: inst.instanceId,
+      x: Number(inst.pos[0]) || 0,
+      y: Number.isFinite(Number(inst.pos[1])) ? Number(inst.pos[1]) : bounds.floorY,
+      z: Number(inst.pos[2]) || -1.78,
+      yawDeg: Number(inst.yawDeg) || 0,
+      scale: Number(inst.scale) || 1.0,
+    };
+  }
+  avatarPlaceAccum.x = clampVal(avatarPlaceAccum.x + _placeDeltaWorldScratch[0], bounds.minX, bounds.maxX);
+  avatarPlaceAccum.y = clampVal(avatarPlaceAccum.y + _placeDeltaWorldScratch[1], bounds.minY, bounds.maxY);
+  avatarPlaceAccum.z = clampVal(avatarPlaceAccum.z + _placeDeltaWorldScratch[2], bounds.minZ, bounds.maxZ);
+  let nextYaw = avatarPlaceAccum.yawDeg + (Number(dYawDeg) || 0);
+  while (nextYaw > 180) nextYaw -= 360;
+  while (nextYaw < -180) nextYaw += 360;
+  avatarPlaceAccum.yawDeg = nextYaw;
+  avatarPlaceAccum.scale = clampVal(avatarPlaceAccum.scale + (Number(dScale) || 0), 0.45, 1.85);
+  // Note: mgr.updateAvatar triggers onAvatarsChange -> syncPlacementUi() + syncNativePlayerV2Avatars() synchronously!
+  const updated = mgr.updateAvatar(inst.instanceId, {
+    pos: [avatarPlaceAccum.x, avatarPlaceAccum.y, avatarPlaceAccum.z],
+    yawDeg: avatarPlaceAccum.yawDeg,
+    scale: avatarPlaceAccum.scale,
+  }, { persist });
+  if (state.ready) renderCurrentFrame(false);
+  else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+  return updated;
+}
 
 function applyViewerRelativePlacementDelta(dxRight, dyUp, dzNear, { persist = false, fromDrag = true } = {}) {
+  const targetAv = getActivePlacementTargetAvatar();
+  if (targetAv) {
+    return applyViewerRelativeAvatarDelta(targetAv, dxRight, dyUp, dzNear, { persist });
+  }
   const bounds = getActivePlacementBounds();
   const viewer = getActiveViewerPoseForPlacement();
   projectViewerPlaceDeltaToWorld(dxRight, dyUp, dzNear, viewer.quat, _placeDeltaWorldScratch);
@@ -5875,6 +5981,33 @@ function applyViewerRelativePlacementDelta(dxRight, dyUp, dzNear, { persist = fa
 }
 
 function bringPlacementInFrontOfViewer({ persist = true } = {}) {
+  const targetAv = getActivePlacementTargetAvatar();
+  if (targetAv && renderer?.avatarManager) {
+    const mgr = renderer.avatarManager;
+    const bounds = typeof mgr.getRoomBounds === 'function'
+      ? mgr.getRoomBounds()
+      : { minX: -2.4, maxX: 2.4, minY: -2.2, maxY: 1.4, minZ: -3.2, maxZ: 2.2, floorY: -1.8 };
+    const viewer = getActiveViewerPoseForPlacement();
+    const fwd = projectViewerPlaceDeltaToWorld(0, 0, -1, viewer.quat);
+    const hLen = Math.hypot(fwd[0], fwd[2]);
+    const fx = hLen > 1e-4 ? fwd[0] / hLen : 0;
+    const fz = hLen > 1e-4 ? fwd[2] / hLen : -1;
+    const hx = Number(viewer.pos?.[0]) || 0;
+    const hz = Number(viewer.pos?.[2]) || 0;
+    const dist = 1.65;
+    const tx = Math.max(bounds.minX, Math.min(bounds.maxX, hx + fx * dist));
+    const tz = Math.max(bounds.minZ, Math.min(bounds.maxZ, hz + fz * dist));
+    // Face back toward viewer (avatar front is +Z at yaw=0)
+    const yawDeg = Math.round((Math.atan2(-fx, -fz) * 180) / Math.PI);
+    avatarPlaceAccum = null;
+    const res = mgr.updateAvatar(targetAv.instanceId, {
+      pos: [tx, bounds.floorY, tz],
+      yawDeg,
+    }, { persist });
+    if (state.ready) renderCurrentFrame(false);
+    else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+    return res;
+  }
   const bounds = getActivePlacementBounds();
   const viewer = getActiveViewerPoseForPlacement();
   const nextPose = computeInFrontOfViewerPlacement({
@@ -5885,6 +6018,20 @@ function bringPlacementInFrontOfViewer({ persist = true } = {}) {
     baseYOffsetM: bounds.baseYOffsetM,
   });
   return applyPlacementPose(nextPose, { persist, alignManualView: false, toast: false, fromDrag: false });
+}
+
+function resetActivePlacementTarget({ persist = true, alignManualView = false, toast = false } = {}) {
+  const targetAv = getActivePlacementTargetAvatar();
+  if (targetAv && renderer?.avatarManager) {
+    avatarPlaceAccum = null;
+    const res = typeof renderer.avatarManager.resetAvatarPlacement === 'function'
+      ? renderer.avatarManager.resetAvatarPlacement(targetAv.instanceId)
+      : renderer.avatarManager.updateAvatar(targetAv.instanceId, { scale: 1.0 });
+    if (state.ready) renderCurrentFrame(false);
+    else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+    return res;
+  }
+  return resetPlacementPose({ persist, alignManualView, toast });
 }
 
 function alignManualCameraToPlacement() {
@@ -5930,11 +6077,51 @@ function alignManualCameraToPlacement() {
   setHeadPose({ x: camX, y: camY, z: camZ, yawDeg, pitchDeg, rollDeg: 0 }, true);
 }
 
+function renderPlacementTargetChips(containerEl, instances, activeTarget) {
+  if (!containerEl) return;
+  const show = !state.bulletActive && Array.isArray(instances) && instances.length > 0;
+  containerEl.hidden = !show;
+  if (!show) return;
+  containerEl.innerHTML = '';
+  const targets = [
+    { id: 'video', label: '🎬 空间视频' },
+    ...instances.map((inst) => ({ id: inst.instanceId, label: `🧑 ${inst.label}` })),
+  ];
+  for (const t of targets) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `pill-btn place-target-btn${activeTarget === t.id ? ' is-active' : ''}`;
+    btn.dataset.placeTarget = t.id;
+    btn.setAttribute('aria-pressed', activeTarget === t.id ? 'true' : 'false');
+    btn.textContent = t.label;
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setPlacementTarget(t.id);
+    });
+    containerEl.appendChild(btn);
+  }
+}
+
 function syncPlacementUi() {
   const p = state.placementPose;
   const bounds = getActivePlacementBounds();
   const curPosture = getActivePostureMode();
   const postureLabel = POSTURE_LABELS[curPosture] || '正坐';
+  const safeR = getSafeRenderer();
+  const avSnap = safeR?.avatarManager?.getStateSnapshot?.() || null;
+  const avInstances = Array.isArray(avSnap?.instances) ? avSnap.instances : [];
+  const targetAv = getActivePlacementTargetAvatar();
+  const isAvatarTarget = Boolean(targetAv);
+  const activeTargetId = isAvatarTarget ? targetAv.instanceId : 'video';
+
+  // Rebuild target switcher pills ONLY when target list or active target changes (never mid-click during sliders!)
+  const targetSig = `${state.bulletActive ? 'bt' : 'std'}|${activeTargetId}|${avInstances.map((x) => `${x.instanceId}:${x.label}`).join(',')}`;
+  if (targetSig !== _lastPlaceTargetSig) {
+    _lastPlaceTargetSig = targetSig;
+    renderPlacementTargetChips(dragPlaceTargetRowEl, avInstances, activeTargetId);
+    renderPlacementTargetChips(placementTargetRowEl, avInstances, activeTargetId);
+  }
+
   const setSlider = (id, valId, val, text, minV = null, maxV = null) => {
     const el = document.getElementById(id);
     const vEl = document.getElementById(valId);
@@ -5945,12 +6132,36 @@ function syncPlacementUi() {
     }
     if (vEl) vEl.textContent = text;
   };
-  setSlider('place-pitch', 'place-pitch-val', p.pitchDeg, `${p.pitchDeg}°`);
-  setSlider('place-yaw', 'place-yaw-val', p.yawDeg, `${p.yawDeg}°`);
-  setSlider('place-roll', 'place-roll-val', p.rollDeg, `${p.rollDeg}°`);
-  setSlider('place-y', 'place-y-val', p.offsetY, `${p.offsetY.toFixed(2)} m`, bounds.minY, bounds.maxY);
-  setSlider('place-x', 'place-x-val', p.offsetX, `${p.offsetX.toFixed(2)} m`, bounds.minX, bounds.maxX);
-  setSlider('place-z', 'place-z-val', p.offsetZ, `${p.offsetZ.toFixed(2)} m`, bounds.minZ, bounds.maxZ);
+  const pitchRowEl = document.getElementById('place-pitch-row');
+  const rollRowEl = document.getElementById('place-roll-row');
+  const scaleRowEl = document.getElementById('place-scale-row');
+  if (isAvatarTarget) {
+    const avBounds = safeR?.avatarManager?.getRoomBounds?.() || { minX: -2.4, maxX: 2.4, minY: -2.2, maxY: 1.4, minZ: -3.2, maxZ: 2.2 };
+    if (pitchRowEl) pitchRowEl.hidden = true;
+    if (rollRowEl) rollRowEl.hidden = true;
+    if (scaleRowEl) scaleRowEl.hidden = false;
+    setSlider('place-yaw', 'place-yaw-val', Math.round(targetAv.yawDeg), `${Math.round(targetAv.yawDeg)}°`);
+    setSlider('place-y', 'place-y-val', targetAv.pos[1], `${targetAv.pos[1].toFixed(2)} m`, avBounds.minY, avBounds.maxY);
+    setSlider('place-x', 'place-x-val', targetAv.pos[0], `${targetAv.pos[0].toFixed(2)} m`, avBounds.minX, avBounds.maxX);
+    setSlider('place-z', 'place-z-val', targetAv.pos[2], `${targetAv.pos[2].toFixed(2)} m`, avBounds.minZ, avBounds.maxZ);
+    setSlider('place-scale', 'place-scale-val', targetAv.scale, `${targetAv.scale.toFixed(2)}×`, 0.45, 1.85);
+  } else {
+    if (pitchRowEl) pitchRowEl.hidden = false;
+    if (rollRowEl) rollRowEl.hidden = false;
+    if (scaleRowEl) scaleRowEl.hidden = true;
+    setSlider('place-pitch', 'place-pitch-val', p.pitchDeg, `${p.pitchDeg}°`);
+    setSlider('place-yaw', 'place-yaw-val', p.yawDeg, `${p.yawDeg}°`);
+    setSlider('place-roll', 'place-roll-val', p.rollDeg, `${p.rollDeg}°`);
+    setSlider('place-y', 'place-y-val', p.offsetY, `${p.offsetY.toFixed(2)} m`, bounds.minY, bounds.maxY);
+    setSlider('place-x', 'place-x-val', p.offsetX, `${p.offsetX.toFixed(2)} m`, bounds.minX, bounds.maxX);
+    setSlider('place-z', 'place-z-val', p.offsetZ, `${p.offsetZ.toFixed(2)} m`, bounds.minZ, bounds.maxZ);
+  }
+
+  if (btnDragPlaceScaleDown) btnDragPlaceScaleDown.hidden = !isAvatarTarget;
+  if (btnDragPlaceScaleUp) btnDragPlaceScaleUp.hidden = !isAvatarTarget;
+  if (btnDragPlaceReset) btnDragPlaceReset.textContent = isAvatarTarget ? '↺ 复位落地' : '↺ 竖立';
+  const btnModalReset = document.getElementById('btn-placement-reset');
+  if (btnModalReset) btnModalReset.textContent = isAvatarTarget ? '↺ 数字人复位落地' : '↺ 本体位恢复竖立';
 
   const nonDefault = isNonDefaultPlacement(p);
   if (btnPlacement) {
@@ -5974,18 +6185,44 @@ function syncPlacementUi() {
     btnBulletDragPlace.setAttribute('aria-pressed', state.dragPlaceMode ? 'true' : 'false');
   }
   for (const btn of Array.from(document.querySelectorAll('.placement-preset-btn'))) {
-    btn.classList.toggle('is-active', btn.dataset.placementPreset === p.preset);
+    btn.hidden = isAvatarTarget && btn.closest('#placement-modal') !== null;
+    btn.classList.toggle('is-active', !isAvatarTarget && btn.dataset.placementPreset === p.preset);
   }
   const memEl = document.getElementById('placement-memory-status');
   if (memEl) {
-    memEl.textContent = nonDefault
-      ? `已记忆到「${postureLabel}」：俯仰 ${p.pitchDeg}° · 偏转 ${p.yawDeg}° · 横滚 ${p.rollDeg}° · 位置 (${p.offsetX.toFixed(2)}, ${p.offsetY.toFixed(2)}, ${p.offsetZ.toFixed(2)})m`
-      : `已记忆到「${postureLabel}」：默认竖立（0°）· 单眼可拖拽摆放并按体位自动记忆`;
+    if (isAvatarTarget) {
+      memEl.textContent = `当前摆位对象：${targetAv.label} · 位置 (${targetAv.pos[0].toFixed(2)}, ${targetAv.pos[1].toFixed(2)}, ${targetAv.pos[2].toFixed(2)})m · 偏转 ${Math.round(targetAv.yawDeg)}° · 比例 ${targetAv.scale.toFixed(2)}×（按房间自动记忆）`;
+    } else {
+      memEl.textContent = nonDefault
+        ? `已记忆到「${postureLabel}」：俯仰 ${p.pitchDeg}° · 偏转 ${p.yawDeg}° · 横滚 ${p.rollDeg}° · 位置 (${p.offsetX.toFixed(2)}, ${p.offsetY.toFixed(2)}, ${p.offsetZ.toFixed(2)})m`
+        : `已记忆到「${postureLabel}」：默认竖立（0°）· 单眼可拖拽摆放并按体位自动记忆`;
+    }
   }
   if (dragPlaceLabelEl && state.dragPlaceMode) {
-    dragPlaceLabelEl.textContent = `✋「${postureLabel}」摆位中 · 俯仰 ${p.pitchDeg}° 偏转 ${p.yawDeg}° · 单指转角 / 双指移位`;
+    if (isAvatarTarget) {
+      dragPlaceLabelEl.textContent = `✋「${targetAv.label}」摆位中 · (${targetAv.pos[0].toFixed(2)}, ${targetAv.pos[1].toFixed(2)}, ${targetAv.pos[2].toFixed(2)})m · 偏转 ${Math.round(targetAv.yawDeg)}° · ${targetAv.scale.toFixed(2)}×`;
+    } else {
+      dragPlaceLabelEl.textContent = `✋「${postureLabel}」摆位中 · 俯仰 ${p.pitchDeg}° 偏转 ${p.yawDeg}° · 单指转角 / 双指移位`;
+    }
   }
+  syncDragPlaceBannerTop();
   syncRoom6DofUi(false);
+}
+
+function syncDragPlaceBannerTop() {
+  if (!dragPlaceBannerEl || !state.dragPlaceMode || dragPlaceBannerEl.hidden) return;
+  const topBarEl = document.querySelector('.top-bar');
+  if (!topBarEl || document.body.classList.contains('is-hud-hidden')) {
+    dragPlaceBannerEl.style.top = '';
+    return;
+  }
+  const rect = topBarEl.getBoundingClientRect();
+  if (rect && rect.height > 0) {
+    dragPlaceBannerEl.style.top = `${Math.ceil(rect.bottom + 6)}px`;
+  }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('resize', () => syncDragPlaceBannerTop(), { passive: true });
 }
 
 function toggleMonoMoreMenu(open) {
@@ -6046,9 +6283,11 @@ function setDragPlaceMode(enabled) {
   const next = Boolean(enabled) && state.viewMode !== 'sbs' && !captureMode;
   if (!next && state.dragPlaceMode) {
     flushPlacementPersist();
+    renderer?.avatarManager?.flushPersist?.();
   }
   state.dragPlaceMode = next;
   dragPlaceAccum = next ? { ...state.placementPose } : null;
+  avatarPlaceAccum = null;
   if (renderer && typeof renderer.setDragPlaceActive === 'function') {
     renderer.setDragPlaceActive(next);
   }
@@ -7949,6 +8188,10 @@ window.__MICRO6DOF_TEST__ = {
   removeAvatar: (instanceId) => renderer?.avatarManager?.removeAvatar?.(instanceId),
   clearAvatars: () => renderer?.avatarManager?.clearAvatars?.(),
   updateAvatar: (instanceId, patch = {}) => renderer?.avatarManager?.updateAvatar?.(instanceId, patch),
+  resetAvatarPlacement: (instanceId) => renderer?.avatarManager?.resetAvatarPlacement?.(instanceId),
+  getAvatarHdrState: () => renderer?.avatarManager?.getHdrUniformsSnapshot?.() || null,
+  setPlacementTarget: (targetId) => setPlacementTarget(targetId),
+  getPlacementTarget: () => state.placementTarget || 'video',
   speakAvatar: (instanceId, text, opts = {}) => renderer?.avatarManager?.speakAvatar?.(instanceId, text, opts),
   stopAvatarSpeech: () => renderer?.avatarManager?.stopSpeech?.(),
   setShowAvatarsInVr: (enabled) => {
@@ -8405,6 +8648,11 @@ bindMicro6dofControls({
   },
   onDragPlaceRotate(dYawDeg, dPitchDeg) {
     if (!state.dragPlaceMode || state.viewMode === 'sbs') return;
+    const targetAv = getActivePlacementTargetAvatar();
+    if (targetAv) {
+      applyViewerRelativeAvatarDelta(targetAv, 0, 0, 0, { dYawDeg });
+      return;
+    }
     if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
     let nextYaw = (Number(dragPlaceAccum.yawDeg) || 0) + (Number(dYawDeg) || 0);
     while (nextYaw > 180) nextYaw -= 360;
@@ -8421,11 +8669,16 @@ bindMicro6dofControls({
   onDragPlacePan(dx, dy, dz) {
     if (!state.dragPlaceMode || state.viewMode === 'sbs') return;
     applyViewerRelativePlacementDelta(dx, dy, dz, { persist: false, fromDrag: true });
-    schedulePlacementPersist();
+    if (!getActivePlacementTargetAvatar()) schedulePlacementPersist();
   },
   onDragPlaceEnd() {
     if (!state.dragPlaceMode || state.viewMode === 'sbs') return;
-    flushPlacementPersist();
+    avatarPlaceAccum = null;
+    if (getActivePlacementTargetAvatar()) {
+      renderer?.avatarManager?.flushPersist?.();
+    } else {
+      flushPlacementPersist();
+    }
   },
   onCanvasTap() {
     if (state.viewMode === 'sbs') {
@@ -8502,10 +8755,11 @@ if (btnDragPlaceHere) {
   btnDragPlaceHere.addEventListener('click', () => bringPlacementInFrontOfViewer({ persist: true }));
 }
 if (btnDragPlaceReset) {
-  btnDragPlaceReset.addEventListener('click', () => resetPlacementPose({ persist: true, alignManualView: false, toast: false }));
+  btnDragPlaceReset.addEventListener('click', () => resetActivePlacementTarget({ persist: true, alignManualView: false, toast: false }));
 }
 
-// Point 4B: Stepless press-and-hold 拉近 (z+) / 推远 (z-) placement Z controls on #drag-place-banner
+// Unified Stepless press-and-hold Chinese placement controls on #drag-place-banner
+// (x-/x+/y+/y-/z+/z-/yaw+/yaw-/scale-/scale+, shared seamlessly by Spatial Video & Digital Humans!)
 (() => {
   const placeNudgeBtns = Array.from(document.querySelectorAll('[data-place-nudge]'));
   if (!placeNudgeBtns.length) return;
@@ -8513,6 +8767,12 @@ if (btnDragPlaceReset) {
   const TAP_STEP_M = 0.08;
   const BASE_SPEED_MPS = 0.55;
   const MAX_SPEED_MPS = 1.65;
+  const TAP_STEP_YAW_DEG = 8.0;
+  const BASE_SPEED_YAW_DPS = 48.0;
+  const MAX_SPEED_YAW_DPS = 135.0;
+  const TAP_STEP_SCALE = 0.05;
+  const BASE_SPEED_SCALE = 0.35;
+  const MAX_SPEED_SCALE = 0.90;
   const RAMP_MS = 520;
   let activeStop = null;
 
@@ -8524,16 +8784,54 @@ if (btnDragPlaceReset) {
     if (document.hidden) cancelAll();
   });
 
-  for (const btn of placeNudgeBtns) {
-    const dirToken = String(btn.dataset.placeNudge || '').trim().toLowerCase();
-    const zSign = dirToken === 'z+' ? 1 : (dirToken === 'z-' ? -1 : 0);
-    if (!zSign) continue;
+  const parseToken = (raw) => {
+    const t = String(raw || '').trim().toLowerCase();
+    if (t === 'x+') return { kind: 'pos', dx: 1, dy: 0, dz: 0 };
+    if (t === 'x-') return { kind: 'pos', dx: -1, dy: 0, dz: 0 };
+    if (t === 'y+') return { kind: 'pos', dx: 0, dy: 1, dz: 0 };
+    if (t === 'y-') return { kind: 'pos', dx: 0, dy: -1, dz: 0 };
+    if (t === 'z+') return { kind: 'pos', dx: 0, dy: 0, dz: 1 };
+    if (t === 'z-') return { kind: 'pos', dx: 0, dy: 0, dz: -1 };
+    if (t === 'yaw+') return { kind: 'yaw', sign: 1 };
+    if (t === 'yaw-') return { kind: 'yaw', sign: -1 };
+    if (t === 'scale+') return { kind: 'scale', sign: 1 };
+    if (t === 'scale-') return { kind: 'scale', sign: -1 };
+    return null;
+  };
 
-    const applyZStep = (distM) => {
-      if (!Number.isFinite(distM) || distM <= 0) return;
-      applyViewerRelativePlacementDelta(0, 0, zSign * distM, { persist: false, fromDrag: true });
-      schedulePlacementPersist();
+  for (const btn of placeNudgeBtns) {
+    const spec = parseToken(btn.dataset.placeNudge);
+    if (!spec) continue;
+
+    const applyStep = (mag) => {
+      if (!Number.isFinite(mag) || mag <= 0) return;
+      const targetAv = getActivePlacementTargetAvatar();
+      if (spec.kind === 'pos') {
+        applyViewerRelativePlacementDelta(spec.dx * mag, spec.dy * mag, spec.dz * mag, { persist: false, fromDrag: true });
+        if (!targetAv) schedulePlacementPersist();
+      } else if (spec.kind === 'yaw') {
+        const dYaw = spec.sign * mag;
+        if (targetAv) {
+          applyViewerRelativeAvatarDelta(targetAv, 0, 0, 0, { dYawDeg: dYaw });
+        } else {
+          if (!dragPlaceAccum) dragPlaceAccum = { ...state.placementPose };
+          let ny = (Number(dragPlaceAccum.yawDeg) || 0) + dYaw;
+          while (ny > 180) ny -= 360;
+          while (ny < -180) ny += 360;
+          dragPlaceAccum.yawDeg = ny;
+          applyPlacementPose({ preset: 'custom', yawDeg: ny }, { persist: false, alignManualView: false, toast: false, fromDrag: true });
+          schedulePlacementPersist();
+        }
+      } else if (spec.kind === 'scale') {
+        if (targetAv) {
+          applyViewerRelativeAvatarDelta(targetAv, 0, 0, 0, { dScale: spec.sign * mag });
+        }
+      }
     };
+
+    const tapAmt = spec.kind === 'yaw' ? TAP_STEP_YAW_DEG : (spec.kind === 'scale' ? TAP_STEP_SCALE : TAP_STEP_M);
+    const baseSpd = spec.kind === 'yaw' ? BASE_SPEED_YAW_DPS : (spec.kind === 'scale' ? BASE_SPEED_SCALE : BASE_SPEED_MPS);
+    const maxSpd = spec.kind === 'yaw' ? MAX_SPEED_YAW_DPS : (spec.kind === 'scale' ? MAX_SPEED_SCALE : MAX_SPEED_MPS);
 
     let rafId = 0;
     let holding = false;
@@ -8560,9 +8858,14 @@ if (btnDragPlaceReset) {
       pointerId = null;
       if (activeStop === stopHold) activeStop = null;
       if (allowTapStep && !moved) {
-        applyZStep(TAP_STEP_M);
+        applyStep(tapAmt);
       }
-      flushPlacementPersist();
+      avatarPlaceAccum = null;
+      if (getActivePlacementTargetAvatar()) {
+        renderer?.avatarManager?.flushPersist?.();
+      } else {
+        flushPlacementPersist();
+      }
     };
 
     const tickHold = (nowMs) => {
@@ -8574,8 +8877,8 @@ if (btnDragPlaceReset) {
         moved = true;
         const rampT = Math.min(1.0, (heldMs - HOLD_DELAY_MS) / RAMP_MS);
         const smoothT = rampT * rampT * (3.0 - 2.0 * rampT);
-        const speedMps = BASE_SPEED_MPS + (MAX_SPEED_MPS - BASE_SPEED_MPS) * smoothT;
-        applyZStep(speedMps * dtSec);
+        const spd = baseSpd + (maxSpd - baseSpd) * smoothT;
+        applyStep(spd * dtSec);
       }
       rafId = requestAnimationFrame(tickHold);
     };
@@ -8604,8 +8907,13 @@ if (btnDragPlaceReset) {
     btn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (performance.now() - lastStopMs < 350) return;
-      applyZStep(TAP_STEP_M);
-      flushPlacementPersist();
+      applyStep(tapAmt);
+      avatarPlaceAccum = null;
+      if (getActivePlacementTargetAvatar()) {
+        renderer?.avatarManager?.flushPersist?.();
+      } else {
+        flushPlacementPersist();
+      }
     });
   }
 })();
@@ -8675,7 +8983,7 @@ const bindElClick = (id, fn) => {
 bindElClick('btn-modal-drag-place', () => setDragPlaceMode(true));
 bindElClick('btn-placement-close', () => togglePlacementModal(false));
 bindElClick('btn-placement-align', () => recenterAll());
-bindElClick('btn-placement-reset', () => resetPlacementPose({ persist: true, alignManualView: false, toast: true }));
+bindElClick('btn-placement-reset', () => resetActivePlacementTarget({ persist: true, alignManualView: false, toast: true }));
 bindElClick('btn-placement-smart-reset', () => resetCurrentClipSceneToSmartDefault({ toast: true }));
 bindElClick('btn-orientation-mode', () => cycleDisplayOrientationMode({ persist: true, toast: true }));
 for (const oriBtn of Array.from(document.querySelectorAll('.orient-mode-btn'))) {
@@ -8719,23 +9027,34 @@ for (const preBtn of Array.from(document.querySelectorAll('.placement-preset-btn
     }
   });
 }
-const bindPlacementSlider = (id, key) => {
+const bindPlacementSlider = (id, key, avatarKey = null) => {
   const el = document.getElementById(id);
   if (!el) return;
   el.addEventListener('input', () => {
+    const val = Number(el.value);
+    const targetAv = getActivePlacementTargetAvatar();
+    if (targetAv && avatarKey && renderer?.avatarManager) {
+      avatarPlaceAccum = null;
+      renderer.avatarManager.updateAvatar(targetAv.instanceId, { [avatarKey]: val });
+      if (state.ready) renderCurrentFrame(false);
+      else if (renderer) renderer.renderEnvironmentPreview(state.headPos, state.headQuat);
+      return;
+    }
+    if (!key) return;
     // Never teleport/reset the user's camera when dragging placement sliders (Item #6 anti-chaos fix!)
     applyPlacementPose(
-      { preset: 'custom', [key]: Number(el.value) },
+      { preset: 'custom', [key]: val },
       { persist: true, alignManualView: false, toast: false }
     );
   });
 };
-bindPlacementSlider('place-pitch', 'pitchDeg');
-bindPlacementSlider('place-yaw', 'yawDeg');
-bindPlacementSlider('place-roll', 'rollDeg');
-bindPlacementSlider('place-y', 'offsetY');
-bindPlacementSlider('place-x', 'offsetX');
-bindPlacementSlider('place-z', 'offsetZ');
+bindPlacementSlider('place-pitch', 'pitchDeg', null);
+bindPlacementSlider('place-yaw', 'yawDeg', 'yawDeg');
+bindPlacementSlider('place-roll', 'rollDeg', null);
+bindPlacementSlider('place-y', 'offsetY', 'y');
+bindPlacementSlider('place-x', 'offsetX', 'x');
+bindPlacementSlider('place-z', 'offsetZ', 'z');
+bindPlacementSlider('place-scale', null, 'scale');
 
 // Custom Full-Room 6DoF Camera Coordinate & Viewpoint Controls (Mono -> VR seamless handoff)
 // Note: pass raw slider coordinates directly into setHeadPose so the renderer applies the single C∞ soft

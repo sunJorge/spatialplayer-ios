@@ -29,6 +29,7 @@ export function createAvatarPanelUi({
   onToast = null,
   onSyncNative = null,
   onModalToggle = null,
+  onOpenUnifiedPlace = null,
 } = {}) {
   const modalEl = document.getElementById('avatar-modal');
   const btnOpen = document.getElementById('btn-avatars');
@@ -46,12 +47,15 @@ export function createAvatarPanelUi({
   const inspectorCapsEl = document.getElementById('avatar-inspector-caps');
   const sliderX = document.getElementById('avatar-pos-x');
   const valX = document.getElementById('avatar-pos-x-val');
+  const sliderY = document.getElementById('avatar-pos-y');
+  const valY = document.getElementById('avatar-pos-y-val');
   const sliderZ = document.getElementById('avatar-pos-z');
   const valZ = document.getElementById('avatar-pos-z-val');
   const sliderYaw = document.getElementById('avatar-yaw');
   const valYaw = document.getElementById('avatar-yaw-val');
   const sliderScale = document.getElementById('avatar-scale');
   const valScale = document.getElementById('avatar-scale-val');
+  const btnOpenDragPlace = document.getElementById('btn-avatar-open-drag-place');
   const btnPlaceHere = document.getElementById('btn-avatar-place-here');
   const btnResetPos = document.getElementById('btn-avatar-reset-pos');
   const animRowEl = document.getElementById('avatar-anim-row');
@@ -242,9 +246,21 @@ export function createAvatarPanelUi({
       inspectorCapsEl.textContent = capParts.join(' · ');
     }
 
-    if (sliderX) sliderX.value = String(sel.pos[0]);
+    const bounds = typeof mgr.getRoomBounds === 'function' ? mgr.getRoomBounds() : null;
+    if (sliderX) {
+      if (bounds) { sliderX.min = String(+bounds.minX.toFixed(2)); sliderX.max = String(+bounds.maxX.toFixed(2)); }
+      sliderX.value = String(sel.pos[0]);
+    }
     if (valX) valX.textContent = `${sel.pos[0] >= 0 ? '+' : ''}${sel.pos[0].toFixed(2)} m`;
-    if (sliderZ) sliderZ.value = String(sel.pos[2]);
+    if (sliderY) {
+      if (bounds) { sliderY.min = String(+bounds.minY.toFixed(2)); sliderY.max = String(+bounds.maxY.toFixed(2)); }
+      sliderY.value = String(sel.pos[1]);
+    }
+    if (valY) valY.textContent = `${sel.pos[1].toFixed(2)} m`;
+    if (sliderZ) {
+      if (bounds) { sliderZ.min = String(+bounds.minZ.toFixed(2)); sliderZ.max = String(+bounds.maxZ.toFixed(2)); }
+      sliderZ.value = String(sel.pos[2]);
+    }
     if (valZ) valZ.textContent = `${sel.pos[2].toFixed(2)} m`;
     if (sliderYaw) sliderYaw.value = String(sel.yawDeg);
     if (valYaw) valYaw.textContent = `${Math.round(sel.yawDeg)}°`;
@@ -363,9 +379,22 @@ export function createAvatarPanelUi({
     });
   };
   bindSelectedSlider(sliderX, 'x');
+  bindSelectedSlider(sliderY, 'y');
   bindSelectedSlider(sliderZ, 'z');
   bindSelectedSlider(sliderYaw, 'yawDeg');
   bindSelectedSlider(sliderScale, 'scale');
+
+  btnOpenDragPlace?.addEventListener('click', () => {
+    const mgr = getManager?.();
+    if (!mgr) return;
+    const snap = mgr.getStateSnapshot();
+    const id = snap.selectedInstanceId || snap.instances[0]?.instanceId;
+    if (!id) return;
+    setOpen(false);
+    if (typeof onOpenUnifiedPlace === 'function') {
+      onOpenUnifiedPlace(id);
+    }
+  });
 
   btnPlaceHere?.addEventListener('click', () => {
     const mgr = getManager?.();
@@ -380,8 +409,10 @@ export function createAvatarPanelUi({
     const fx = -Math.sin(yawRad);
     const fz = -Math.cos(yawRad);
     const dist = 1.65;
+    const bounds = typeof mgr.getRoomBounds === 'function' ? mgr.getRoomBounds() : null;
     mgr.updateAvatar(id, {
       x: hx + fx * dist,
+      y: bounds ? bounds.floorY : undefined,
       z: hz + fz * dist,
       yawDeg: (Number(hp?.yawDeg) || 0),
     });
@@ -394,8 +425,12 @@ export function createAvatarPanelUi({
     const snap = mgr.getStateSnapshot();
     const id = snap.selectedInstanceId || snap.instances[0]?.instanceId;
     if (!id) return;
-    const slot = mgr.computeNextAvatarSlot();
-    mgr.updateAvatar(id, { pos: slot.pos, yawDeg: slot.yawDeg, scale: 1.0 });
+    if (typeof mgr.resetAvatarPlacement === 'function') {
+      mgr.resetAvatarPlacement(id);
+    } else {
+      const slot = mgr.computeNextAvatarSlot();
+      mgr.updateAvatar(id, { pos: slot.pos, yawDeg: slot.yawDeg, scale: 1.0 });
+    }
     if (typeof onSyncNative === 'function') onSyncNative();
   });
 

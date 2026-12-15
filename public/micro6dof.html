@@ -130,14 +130,27 @@
     </div>
   </nav>
 
-  <!-- Active Mono Drag-Placement Pill Banner (only shown while dragging/placing) -->
+  <!-- Unified Mono Drag-Placement Pill Banner (shared by Spatial Video & all added Digital Humans!) -->
   <div id="drag-place-banner" class="drag-place-banner frosted-pill hud-chrome mono-chrome" hidden>
-    <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位缩放 · 自动记忆</span>
-    <button id="btn-drag-place-near" class="pill-btn nudge-btn" type="button" data-place-nudge="z+" title="沿当前视线方向微调/长按无级拉近">拉近</button>
-    <button id="btn-drag-place-far" class="pill-btn nudge-btn" type="button" data-place-nudge="z-" title="沿当前视线方向微调/长按无级推远">推远</button>
-    <button id="btn-drag-place-here" class="pill-btn" type="button" title="一键把空间窗口移到当前 6DoF 视线正前方">◎ 移到眼前</button>
-    <button id="btn-drag-place-reset" class="pill-btn" type="button">↺ 竖立</button>
-    <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
+    <div class="drag-place-top-row">
+      <div id="drag-place-target-row" class="drag-place-target-row" hidden aria-label="切换摆位对象"></div>
+      <span id="drag-place-label">✋ 拖拽摆放中 · 单指转角 / 双指移位缩放 · 自动记忆</span>
+      <button id="btn-drag-place-done" class="pill-btn cta-vr-btn" type="button">完成</button>
+    </div>
+    <div id="drag-place-controls-row" class="drag-place-controls-row">
+      <button id="btn-drag-place-left" class="pill-btn nudge-btn" type="button" data-place-nudge="x-" title="按当前视角微调/长按向左移动">← 左移</button>
+      <button id="btn-drag-place-right" class="pill-btn nudge-btn" type="button" data-place-nudge="x+" title="按当前视角微调/长按向右移动">→ 右移</button>
+      <button id="btn-drag-place-up" class="pill-btn nudge-btn" type="button" data-place-nudge="y+" title="微调/长按向上抬高">↑ 上移</button>
+      <button id="btn-drag-place-down" class="pill-btn nudge-btn" type="button" data-place-nudge="y-" title="微调/长按向下降低">↓ 下移</button>
+      <button id="btn-drag-place-near" class="pill-btn nudge-btn" type="button" data-place-nudge="z+" title="沿当前视线方向微调/长按无级拉近">拉近</button>
+      <button id="btn-drag-place-far" class="pill-btn nudge-btn" type="button" data-place-nudge="z-" title="沿当前视线方向微调/长按无级推远">推远</button>
+      <button id="btn-drag-place-yaw-left" class="pill-btn nudge-btn" type="button" data-place-nudge="yaw+" title="微调/长按向左旋转">⟲ 左转</button>
+      <button id="btn-drag-place-yaw-right" class="pill-btn nudge-btn" type="button" data-place-nudge="yaw-" title="微调/长按向右旋转">⟳ 右转</button>
+      <button id="btn-drag-place-scale-down" class="pill-btn nudge-btn" type="button" data-place-nudge="scale-" hidden title="微调/长按缩小数字人比例">－ 缩小</button>
+      <button id="btn-drag-place-scale-up" class="pill-btn nudge-btn" type="button" data-place-nudge="scale+" hidden title="微调/长按放大数字人比例">＋ 放大</button>
+      <button id="btn-drag-place-here" class="pill-btn" type="button" title="一键把当前选中对象移到 6DoF 视线正前方">◎ 移到眼前</button>
+      <button id="btn-drag-place-reset" class="pill-btn" type="button">↺ 竖立</button>
+    </div>
   </div>
 
   <!-- Hidden legacy placeholder (visual-only comfort envelope; zero floating text prompts over video) -->
@@ -422,7 +435,8 @@
     </div>
 
     <div class="vts-section">
-      <div class="vts-title">摆放视角（视频 + 3DGS 同步 · 记忆到当前体位）</div>
+      <div class="vts-title">统一摆放视角（空间视频 + 数字人共用 · 按房间与体位记忆）</div>
+      <div id="placement-target-row" class="preset-chip-row placement-target-row" hidden aria-label="选择要摆位的对象"></div>
       <div class="preset-chip-row">
         <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="upright">竖立 0°</button>
         <button class="pill-btn placement-preset-btn" type="button" data-placement-preset="tilted">斜放 -35°</button>
@@ -434,10 +448,14 @@
         <span>前后远近 Z <em id="place-z-val">0.00 m</em></span>
         <input id="place-z" type="range" min="-6.00" max="6.00" step="0.02" value="0" />
       </label>
+      <label id="place-scale-row" class="calib-row place-z-prominent" hidden>
+        <span>比例 Scale <em id="place-scale-val">1.00×</em></span>
+        <input id="place-scale" type="range" min="0.45" max="1.85" step="0.02" value="1.00" />
+      </label>
       <details class="exp-details">
         <summary class="exp-details-summary">精细角度与位置微调</summary>
         <div class="exp-details-body">
-          <label class="calib-row">
+          <label id="place-pitch-row" class="calib-row">
             <span>俯仰角 Pitch（-90°贴地 / +90°顶置） <em id="place-pitch-val">0°</em></span>
             <input id="place-pitch" type="range" min="-95" max="95" step="1" value="0" />
           </label>
@@ -445,7 +463,7 @@
             <span>水平偏转 Yaw <em id="place-yaw-val">0°</em></span>
             <input id="place-yaw" type="range" min="-180" max="180" step="1" value="0" />
           </label>
-          <label class="calib-row">
+          <label id="place-roll-row" class="calib-row">
             <span>横滚角 Roll <em id="place-roll-val">0°</em></span>
             <input id="place-roll" type="range" min="-180" max="180" step="1" value="0" />
           </label>
@@ -595,6 +613,7 @@
       <div class="vts-title-row">
         <span class="vts-title">选中控制：<strong id="avatar-inspector-title"></strong></span>
         <div class="preset-chip-row">
+          <button id="btn-avatar-open-drag-place" class="pill-btn cta-immersive-btn" type="button" title="使用与空间视频相同的统一摆位界面自由调整位置、高度、朝向与比例">✋ 统一摆位</button>
           <button id="btn-avatar-place-here" class="pill-btn" type="button">◎ 放眼前</button>
           <button id="btn-avatar-reset-pos" class="pill-btn" type="button">↺ 重置</button>
         </div>
@@ -606,6 +625,10 @@
           <input id="avatar-pos-x" type="range" min="-2.60" max="2.60" step="0.02" value="-0.92" />
         </label>
         <label class="calib-row">
+          <span>上下 Y <em id="avatar-pos-y-val">-1.80 m</em></span>
+          <input id="avatar-pos-y" type="range" min="-2.20" max="1.60" step="0.02" value="-1.80" />
+        </label>
+        <label class="calib-row">
           <span>前后 Z <em id="avatar-pos-z-val">-1.78 m</em></span>
           <input id="avatar-pos-z" type="range" min="-3.40" max="2.00" step="0.02" value="-1.78" />
         </label>
@@ -615,7 +638,7 @@
         </label>
         <label class="calib-row">
           <span>比例 Scale <em id="avatar-scale-val">1.00×</em></span>
-          <input id="avatar-scale" type="range" min="0.50" max="1.60" step="0.02" value="1.00" />
+          <input id="avatar-scale" type="range" min="0.45" max="1.85" step="0.02" value="1.00" />
         </label>
       </div>
       <div class="calib-row">

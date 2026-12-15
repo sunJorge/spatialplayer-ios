@@ -63,11 +63,11 @@ export const AVATAR_EXPRESSION_PRESETS = Object.freeze({
 
 export const DEFAULT_AVATARS_MANIFEST = Object.freeze({
   schema: 'spatial_avatars_manifest/1',
-  rev: '20261214-v2350',
+  rev: '20261215-v2354',
   avatars: [
     {
       id: 'lan_static',
-      version: '20261214-v2350',
+      version: '20261215-v2354',
       label: '兰 · 静态数字人',
       description: '本地 Blender 静态数字人 (Lan_Full，高精面部 PBR 优化，兼容 Web + iOS Metal)',
       kind: 'static',
@@ -257,10 +257,25 @@ export class SpatialAvatarManager {
 
     // REQUIREMENT: Enter VR mode -> display added digital humans by default!
     this._showAvatarsInVr = true;
+    this._roomId = 'alpine_terrace';
     this._roomFloorY = -1.8;
-    this._roomBounds = { minX: -2.4, maxX: 2.4, minZ: -3.2, maxZ: 2.2 };
+    this._roomCeilY = 1.6;
+    this._roomBounds = { minX: -2.4, maxX: 2.4, minY: -2.2, maxY: 1.4, minZ: -3.2, maxZ: 2.2 };
     this._roomShellOffset = new THREE.Vector3(0, 0, 0);
     this._envDim = 1.0;
+    this._roomMeanLuma = 0.30;
+    this._portraitKeyGain = 1.0;
+    this._keyDirUnit = new THREE.Vector3(0.28, 0.60, 0.75).normalize();
+    this._camFwdScratch = new THREE.Vector3(0, 0, -1);
+
+    // Shared linear->sRGB/scRGB + Filmic Portrait EDR uniforms (fixes renderer.outputColorSpace=LinearSRGBColorSpace
+    // double-darkening gamma bug AND unlocks true WebGPU EDR >1.0 highlight expansion matching iOS Metal 1:1!)
+    this._hdrUniforms = {
+      uAvatarHdrPeak: { value: 1.0 },
+      uAvatarScRgbOut: { value: 0.0 },
+      uAvatarExpAdapt: { value: 1.0 },
+      uAvatarWbTint: { value: new THREE.Vector3(1, 1, 1) },
+    };
 
     this._loader = null;
     this._cloneSkinnedObject = null;
@@ -303,22 +318,26 @@ export class SpatialAvatarManager {
     });
     this._lastSpeechSyncMs = 0;
 
-    // Set up studio-balanced portrait PBR lighting inside avatarScene so faces & outfits are
-    // warmly and naturally lit (never dark backlit silhouettes even when standing in front of bright windows!)
+    // Set up studio-balanced portrait PBR lighting inside avatarScene (exact parity with iOS Metal):
+    // warm front-3/4 portrait key + opposite soft fill + subtle back rim so faces & clothes are
+    // warmly and naturally lit (zero dark backlit silhouettes, zero green tree tint!).
     if (this._avatarScene) {
       this._avatarRootGroup = new THREE.Group();
       this._avatarRootGroup.name = 'SpatialAvatarsRoot';
       this._avatarScene.add(this._avatarRootGroup);
 
-      this._ambientLight = new THREE.AmbientLight(0xfff9f4, 0.85);
-      this._hemiLight = new THREE.HemisphereLight(0xfbfcff, 0x9c8e82, 1.35);
+      this._ambientLight = new THREE.AmbientLight(0xfffaf6, 0.92);
+      this._hemiLight = new THREE.HemisphereLight(0xfcfdff, 0xa89b90, 1.05);
       // Warm front-3/4 portrait key light (viewer side +Z) so facial details & clothing shine clearly
-      this._keyLight = new THREE.DirectionalLight(0xfff6ec, 1.65);
-      this._keyLight.position.set(1.6, 2.8, 3.2);
-      // Soft side/window rim light matching room exterior direction
-      this._fillLight = new THREE.DirectionalLight(0xdcebff, 0.95);
-      this._fillLight.position.set(-1.8, 2.0, -2.4);
-      this._avatarScene.add(this._ambientLight, this._hemiLight, this._keyLight, this._fillLight);
+      this._keyLight = new THREE.DirectionalLight(0xfffaf4, 2.10);
+      this._keyLight.position.set(1.6, 2.6, 3.2);
+      // Soft opposite front fill light (eliminates pitch-black nose/cheek/under-chin shadows!)
+      this._fillLight = new THREE.DirectionalLight(0xf2f7ff, 1.05);
+      this._fillLight.position.set(-2.0, 1.4, 2.8);
+      // Subtle back/top separation rim light so hair & shoulders pop cleanly from any room
+      this._rimLight = new THREE.DirectionalLight(0xfff4e8, 0.65);
+      this._rimLight.position.set(-1.2, 2.4, -3.0);
+      this._avatarScene.add(this._ambientLight, this._hemiLight, this._keyLight, this._fillLight, this._rimLight);
     } else {
       this._avatarRootGroup = null;
     }
@@ -447,50 +466,246 @@ export class SpatialAvatarManager {
     return next;
   }
 
-  setRoomContext({ floorY = -1.8, bounds = null, keyDir = null, keyRgb = null, envDim = 1.0 } = {}) {
+  getRoomBounds() {
+    return {
+      ...this._roomBounds,
+      floorY: this._roomFloorY,
+      ceilY: this._roomCeilY,
+      roomId: this._roomId,
+    };
+  }
+
+  setHdrLightingHarmony({
+    hdrActive = false,
+    edrPeak = 1.0,
+    videoTint = null,
+    videoLuma = 0.30,
+    userBright = 0.0,
+    scRgbOutput = false,
+  } = {}) {
+    const isHdr = Boolean(hdrActive);
+    const rawPeak = Number(edrPeak) || 1.0;
+    // Hero Digital Humans receive full subject-grade XDR headroom (up to 2.85x, exact 1:1 parity with iOS Metal!)
+    const avatarHdrPeak = (isHdr && rawPeak > 1.02)
+      ? clampVal(1.0 + (rawPeak - 1.0) * 0.82, 1.0, 2.85)
+      : 1.0;
+    const vLuma = clampVal(Number(videoLuma) || 0.30, 0.04, 1.0);
+    const uBright = clampVal(Number(userBright) || 0.0, -0.35, 0.35);
+    const smoothT = clampVal((vLuma - 0.08) / 0.37, 0.0, 1.0);
+    const sStep = smoothT * smoothT * (3.0 - 2.0 * smoothT);
+    const expAdapt = isHdr
+      ? ((0.92 + (1.08 - 0.92) * sStep) * Math.pow(2.0, uBright * 0.35))
+      : 1.0;
+    const wbMix = isHdr ? 0.22 : 0.08;
+    const tr = clampVal(Number(videoTint?.x ?? videoTint?.[0] ?? 1.0) || 1.0, 0.84, 1.18);
+    const tg = clampVal(Number(videoTint?.y ?? videoTint?.[1] ?? 1.0) || 1.0, 0.84, 1.18);
+    const tb = clampVal(Number(videoTint?.z ?? videoTint?.[2] ?? 1.0) || 1.0, 0.84, 1.18);
+
+    this._hdrUniforms.uAvatarHdrPeak.value = avatarHdrPeak;
+    this._hdrUniforms.uAvatarScRgbOut.value = scRgbOutput ? 1.0 : 0.0;
+    this._hdrUniforms.uAvatarExpAdapt.value = expAdapt;
+    this._hdrUniforms.uAvatarWbTint.value.set(
+      1.0 + (tr - 1.0) * wbMix,
+      1.0 + (tg - 1.0) * wbMix,
+      1.0 + (tb - 1.0) * wbMix
+    );
+  }
+
+  getHdrUniformsSnapshot() {
+    return {
+      hdrPeak: this._hdrUniforms.uAvatarHdrPeak.value,
+      scRgbOut: this._hdrUniforms.uAvatarScRgbOut.value,
+      expAdapt: this._hdrUniforms.uAvatarExpAdapt.value,
+      wbTint: [
+        this._hdrUniforms.uAvatarWbTint.value.x,
+        this._hdrUniforms.uAvatarWbTint.value.y,
+        this._hdrUniforms.uAvatarWbTint.value.z,
+      ],
+      portraitKeyGain: this._portraitKeyGain,
+    };
+  }
+
+  _patchAvatarMaterial(mat) {
+    if (!mat) return;
+    // Never sample raw unblurred room ERP as mirror envMap on human skin/clothes!
+    mat.envMap = null;
+    if ('envMapIntensity' in mat) mat.envMapIntensity = 0.0;
+    if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+    // Enforce soft dielectric roughness floor on skin & cloth so specular highlights look natural
+    if (typeof mat.metalness === 'number' && mat.metalness < 0.15) {
+      if (mat.roughnessMap) {
+        if (typeof mat.roughness === 'number') mat.roughness = Math.max(0.24, mat.roughness);
+      } else if (typeof mat.roughness === 'number') {
+        mat.roughness = Math.max(0.32, mat.roughness);
+      }
+    }
+    if (mat.userData?.__portraitEdrPatched) {
+      mat.needsUpdate = true;
+      return;
+    }
+    mat.userData = { ...(mat.userData || {}), __portraitEdrPatched: true };
+    const hdrU = this._hdrUniforms;
+    mat.customProgramCacheKey = () => 'spatial-avatar-portrait-edr-v1';
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uAvatarHdrPeak = hdrU.uAvatarHdrPeak;
+      shader.uniforms.uAvatarScRgbOut = hdrU.uAvatarScRgbOut;
+      shader.uniforms.uAvatarExpAdapt = hdrU.uAvatarExpAdapt;
+      shader.uniforms.uAvatarWbTint = hdrU.uAvatarWbTint;
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          'void main() {',
+          `uniform float uAvatarHdrPeak;
+uniform float uAvatarScRgbOut;
+uniform float uAvatarExpAdapt;
+uniform vec3 uAvatarWbTint;
+void main() {`
+        )
+        .replace(
+          '#include <colorspace_fragment>',
+          `{
+  vec3 avLin = max(gl_FragColor.rgb, vec3(0.0)) * uAvatarExpAdapt * uAvatarWbTint;
+  if (uAvatarHdrPeak > 1.02 && uAvatarScRgbOut > 0.5) {
+    float avatarPeak = uAvatarHdrPeak;
+    float yAv = dot(avLin, vec3(0.2126, 0.7152, 0.0722));
+    float edrSpan = min(avatarPeak - 1.0, 1.85);
+    float midLift = 1.0 + edrSpan * 0.24 * smoothstep(0.08, 0.52, yAv);
+    float hiT = smoothstep(0.28, 0.88, yAv);
+    float hiBoost = 1.0 + edrSpan * hiT * hiT * 1.10;
+    avLin *= midLift * hiBoost;
+    float yOut = dot(avLin, vec3(0.2126, 0.7152, 0.0722));
+    float knee = avatarPeak * 0.84;
+    if (yOut > knee) {
+      float head = max(avatarPeak - knee, 0.05);
+      float ySoft = knee + head * ((yOut - knee) / ((yOut - knee) + head));
+      avLin *= (ySoft / max(yOut, 1e-6));
+    }
+  } else {
+    float yAv = dot(avLin, vec3(0.2126, 0.7152, 0.0722));
+    if (yAv > 0.82) {
+      float head = 0.18;
+      float ySoft = 0.82 + head * ((yAv - 0.82) / ((yAv - 0.82) + head));
+      avLin *= (ySoft / max(yAv, 1e-6));
+    }
+    avLin = clamp(avLin, 0.0, 1.0);
+  }
+  vec3 aEnc = (uAvatarScRgbOut > 0.5) ? max(avLin, vec3(0.0)) : clamp(avLin, 0.0, 1.0);
+  vec3 loEnc = aEnc * 12.92;
+  vec3 hiEnc = 1.055 * pow(max(aEnc, vec3(1e-6)), vec3(1.0 / 2.4)) - 0.055;
+  gl_FragColor.rgb = mix(loEnc, hiEnc, step(vec3(0.0031308), aEnc));
+}`
+        );
+    };
+    mat.needsUpdate = true;
+  }
+
+  setRoomContext({ envId = null, floorY = -1.8, ceilY = null, bounds = null, keyDir = null, keyRgb = null, meanLumaLin = null, envDim = 1.0 } = {}) {
+    const nextRoomId = envId ? String(envId).trim() : this._roomId;
+    const roomChanged = Boolean(nextRoomId && nextRoomId !== this._roomId);
+    this._roomId = nextRoomId || this._roomId;
     const nextFloor = Number.isFinite(Number(floorY)) ? Number(floorY) : -1.8;
+    const nextCeil = Number.isFinite(Number(ceilY))
+      ? Number(ceilY)
+      : (Number.isFinite(Number(bounds?.ceilY)) ? Number(bounds.ceilY) : Math.max(nextFloor + 2.8, 1.6));
     const floorChanged = Math.abs(nextFloor - this._roomFloorY) > 1e-4;
     this._roomFloorY = nextFloor;
+    this._roomCeilY = nextCeil;
+
     const prevBounds = this._roomBounds;
     let boundsChanged = false;
+    const margin = 0.28;
+    const minY = +(nextFloor - 0.40).toFixed(3);
+    const maxY = +Math.max(nextFloor + 2.6, nextCeil - 0.20).toFixed(3);
     if (bounds && typeof bounds === 'object') {
-      const margin = 0.28;
       const nextBounds = {
         minX: Number.isFinite(bounds.minX) ? bounds.minX + margin : -2.4,
         maxX: Number.isFinite(bounds.maxX) ? bounds.maxX - margin : 2.4,
+        minY,
+        maxY,
         minZ: Number.isFinite(bounds.minZ) ? bounds.minZ + margin : -3.2,
         maxZ: Number.isFinite(bounds.maxZ) ? bounds.maxZ - margin : 2.2,
       };
       boundsChanged = Math.abs(nextBounds.minX - prevBounds.minX) > 1e-4
         || Math.abs(nextBounds.maxX - prevBounds.maxX) > 1e-4
+        || Math.abs(nextBounds.minY - prevBounds.minY) > 1e-4
+        || Math.abs(nextBounds.maxY - prevBounds.maxY) > 1e-4
         || Math.abs(nextBounds.minZ - prevBounds.minZ) > 1e-4
         || Math.abs(nextBounds.maxZ - prevBounds.maxZ) > 1e-4;
       this._roomBounds = nextBounds;
+    } else if (floorChanged) {
+      this._roomBounds = { ...this._roomBounds, minY, maxY };
+      boundsChanged = true;
     }
-    this._envDim = clampVal(Number(envDim) || 1.0, 0.25, 1.2);
-    // Keep front-facing portrait key light in front of viewer (+Z) so avatars standing in front of
-    // sunlit windows receive natural interior bounce illumination instead of backlit darkness!
-    if (this._fillLight && Array.isArray(keyDir) && keyDir.length >= 3) {
-      this._fillLight.position.set(keyDir[0] * 3.5, Math.max(1.6, keyDir[1] * 3.5), keyDir[2] * 3.5);
-    }
-    if (this._keyLight && Array.isArray(keyRgb) && keyRgb.length >= 3) {
-      this._keyLight.color.setRGB(clampVal(keyRgb[0], 0.78, 1.12), clampVal(keyRgb[1], 0.78, 1.12), clampVal(keyRgb[2], 0.78, 1.12));
-    }
-    if (this._ambientLight) this._ambientLight.intensity = 0.85 * this._envDim;
-    if (this._hemiLight) this._hemiLight.intensity = 1.35 * this._envDim;
-    if (this._keyLight) this._keyLight.intensity = 1.65 * this._envDim;
-    if (this._fillLight) this._fillLight.intensity = 0.95 * this._envDim;
 
-    if (floorChanged || boundsChanged) {
+    // Never dim hero Digital Humans with theater background envDim (keeps portraits radiant like Spatial Video!)
+    this._envDim = 1.0;
+    if (Number.isFinite(Number(meanLumaLin)) && Number(meanLumaLin) > 0) {
+      this._roomMeanLuma = Number(meanLumaLin);
+    }
+    // Portrait perceptual room-luminance adaptation (1:1 parity with iOS Metal: floor 0.76 prevents black faces in dark rooms!)
+    const keyGain = clampVal(Math.sqrt(Math.max(this._roomMeanLuma, 0.04) / 0.28), 0.76, 1.15);
+    this._portraitKeyGain = keyGain;
+
+    // Desaturate room keyRgb 72% toward warm studio white [0.92..1.08] so bright green outdoor trees
+    // in cl_rain_reading_room NEVER tint skin or white clothes green!
+    let kR = 1.0; let kG = 0.985; let kB = 0.965;
+    if (Array.isArray(keyRgb) && keyRgb.length >= 3) {
+      const r0 = Number(keyRgb[0]) || 1.0;
+      const g0 = Number(keyRgb[1]) || 1.0;
+      const b0 = Number(keyRgb[2]) || 1.0;
+      const mean = Math.max(0.35, (r0 + g0 + b0) / 3.0);
+      kR = clampVal(1.0 * 0.72 + (r0 / mean) * 0.28, 0.92, 1.08);
+      kG = clampVal(0.985 * 0.72 + (g0 / mean) * 0.28, 0.92, 1.08);
+      kB = clampVal(0.965 * 0.72 + (b0 / mean) * 0.28, 0.92, 1.08);
+    }
+    if (this._keyLight) {
+      this._keyLight.color.setRGB(kR, kG, kB);
+      if (Array.isArray(keyDir) && keyDir.length >= 3) {
+        const kx = (Number(keyDir[0]) || 0.2) * 0.45 + 0.26;
+        const ky = clampVal((Number(keyDir[1]) || 0.6) * 0.55 + 0.34, 0.42, 0.78);
+        const kz = Math.max(0.58, Math.abs(Number(keyDir[2]) || 0.7) * 0.62 + 0.36);
+        this._keyDirUnit.set(kx, ky, kz).normalize();
+        this._keyLight.position.set(kx * 3.5, ky * 3.5, kz * 3.5);
+        if (this._fillLight) this._fillLight.position.set(-kx * 3.0, 1.4, 2.8);
+        if (this._rimLight) this._rimLight.position.set(-kx * 1.8, 2.4, -3.0);
+      }
+      this._keyLight.intensity = 2.10 * keyGain * this._envDim;
+    }
+    if (this._ambientLight) this._ambientLight.intensity = 0.92 * keyGain * this._envDim;
+    if (this._hemiLight) this._hemiLight.intensity = 1.05 * keyGain * this._envDim;
+    if (this._fillLight) this._fillLight.intensity = 1.05 * keyGain * this._envDim;
+    if (this._rimLight) this._rimLight.intensity = 0.65 * keyGain * this._envDim;
+
+    if (roomChanged || floorChanged || boundsChanged) {
       let anyMoved = false;
       for (const inst of this._instances) {
-        const nx = clampVal(inst.pos[0], this._roomBounds.minX, this._roomBounds.maxX);
-        const ny = this._roomFloorY;
-        const nz = clampVal(inst.pos[2], this._roomBounds.minZ, this._roomBounds.maxZ);
-        if (Math.abs(nx - inst.pos[0]) > 1e-4 || Math.abs(ny - inst.pos[1]) > 1e-4 || Math.abs(nz - inst.pos[2]) > 1e-4) {
+        const saved = roomChanged && inst.roomPlacements && inst.roomPlacements[this._roomId];
+        let nx; let ny; let nz; let nYaw = inst.yawDeg; let nScale = inst.scale;
+        if (saved && Array.isArray(saved.pos) && saved.pos.length >= 3) {
+          nx = clampVal(Number(saved.pos[0]) || 0, this._roomBounds.minX, this._roomBounds.maxX);
+          ny = clampVal(Number.isFinite(Number(saved.pos[1])) ? Number(saved.pos[1]) : this._roomFloorY, this._roomBounds.minY, this._roomBounds.maxY);
+          nz = clampVal(Number(saved.pos[2]) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ);
+          if (Number.isFinite(Number(saved.yawDeg))) nYaw = Number(saved.yawDeg);
+          if (Number.isFinite(Number(saved.scale))) nScale = clampVal(Number(saved.scale), 0.45, 1.85);
+        } else {
+          nx = clampVal(inst.pos[0], this._roomBounds.minX, this._roomBounds.maxX);
+          // On switching to an unvisited room, ground feet cleanly on the new room's floorY (never leak a lifted Y from another room!)
+          const yOff = (!roomChanged && Number.isFinite(Number(inst.yOffsetFromFloor))) ? Number(inst.yOffsetFromFloor) : 0;
+          ny = clampVal(this._roomFloorY + yOff, this._roomBounds.minY, this._roomBounds.maxY);
+          nz = clampVal(inst.pos[2], this._roomBounds.minZ, this._roomBounds.maxZ);
+        }
+        if (
+          Math.abs(nx - inst.pos[0]) > 1e-4
+          || Math.abs(ny - inst.pos[1]) > 1e-4
+          || Math.abs(nz - inst.pos[2]) > 1e-4
+          || Math.abs(nYaw - inst.yawDeg) > 1e-3
+          || Math.abs(nScale - inst.scale) > 1e-3
+        ) {
           inst.pos[0] = +nx.toFixed(3);
           inst.pos[1] = +ny.toFixed(3);
           inst.pos[2] = +nz.toFixed(3);
+          inst.yawDeg = +nYaw.toFixed(1);
+          inst.scale = +nScale.toFixed(2);
+          inst.yOffsetFromFloor = +(inst.pos[1] - this._roomFloorY).toFixed(3);
           this._syncInstanceTransform(inst);
           anyMoved = true;
         }
@@ -665,26 +880,47 @@ export class SpatialAvatarManager {
       throw new Error(`未找到数字人资产: ${avatarId}`);
     }
     const slot = this.computeNextAvatarSlot();
-    const pos = Array.isArray(opts.pos) && opts.pos.length >= 3
+    const savedRoom = (opts.roomPlacements && typeof opts.roomPlacements === 'object')
+      ? opts.roomPlacements[this._roomId]
+      : null;
+    const rawPos = (savedRoom && Array.isArray(savedRoom.pos) && savedRoom.pos.length >= 3)
+      ? savedRoom.pos
+      : (Array.isArray(opts.pos) && opts.pos.length >= 3 ? opts.pos : null);
+    const pos = rawPos
       ? [
-          clampVal(Number(opts.pos[0]) || 0, this._roomBounds.minX, this._roomBounds.maxX),
-          this._roomFloorY,
-          clampVal(Number(opts.pos[2]) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ),
+          +clampVal(Number(rawPos[0]) || 0, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3),
+          +clampVal(Number.isFinite(Number(rawPos[1])) ? Number(rawPos[1]) : this._roomFloorY, this._roomBounds.minY, this._roomBounds.maxY).toFixed(3),
+          +clampVal(Number(rawPos[2]) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3),
         ]
       : slot.pos;
-    const yawDeg = Number.isFinite(Number(opts.yawDeg)) ? Number(opts.yawDeg) : slot.yawDeg;
-    const scale = clampVal(Number(opts.scale) || 1.0, 0.45, 1.85);
+    const yawDeg = Number.isFinite(Number(savedRoom?.yawDeg))
+      ? Number(savedRoom.yawDeg)
+      : (Number.isFinite(Number(opts.yawDeg)) ? Number(opts.yawDeg) : slot.yawDeg);
+    const scale = clampVal(Number(savedRoom?.scale ?? opts.scale) || 1.0, 0.45, 1.85);
     const instanceId = opts.instanceId ? String(opts.instanceId) : `av_${this._nextSeq++}`;
     const sameCount = this._instances.filter((x) => x.avatarId === entry.id).length + 1;
     const label = opts.label || (sameCount > 1 ? `${entry.label} #${sameCount}` : entry.label);
+    const roomPlacements = (opts.roomPlacements && typeof opts.roomPlacements === 'object')
+      ? JSON.parse(JSON.stringify(opts.roomPlacements))
+      : {};
+    // Seed initial room placement so moving this avatar in another room and returning never leaks coordinates back!
+    if (this._roomId && !roomPlacements[this._roomId]) {
+      roomPlacements[this._roomId] = {
+        pos: [...pos],
+        yawDeg,
+        scale,
+      };
+    }
 
     const inst = {
       instanceId,
       avatarId: entry.id,
       label,
       pos: [...pos],
+      yOffsetFromFloor: +(pos[1] - this._roomFloorY).toFixed(3),
       yawDeg,
       scale,
+      roomPlacements,
       visible: opts.visible !== false,
       animation: String(opts.animation || entry.defaultAnimation || (entry.rigged ? 'idle' : 'static')),
       expression: String(opts.expression || entry.defaultExpression || 'neutral'),
@@ -741,8 +977,7 @@ export class SpatialAvatarManager {
           const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
           for (const mat of mats) {
             if (!mat) continue;
-            if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
-            mat.needsUpdate = true;
+            this._patchAvatarMaterial(mat);
           }
         }
       });
@@ -797,10 +1032,16 @@ export class SpatialAvatarManager {
       inst.rootGroup.visible = Boolean(inst.visible);
     }
     if (inst.shadowMesh) {
-      inst.shadowMesh.position.set(inst.pos[0], inst.pos[1] + 0.008, inst.pos[2]);
-      const rad = 0.72 * inst.scale;
+      // Keep contact shadow anchored on the room floor & fade smoothly as avatar rises above floorY
+      const liftH = Math.max(0, inst.pos[1] - this._roomFloorY);
+      inst.shadowMesh.position.set(inst.pos[0], this._roomFloorY + 0.008, inst.pos[2]);
+      const rad = 0.72 * inst.scale * (1.0 + Math.min(0.45, liftH * 0.25));
       inst.shadowMesh.scale.set(rad, 1, rad);
-      inst.shadowMesh.visible = Boolean(inst.visible);
+      const shadowAlpha = 0.42 * Math.exp(-liftH * 1.4);
+      if (inst.shadowMesh.material?.uniforms?.uAlpha) {
+        inst.shadowMesh.material.uniforms.uAlpha.value = shadowAlpha;
+      }
+      inst.shadowMesh.visible = Boolean(inst.visible) && shadowAlpha > 0.015;
     }
   }
 
@@ -832,24 +1073,53 @@ export class SpatialAvatarManager {
     inst.activeActionName = key;
   }
 
-  updateAvatar(instanceId, patch = {}) {
+  updateAvatar(instanceId, patch = {}, { persist = true } = {}) {
     const inst = this._instances.find((x) => x.instanceId === String(instanceId || ''));
     if (!inst) return null;
+    let transformTouched = false;
     if (Array.isArray(patch.pos) && patch.pos.length >= 3) {
       inst.pos[0] = +clampVal(Number(patch.pos[0]) || 0, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3);
-      inst.pos[1] = +this._roomFloorY.toFixed(3);
+      const rawY = Number(patch.pos[1]);
+      inst.pos[1] = +clampVal(Number.isFinite(rawY) ? rawY : this._roomFloorY, this._roomBounds.minY, this._roomBounds.maxY).toFixed(3);
       inst.pos[2] = +clampVal(Number(patch.pos[2]) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3);
+      transformTouched = true;
     }
-    if (patch.x !== undefined) inst.pos[0] = +clampVal(Number(patch.x) || 0, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3);
-    if (patch.z !== undefined) inst.pos[2] = +clampVal(Number(patch.z) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3);
+    if (patch.x !== undefined) {
+      inst.pos[0] = +clampVal(Number(patch.x) || 0, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3);
+      transformTouched = true;
+    }
+    if (patch.y !== undefined) {
+      const rawY = Number(patch.y);
+      inst.pos[1] = +clampVal(Number.isFinite(rawY) ? rawY : this._roomFloorY, this._roomBounds.minY, this._roomBounds.maxY).toFixed(3);
+      transformTouched = true;
+    }
+    if (patch.z !== undefined) {
+      inst.pos[2] = +clampVal(Number(patch.z) || -1.78, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3);
+      transformTouched = true;
+    }
     if (patch.yawDeg !== undefined) {
       let y = Number(patch.yawDeg) || 0;
       while (y > 180) y -= 360;
       while (y < -180) y += 360;
       inst.yawDeg = +y.toFixed(1);
+      transformTouched = true;
     }
     if (patch.scale !== undefined) {
       inst.scale = +clampVal(Number(patch.scale) || 1.0, 0.45, 1.85).toFixed(2);
+      transformTouched = true;
+    }
+    if (transformTouched) {
+      inst.yOffsetFromFloor = +(inst.pos[1] - this._roomFloorY).toFixed(3);
+      if (!inst.roomPlacements || typeof inst.roomPlacements !== 'object') {
+        inst.roomPlacements = {};
+      }
+      if (this._roomId) {
+        inst.roomPlacements[this._roomId] = {
+          pos: [...inst.pos],
+          yawDeg: inst.yawDeg,
+          scale: inst.scale,
+        };
+      }
     }
     if (patch.visible !== undefined) {
       inst.visible = Boolean(patch.visible);
@@ -863,9 +1133,35 @@ export class SpatialAvatarManager {
       inst.expression = String(patch.expression || 'neutral');
     }
     this._syncInstanceTransform(inst);
-    this._persistState();
+    if (persist) {
+      this._persistState();
+    }
     this._emitChange();
     return this._serializeInstance(inst);
+  }
+
+  flushPersist() {
+    this._persistState();
+  }
+
+  resetAvatarPlacement(instanceId) {
+    const idx = this._instances.findIndex((x) => x.instanceId === String(instanceId || ''));
+    if (idx < 0) return null;
+    const inst = this._instances[idx];
+    const base = DEFAULT_AVATAR_SLOTS[idx % DEFAULT_AVATAR_SLOTS.length];
+    const slotPos = [
+      +clampVal(base.x, this._roomBounds.minX, this._roomBounds.maxX).toFixed(3),
+      +this._roomFloorY.toFixed(3),
+      +clampVal(base.z, this._roomBounds.minZ, this._roomBounds.maxZ).toFixed(3),
+    ];
+    if (inst.roomPlacements && this._roomId) {
+      delete inst.roomPlacements[this._roomId];
+    }
+    return this.updateAvatar(inst.instanceId, {
+      pos: slotPos,
+      yawDeg: base.yawDeg,
+      scale: 1.0,
+    });
   }
 
   selectAvatar(instanceId) {
@@ -931,10 +1227,43 @@ export class SpatialAvatarManager {
     return this._instances.some((inst) => inst.visible);
   }
 
+  syncViewerFillLight(camera) {
+    if (!camera || !this._fillLight) return;
+    // Viewer-hemisphere soft studio fill & rim (exact 1:1 parity with iOS Metal L_fill / L_rim):
+    // guarantees avatars placed anywhere in 360 deg (including 180 deg behind room center) stay warmly lit!
+    const fwd = this._camFwdScratch.set(0, 0, -1).applyQuaternion(camera.quaternion);
+    const vx = -fwd.x;
+    const vy = -fwd.y;
+    const vz = -fwd.z;
+    const hLen = Math.hypot(vx, vz);
+    const rx = hLen > 1e-4 ? (vz / hLen) : 1.0;
+    const rz = hLen > 1e-4 ? (-vx / hLen) : 0.0;
+    const fx = -rx * 0.34 + vx * 0.88;
+    const fy = 0.32 + clampVal(vy * 0.25, -0.15, 0.25);
+    const fz = -rz * 0.34 + vz * 0.88;
+    const fLen = Math.hypot(fx, fy, fz) || 1.0;
+    this._fillLight.position.set((fx / fLen) * 3.5, (fy / fLen) * 3.5, (fz / fLen) * 3.5);
+    const keyDotV = this._keyDirUnit.x * vx + this._keyDirUnit.y * vy + this._keyDirUnit.z * vz;
+    const tBack = clampVal((0.15 - keyDotV) / 0.70, 0.0, 1.0);
+    const sBack = tBack * tBack * (3.0 - 2.0 * tBack);
+    const backlitBoost = 1.0 + sBack * 0.72;
+    this._fillLight.intensity = 1.05 * this._portraitKeyGain * this._envDim * backlitBoost;
+    if (this._rimLight) {
+      const rmx = -rx * 0.35 - vx * 0.78;
+      const rmy = 0.62;
+      const rmz = -rz * 0.35 - vz * 0.78;
+      const rmLen = Math.hypot(rmx, rmy, rmz) || 1.0;
+      this._rimLight.position.set((rmx / rmLen) * 3.5, (rmy / rmLen) * 3.5, (rmz / rmLen) * 3.5);
+    }
+  }
+
   /**
    * Per-frame animation, expression, blink, and lip-sync update (WebGL2 + iOS speech sync).
    */
-  tick(dtSec, nowSec, { isSbs = false, suppressForBullet3dgs = false } = {}) {
+  tick(dtSec, nowSec, { isSbs = false, suppressForBullet3dgs = false, camera = null } = {}) {
+    if (camera) {
+      this.syncViewerFillLight(camera);
+    }
     const dt = clampVal(Number(dtSec) || 1 / 60, 0.001, 0.08);
     const nowMs = (typeof performance !== 'undefined' ? performance.now() : Date.now());
     const speechSnap = this._speechDriver.evaluate(dt, nowMs);
@@ -1091,6 +1420,7 @@ export class SpatialAvatarManager {
           pos: inst.pos,
           yawDeg: inst.yawDeg,
           scale: inst.scale,
+          roomPlacements: inst.roomPlacements || {},
           visible: inst.visible,
           animation: inst.animation,
           expression: inst.expression,
@@ -1122,6 +1452,7 @@ export class SpatialAvatarManager {
               pos: item.pos,
               yawDeg: item.yawDeg,
               scale: item.scale,
+              roomPlacements: item.roomPlacements || {},
               visible: item.visible,
               animation: item.animation,
               expression: item.expression,

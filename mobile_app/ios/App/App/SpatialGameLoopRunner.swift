@@ -1921,9 +1921,67 @@ public final class SpatialGameLoopRunner {
             const avDeckOccFile = targetClip + '__avatars_deck_cutout_occlusion_mono.png';
             const avDeckOccUp = await uploadPng(avDeckOccFile, avDeckOccPng);
 
+            // (e) cl_rain_reading_room (v2.3.54): lan_static standing beside spatial video in front of rainy glass window + exterior trees
+            //     captured from BOTH center & shifted camera poses to verify on physical Apple Metal GPU:
+            //     (1) zero green tree reflection / zero metallic chrome cast on skin & silk robes,
+            //     (2) warm bright HDR portrait exposure, and
+            //     (3) single-layer continuous rainy glass window & black mullions (zero dual-layer overlap on camera move).
+            await api.setViewMode('mono');
+            if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
+            await waitRoomReady14('cl_rain_reading_room');
+            if (typeof api.updateAvatar === 'function') {
+              api.updateAvatar(lanId, { pos: [0.84, -1.35, -1.28], yawDeg: -22, scale: 1.0, visible: true });
+              api.updateAvatar(ohId, { pos: [-1.10, -1.35, -1.35], yawDeg: 22, scale: 1.0, visible: false, animation: 'idle' });
+            }
+            const rainCenterPose = { x: 0.0, y: -0.05, z: 0.55, yawDeg: 0, pitchDeg: -6, rollDeg: 0 };
+            api.setHeadPose(rainCenterPose);
+            const rRainCenter = await sd.setViewConfig({
+              environmentId: 'cl_rain_reading_room',
+              viewMode: 'mono',
+              videoBgRemoved: false,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...rainCenterPose },
+              manualOffset: { clear: true }
+            });
+            await waitAvatarsLoaded14(['lan_static'], 10000);
+            await settleFrames(10);
+            const avRainCenterPng = await captureEvalPngDataUrl();
+            const avRainCenterFile = targetClip + '__avatars_rain_room_center_mono.png';
+            const avRainCenterUp = await uploadPng(avRainCenterFile, avRainCenterPng);
+            const rRainSnap = await sd.setViewConfig({ environmentId: 'cl_rain_reading_room', viewMode: 'mono' });
+            const rainPs = (rRainSnap && rRainSnap.poseState) ? rRainSnap.poseState : ((rRainCenter && rRainCenter.poseState) ? rRainCenter.poseState : null);
+            const rainRoomLoadedOk = Boolean(
+              rainPs &&
+              rainPs.activePanoKey === 'cl_rain_reading_room' &&
+              rainPs.panoLoaded === true &&
+              rainPs.aliveLoaded === true
+            );
+
+            const rainShiftedPose = { x: 0.52, y: -0.05, z: 0.05, yawDeg: 6, pitchDeg: -6, rollDeg: 0 };
+            api.setHeadPose(rainShiftedPose);
+            await sd.setViewConfig({
+              environmentId: 'cl_rain_reading_room',
+              viewMode: 'mono',
+              videoBgRemoved: false,
+              showAvatarsInVr: true,
+              envDim: 1.0,
+              showFrustumWalls: false,
+              manualHeadPose: { ...rainShiftedPose },
+              manualOffset: { clear: true }
+            });
+            await settleFrames(10);
+            const avRainShiftedPng = await captureEvalPngDataUrl();
+            const avRainShiftedFile = targetClip + '__avatars_rain_room_shifted_mono.png';
+            const avRainShiftedUp = await uploadPng(avRainShiftedFile, avRainShiftedPng);
+            const pssAfterAvRainRoom = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
+            const memAfterAvRainRoom = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const rainRoomCenterDiffersShifted = Boolean(avRainCenterPng && avRainShiftedPng && avRainCenterPng !== avRainShiftedPng);
+
             // Cleanly clear eval avatars & restore neutral state
             if (typeof api.clearAvatars === 'function') { api.clearAvatars(); }
-            await sd.setSceneAvatars({ showInVr: true, manifestRev: '20261214-v2350', avatars: [] });
+            await sd.setSceneAvatars({ showInVr: true, manifestRev: '20261215-v2354', avatars: [] });
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await sd.setViewConfig({
               environmentId: 'cl_alpine_deck',
@@ -1958,7 +2016,11 @@ public final class SpatialGameLoopRunner {
                 avVillaSbsUp.saved &&
                 villaVrShowAvatars &&
                 avOccUp.saved &&
-                avDeckOccUp.saved
+                avDeckOccUp.saved &&
+                rainRoomLoadedOk &&
+                avRainCenterUp.saved &&
+                avRainShiftedUp.saved &&
+                rainRoomCenterDiffersShifted
               ),
               bothAvatarsLoaded,
               loadedAvatarIds,
@@ -1969,22 +2031,28 @@ public final class SpatialGameLoopRunner {
               nativeSpeechNanSafeRes,
               t0DiffersFromT1,
               villaVrShowAvatars,
+              rainRoomLoadedOk,
+              rainRoomCenterDiffersShifted,
               pssMbByStage: {
                 afterAvMonoT0: pssAfterAvMonoT0,
                 afterAvVillaSbs: pssAfterAvVillaSbs,
-                afterAvOcc: pssAfterAvOcc
+                afterAvOcc: pssAfterAvOcc,
+                afterAvRainRoom: pssAfterAvRainRoom
               },
               memoryBreakdownByStage: {
                 afterAvMonoT0: memAfterAvMonoT0,
                 afterAvVillaSbs: memAfterAvVillaSbs,
-                afterAvOcc: memAfterAvOcc
+                afterAvOcc: memAfterAvOcc,
+                afterAvRainRoom: memAfterAvRainRoom
               },
               frames: {
                 bedroomMonoT0: avMonoT0Up.saved ? avMonoT0File : null,
                 bedroomMonoT1: avMonoT1Up.saved ? avMonoT1File : null,
                 villaVrSbs: avVillaSbsUp.saved ? avVillaSbsFile : null,
                 cutoutOcclusionMono: avOccUp.saved ? avOccFile : null,
-                deckCutoutOcclusionMono: avDeckOccUp.saved ? avDeckOccFile : null
+                deckCutoutOcclusionMono: avDeckOccUp.saved ? avDeckOccFile : null,
+                rainRoomCenterMono: avRainCenterUp.saved ? avRainCenterFile : null,
+                rainRoomShiftedMono: avRainShiftedUp.saved ? avRainShiftedFile : null
               }
             };
           } catch (avErr) {

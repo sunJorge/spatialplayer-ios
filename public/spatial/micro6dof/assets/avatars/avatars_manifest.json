@@ -1,6 +1,6 @@
 {
   "schema": "spatial_avatars_manifest/1",
-  "rev": "20261214-v2350",
+  "rev": "20261215-v2354",
   "avatars": [
     {
       "id": "open_humanoid",
@@ -70,7 +70,7 @@
     },
     {
       "id": "lan_static",
-      "version": "20261214-v2350",
+      "version": "20261215-v2354",
       "label": "兰 · 静态数字人",
       "description": "本地 Blender 静态数字人 (Lan_Full，高精面部 PBR 优化，兼容 Web + iOS Metal)",
       "kind": "static",

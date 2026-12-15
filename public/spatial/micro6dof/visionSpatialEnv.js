@@ -2336,27 +2336,18 @@ void main() {
       vec2 ddy2 = vec2(dFdy(u2), dFdy(vErp));
       vec2 ddx = (abs(ddx1.x) < abs(ddx2.x)) ? ddx1 : ddx2;
       vec2 ddy = (abs(ddy1.x) < abs(ddy2.x)) ? ddy1 : ddy2;
+      // Keep base ERP scenery on the single continuous analytical room-box UV (u1, vErp):
+      // never snap discontinuously between eye-ray (u1I, vI) and wall-ray (u1, vErp) on single-ERP rooms,
+      // which previously exposed dual-layer overlapping trees & duplicate window mullions when moving camera!
+      // Instead, apply eye-ray infinite depth parallax strictly to procedural exterior rain/snow layers
+      // (which are mathematically seamless across 360 deg with zero window-edge fold or overlap).
+      vec2 weatherUv = vec2(u1, vErp);
       if (uFull3dSkyOnly < 0.5 && uOutsideInf > 0.5 && uHasAlive > 0.5) {
-        // Claude branch: the view through the window (alive B) is far away, so sample it by the eye's view direction
-        // (no head-motion parallax, zero stereo disparity) while the frame and walls stay on the room box. At the
-        // capture point both mappings coincide, so the neutral view is unchanged.
         vec3 rdI = normalize(vWorldPos - cameraPosition);
         float uRawI = atan(rdI.x, -rdI.z) / 6.28318530718 + uCenterOffset;
         float u1I = fract(uRawI);
-        float u2I = fract(uRawI + 0.5);
         float vI = clamp(1.0 - acos(clamp(rdI.y, -1.0, 1.0)) / 3.14159265359, 0.001, 0.999);
-        vec2 dx1I = vec2(dFdx(u1I), dFdx(vI));
-        vec2 dx2I = vec2(dFdx(u2I), dFdx(vI));
-        vec2 dy1I = vec2(dFdy(u1I), dFdy(vI));
-        vec2 dy2I = vec2(dFdy(u2I), dFdy(vI));
-        // Two-sided test: the far sample itself must also land inside the opening, otherwise a shifted head would pull
-        // frame / wall pixels into the window (keep the wall mapping there instead).
-        if (texture(uAliveTex, vec2(u1, vErp)).b > 0.5 && texture(uAliveTex, vec2(u1I, vI)).b > 0.5) {
-          u1 = u1I;
-          vErp = vI;
-          ddx = (abs(dx1I.x) < abs(dx2I.x)) ? dx1I : dx2I;
-          ddy = (abs(dy1I.x) < abs(dy2I.x)) ? dy1I : dy2I;
-        }
+        weatherUv = vec2(u1I, vI);
       }
       vec3 aliveM = (uHasAlive > 0.5) ? texture(uAliveTex, vec2(u1, vErp)).rgb : vec3(0.0); // R water, G sky, B window/breeze
       float aliveGlint = 0.0;
@@ -2366,8 +2357,8 @@ void main() {
       baseSrgb = textureGrad(uPanoTex, uvErp, ddx, ddy).rgb;
       baseSrgb *= 1.0 + 0.085 * aliveGlint * smoothstep(0.28, 0.84, dot(baseSrgb, vec3(0.333))) + 0.036 * breezePulse;
       baseSrgb = aliveSkyMix(baseSrgb, vec2(u1, vErp), aliveM.g, ddx, ddy);
-      baseSrgb = aliveRainMix(baseSrgb, vec2(u1, vErp), aliveM.b);
-      baseSrgb = aliveSnowMix(baseSrgb, vec2(u1, vErp), aliveM.b);
+      baseSrgb = aliveRainMix(baseSrgb, weatherUv, aliveM.b);
+      baseSrgb = aliveSnowMix(baseSrgb, weatherUv, aliveM.b);
     } else {
       // Depth-shell rooms (outdoor decks): same living water / sky, sampled with the shell's ERP uv.
       vec2 shellDx = dFdx(vUv);
@@ -5079,7 +5070,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   _syncRoomMeshes(envId, entry) {
     this._clearActiveRoomMeshes();
-    if (!entry || !Array.isArray(entry.meshes) || entry.meshes.length === 0) {
+    if (this._externalGpuManaged || !entry || !Array.isArray(entry.meshes) || entry.meshes.length === 0) {
       this._roomMeshesGroup.visible = false;
       return;
     }
@@ -5320,7 +5311,7 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   _syncRoomProps(envId, entry) {
     this._clearActiveProps();
-    if (!entry || !Array.isArray(entry.props) || entry.props.length === 0) {
+    if (this._externalGpuManaged || !entry || !Array.isArray(entry.props) || entry.props.length === 0) {
       this._propsGroup.visible = false;
       return;
     }
@@ -5414,12 +5405,23 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   setExternalGpuManaged(managed) {
     const next = Boolean(managed);
-    if (this._externalGpuManaged === next) return next;
+    const changed = this._externalGpuManaged !== next;
     this._externalGpuManaged = next;
     if (next) {
-      // Native Metal V2 owns 100% of 3D room rendering -> evict duplicate WebGL2 4K panos & PBR mesh textures!
+      // Native Metal / GLES / Vulkan owns 100% of 3D room rendering -> ALWAYS hide ALL WebGL2 room & procedural groups
+      // (prevents 1-3s alpine_terrace procedural flash during Qiyu/Android/iOS boot!) and evict duplicate 4K textures.
       if (this._panoBoxMesh) this._panoBoxMesh.visible = false;
       if (this._panoSkyMesh) this._panoSkyMesh.visible = false;
+      if (this._roomMeshesGroup) this._roomMeshesGroup.visible = false;
+      if (this._propsGroup) this._propsGroup.visible = false;
+      if (this._alpineGroup) this._alpineGroup.visible = false;
+      if (this._skyLoungeGroup) this._skyLoungeGroup.visible = false;
+      if (this._skyMesh) this._skyMesh.visible = false;
+      if (this._mtnGroup) this._mtnGroup.visible = false;
+      if (this._floorMesh) this._floorMesh.visible = false;
+      if (this._loungeGroup) this._loungeGroup.visible = false;
+      if (this._calibGroup) this._calibGroup.visible = false;
+      if (!changed) return next;
       this._clearActiveRoomMeshes();
       this._clearActiveProps();
       if (this._panoMat?.uniforms?.uPanoTex) {
@@ -5438,8 +5440,8 @@ export class VisionSpatialEnvironment extends THREE.Group {
         }
       }
       this._sm3dTexCache.clear();
-    } else if (isReal6DofRoomId(this.envId)) {
-      this._applyRealRoomConfig(this.envId);
+    } else if (changed) {
+      this.setEnvironment(this.envId);
     }
     return next;
   }
@@ -6198,12 +6200,13 @@ export class VisionSpatialEnvironment extends THREE.Group {
 
   setImmersiveTheater(enabled) {
     this._immersiveTheater = Boolean(enabled);
+    const ext = Boolean(this._externalGpuManaged);
     const isRealRoom = isReal6DofRoomId(this.envId);
     if (this._roomMeshesGroup) {
-      this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater && this._activeMeshEntries.length > 0;
+      this._roomMeshesGroup.visible = !ext && isRealRoom && !this._immersiveTheater && this._activeMeshEntries.length > 0;
     }
     if (this._propsGroup) {
-      this._propsGroup.visible = isRealRoom && !this._immersiveTheater && this._activePropEntries.length > 0;
+      this._propsGroup.visible = !ext && isRealRoom && !this._immersiveTheater && this._activePropEntries.length > 0;
     }
     return this._immersiveTheater;
   }
@@ -6242,21 +6245,22 @@ export class VisionSpatialEnvironment extends THREE.Group {
     const isCalib = id === 'calib_room';
     const isVoid = id === 'vision_void';
 
-    this._panoSkyMesh.visible = isRealRoom && !this._activeRoomBox;
+    const ext = Boolean(this._externalGpuManaged);
+    this._panoSkyMesh.visible = !ext && isRealRoom && !this._activeRoomBox;
     this._panoSkyMesh.position.set(0, 0, 0);
     if (this._panoBoxMesh) {
       this._panoBoxMesh.visible = false;
       this._panoBoxMesh.position.set(0, 0, 0);
     }
-    this._roomMeshesGroup.visible = isRealRoom && !this._immersiveTheater;
-    this._propsGroup.visible = isRealRoom && !this._immersiveTheater;
-    this._alpineGroup.visible = isAlpine;
-    this._skyLoungeGroup.visible = isSkyLounge;
-    this._skyMesh.visible = isCinema || isMountain;
-    this._mtnGroup.visible = isCinema || isMountain;
-    this._floorMesh.visible = isCinema || isMountain || isVoid;
-    this._loungeGroup.visible = isCinema;
-    this._calibGroup.visible = isCalib;
+    this._roomMeshesGroup.visible = !ext && isRealRoom && !this._immersiveTheater;
+    this._propsGroup.visible = !ext && isRealRoom && !this._immersiveTheater;
+    this._alpineGroup.visible = !ext && isAlpine;
+    this._skyLoungeGroup.visible = !ext && isSkyLounge;
+    this._skyMesh.visible = !ext && (isCinema || isMountain);
+    this._mtnGroup.visible = !ext && (isCinema || isMountain);
+    this._floorMesh.visible = !ext && (isCinema || isMountain || isVoid);
+    this._loungeGroup.visible = !ext && isCinema;
+    this._calibGroup.visible = !ext && isCalib;
 
     if (isRealRoom) {
       this._applyRealRoomConfig(id);
