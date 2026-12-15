@@ -4714,6 +4714,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeRoomExposure: Float = 0.98
     private var activeRoomUCenterOffset: Float = 0.50
     private var roomLoadGeneration: UInt64 = 0
+    private var latestRoomLoadGen: UInt64 = 0 // mirrored copy of roomLoadGeneration guarded by roomAssetLock for fast background cancellation
     private let roomLoadQueue = DispatchQueue(label: "com.antigravity.spatialplayer.room.load", qos: .userInitiated)
     private let roomBgRefreshQueue = DispatchQueue(label: "com.antigravity.spatialplayer.room.manifestrefresh", qos: .utility)
     private let roomAssetLock = NSLock()
@@ -6550,6 +6551,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let clearMainState = { [weak self] in
             guard let self = self else { return }
+            _ = self.bumpRoomLoadGenerationOnMain()
             self.activeRoomLoadSettledEnvId = ""
             self.activePanoTex = nil
             self.activePanoKey = ""
@@ -6909,7 +6911,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatRtW = 0
         splatRtH = 0
         if !keepVideoActive {
-            roomLoadGeneration &+= 1
+            _ = bumpRoomLoadGenerationOnMain()
             activePanoTex = nil
             activePanoKey = ""
             activePanoRev = ""
@@ -11116,6 +11118,22 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatRtDepthTex = device.makeTexture(descriptor: dDesc)
     }
 
+    private func bumpRoomLoadGenerationOnMain() -> UInt64 {
+        roomLoadGeneration &+= 1
+        let g = roomLoadGeneration
+        roomAssetLock.lock()
+        latestRoomLoadGen = g
+        roomAssetLock.unlock()
+        return g
+    }
+
+    private func isRoomLoadGenerationCurrent(_ gen: UInt64) -> Bool {
+        roomAssetLock.lock()
+        let cur = latestRoomLoadGen
+        roomAssetLock.unlock()
+        return cur == gen
+    }
+
     private func ensurePanoTextureForEnv(_ envId: String, forceReload: Bool = false, manifestAlreadyFresh: Bool = false) {
         let rawLower = envId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isBuiltin = (SpzCodec.canonicalBuiltinEnvId(rawLower) != nil)
@@ -11131,6 +11149,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         guard spec.isRoomShellEnv || pendingCustomLookup else {
             if activeRoomShellEnvId != spec.canonicalId {
+                _ = bumpRoomLoadGenerationOnMain()
+                loadingPanoKey = ""
                 activeRoomShellEnvId = spec.canonicalId
                 activePanoTex = nil
                 activePanoKey = ""
@@ -11312,8 +11332,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             activeRoomLoadSettledEnvId = ""
         }
         loadingPanoKey = targetKey
-        roomLoadGeneration &+= 1
-        let myGen = roomLoadGeneration
+        let myGen = bumpRoomLoadGenerationOnMain()
         let remoteBases = currentRemoteAssetBaseUrls()
         let baseSig = remoteBases.joined(separator: "|")
         let assetSession = getRoomAssetSession()
@@ -11452,6 +11471,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 && cachedPanoRec!.erpFile == erpFile
                 && cachedPanoRec!.full3dArch == full3dArch)
             let hasAnalyticalRoomBox = ((asyncRbOverride ?? entry?.roomBox) != nil)
+
+            guard self.isRoomLoadGenerationCurrent(myGen) else { return }
 
             // 2. Concurrent prefetch of 4K ERP JPG + 8-bit Depth PNG + Living Alive PNG + Sky Plate JPG (up to 4-way parallel)
             let erpDepthAssets = PrefetchedRoomAssets()
@@ -11663,6 +11684,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
 
+            guard self.isRoomLoadGenerationCurrent(myGen) else { return }
+
             // 3. Build exact 6-plane analytical Manhattan room box (0 ripple, 0 corner warp) when `roomBox` is present,
             //    or fall back to the 160x80 8-bit grayscale depth PNG mesh for open/outdoor environments.
             if let rb = asyncRbOverride ?? entry?.roomBox,
@@ -11743,6 +11766,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
             }
 
+            guard self.isRoomLoadGenerationCurrent(myGen) else { return }
+
             // 4. Prefetch all uncached 3D volumetric furniture mesh & PBR map assets concurrently (6-way parallel)
             var meshFetchJobs: [(key: String, relPath: String, defaultExt: String)] = []
             var seenMeshFetchKeys: Set<String> = []
@@ -11817,6 +11842,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             loadedMeshes.reserveCapacity(meshSpecs.count)
             var hasMissingMeshTexture = false
             for mSpec in meshSpecs {
+                guard self.isRoomLoadGenerationCurrent(myGen) else { return }
                 let cacheKey = "\(canonicalId)|\(mSpec.id)"
                 let normPath = mSpec.normal ?? ""
                 let ormPath = mSpec.orm ?? ""
@@ -11979,10 +12005,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
             let allMeshesLoaded = (loadedMeshes.count == meshSpecs.count) && !hasMissingMeshTexture
             DispatchQueue.main.async {
+                guard self.roomLoadGeneration == myGen else { return }
                 if self.loadingPanoKey == targetKey || self.loadingPanoKey == canonicalId {
                     self.loadingPanoKey = ""
                 }
-                guard self.roomLoadGeneration == myGen else { return }
                 self.activeRoomShellEnvId = canonicalId
                 self.activeRoomMeshes = loadedMeshes
                 self.activeRoomMeshesEnvId = canonicalId
@@ -15542,7 +15568,10 @@ private enum SpzCodec {
 
     static func parseRoomManifestPayload(_ data: Data) -> ParsedRoomManifest? {
         guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) else { return nil }
-        let contentHash = fnv1a64Hex(data)
+        // Canonicalize JSON with sorted keys before hashing so macOS LF bundle manifests and Windows CRLF
+        // LAN/cloud manifests with identical content yield the exact same contentHash & effectiveRootRev.
+        let canonicalData = (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? data
+        let contentHash = fnv1a64Hex(canonicalData)
         var explicitRootRev = ""
         var rawRoomItems: [(String, [String: Any])] = []
         if let rootDict = obj as? [String: Any] {
