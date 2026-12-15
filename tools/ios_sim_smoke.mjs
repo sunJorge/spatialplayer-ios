@@ -963,15 +963,30 @@ export async function runIosSimulatorSmoke(opts) {
       if (timer) clearTimeout(timer);
     }
 
-    // 6. Best-effort screenshot capture
-    const shotRes = runCommand('xcrun', ['simctl', 'io', chosen.udid, 'screenshot', outPngAbs], {
-      allowFailure: true,
-      timeoutMs: 30000,
-    });
-    if (shotRes.status === 0 && fs.existsSync(outPngAbs)) {
-      screenshotPath = outPngAbs;
-    } else {
-      screenshotError = shotRes.combined || `exit ${shotRes.status}`;
+    // 6. Best-effort screenshot capture (brief framebuffer settle + 3 retries with --type=png / --mask=ignored fallback)
+    const shotVariants = [
+      ['simctl', 'io', chosen.udid, 'screenshot', '--type=png', outPngAbs],
+      ['simctl', 'io', chosen.udid, 'screenshot', '--mask=ignored', '--type=png', outPngAbs],
+      ['simctl', 'io', chosen.udid, 'screenshot', outPngAbs],
+    ];
+    let lastShotErr = null;
+    for (let attempt = 0; attempt < shotVariants.length; attempt += 1) {
+      await new Promise((r) => setTimeout(r, attempt === 0 ? 600 : 1200));
+      try { fs.rmSync(outPngAbs, { force: true }); } catch {}
+      const shotRes = runCommand('xcrun', shotVariants[attempt], {
+        allowFailure: true,
+        timeoutMs: 30000,
+      });
+      const statOk = fs.existsSync(outPngAbs) && fs.statSync(outPngAbs).size > 100;
+      if (shotRes.status === 0 && statOk) {
+        screenshotPath = outPngAbs;
+        lastShotErr = null;
+        break;
+      }
+      lastShotErr = shotRes.combined || `exit ${shotRes.status}`;
+    }
+    if (!screenshotPath && lastShotErr) {
+      screenshotError = lastShotErr;
     }
   } catch (err) {
     runtimeError = err?.message || String(err);

@@ -110,6 +110,193 @@ jobs:
           xcrun -sdk iphoneos metallib "$AIR_OUT" -o "$METALLIB_OUT"
           ls -lh "$AIR_OUT" "$METALLIB_OUT"
 
+      - name: Execute Metal Compute Kernels with API Validation (if macOS Metal GPU available)
+        run: |
+          set -euo pipefail
+          MSL_OUT="$RUNNER_TEMP/SpatialHdrMetalShaders.metal"
+          TEST_SWIFT="$RUNNER_TEMP/verify_metal_kernels.swift"
+          cat <<'SWIFT' > "$TEST_SWIFT"
+          import Foundation
+          import Metal
+          import simd
+
+          struct LdiBakeParams {
+              var depthRect: SIMD4<Float>
+              var alphaRect: SIMD4<Float>
+              var depthParams: SIMD4<Float>
+              var flags: SIMD4<Float>
+              var gridInfo: SIMD4<UInt32>
+              var cullParams: SIMD4<Float>
+          }
+
+          struct LdiIndirectArgs {
+              var indexCount: UInt32 = 0
+              var instanceCount: UInt32 = 1
+              var indexStart: UInt32 = 0
+              var baseVertex: Int32 = 0
+              var baseInstance: UInt32 = 0
+              var pad0: UInt32 = 0
+              var pad1: UInt32 = 0
+              var pad2: UInt32 = 0
+          }
+
+          struct SceneLumaProbeParams {
+              var flags: SIMD4<UInt32>
+              var tag: SIMD4<UInt32>
+          }
+
+          guard let dev = MTLCreateSystemDefaultDevice() else {
+              print("METAL_LIVE_SKIP: No live Metal GPU exposed on headless macOS VM (offline ios-metal2.4 -Werror already verified).")
+              exit(0)
+          }
+          print("METAL_LIVE_DEVICE: \(dev.name) supportsApple3=\(dev.supportsFamily(.apple3))")
+          let mslPath = CommandLine.arguments[1]
+          let mslSrc = try String(contentsOfFile: mslPath, encoding: .utf8)
+          let lib = try dev.makeLibrary(source: mslSrc, options: nil)
+          let resetPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "ldiResetIndirectArgsKernel")!)
+          let clearPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "ldiClearActiveVertsKernel")!)
+          let compactPipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "ldiCompactActiveQuadsKernel")!)
+          let bakePipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "ldiBakeVerticesKernel")!)
+          let probePipe = try dev.makeComputePipelineState(function: lib.makeFunction(name: "sceneLumaProbeKernel")!)
+          guard let queue = dev.makeCommandQueue() else { fatalError("makeCommandQueue failed") }
+
+          // Synthetic 256x256 10-bit P010-equivalent LDI3 atlas (0% user media):
+          // Top half (y 0..<128): L1/L0 RGB Y=40000; Bottom-left (x 0..<128, y 128..<256): L1 alpha
+          // (x 0..<40 empty=0, x 40..<60 fringe=32768, x 60..<128 solid=65535); Bottom-right: uniform depth=32768.
+          let w = 256, h = 256
+          var yPixels = [UInt16](repeating: 40000, count: w * h)
+          for y in 128..<256 {
+              for x in 0..<128 {
+                  if x < 40 { yPixels[y * w + x] = 0 }
+                  else if x < 60 { yPixels[y * w + x] = 32768 }
+                  else { yPixels[y * w + x] = 65535 }
+              }
+              for x in 128..<256 {
+                  yPixels[y * w + x] = 32768
+              }
+          }
+          let yDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Unorm, width: w, height: h, mipmapped: false)
+          yDesc.usage = .shaderRead
+          let yTex = dev.makeTexture(descriptor: yDesc)!
+          yPixels.withUnsafeBytes { yTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: w * 2) }
+
+          var uvPixels = [UInt16](repeating: 32768, count: (w / 2) * (h / 2) * 2)
+          let uvDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg16Unorm, width: w / 2, height: h / 2, mipmapped: false)
+          uvDesc.usage = .shaderRead
+          let uvTex = dev.makeTexture(descriptor: uvDesc)!
+          uvPixels.withUnsafeBytes { uvTex.replace(region: MTLRegionMake2D(0, 0, w / 2, h / 2), mipmapLevel: 0, withBytes: $0.baseAddress!, bytesPerRow: (w / 2) * 4) }
+
+          // Non-multiple-of-8 grid (19x13 quads -> 280 verts) to stress 8x8 threadgroup edge bounds
+          let cols = 19, rows = 13
+          let vertCount = (cols + 1) * (rows + 1)
+          let quadCount = cols * rows
+          let maskWords = (vertCount + 31) / 32
+          var gridUvs: [SIMD2<Float>] = []
+          gridUvs.reserveCapacity(vertCount)
+          for r in 0...rows {
+              for c in 0...cols {
+                  gridUvs.append(SIMD2<Float>(Float(c) / Float(cols), Float(r) / Float(rows)))
+              }
+          }
+          let gridVb = dev.makeBuffer(bytes: gridUvs, length: vertCount * MemoryLayout<SIMD2<Float>>.stride, options: .storageModeShared)!
+          let sentinel = [SIMD4<Float>](repeating: SIMD4<Float>(-999, -999, -999, -999), count: vertCount)
+          let bakedBuf = dev.makeBuffer(bytes: sentinel, length: vertCount * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)!
+          let maskBuf = dev.makeBuffer(length: maskWords * MemoryLayout<UInt32>.stride, options: .storageModeShared)!
+          let solidIb = dev.makeBuffer(length: quadCount * 6 * MemoryLayout<UInt32>.stride, options: .storageModeShared)!
+          let fringeIb = dev.makeBuffer(length: quadCount * 6 * MemoryLayout<UInt32>.stride, options: .storageModeShared)!
+          let indBuf = dev.makeBuffer(length: MemoryLayout<LdiIndirectArgs>.stride * 2, options: .storageModeShared)!
+
+          let lumaStride = 1536
+          let probeRing = dev.makeBuffer(length: lumaStride * 4, options: .storageModeShared)!
+          memset(probeRing.contents(), 0, lumaStride * 4)
+
+          var bakeParams = LdiBakeParams(
+              depthRect: SIMD4<Float>(2.0 / 3.0, 0.0, 1.0 / 6.0, 0.25),
+              alphaRect: SIMD4<Float>(0.0, 0.0, 0.5, 0.5),
+              depthParams: SIMD4<Float>(0.30, 50.0, 1.50, 1.0),
+              flags: SIMD4<Float>(0.0, 1.0, 1.0, 0.0),
+              gridInfo: SIMD4<UInt32>(UInt32(vertCount), UInt32(cols), UInt32(rows), 1),
+              cullParams: SIMD4<Float>(0.0, 0.0, 0.060, 0.0)
+          )
+          var maskWordsU32 = UInt32(maskWords)
+
+          let cmdBuf = queue.makeCommandBuffer()!
+          let cEnc = cmdBuf.makeComputeCommandEncoder()!
+          cEnc.setComputePipelineState(resetPipe)
+          cEnc.setBuffer(indBuf, offset: 0, index: 0)
+          cEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 2, height: 1, depth: 1))
+
+          cEnc.setComputePipelineState(clearPipe)
+          cEnc.setBuffer(maskBuf, offset: 0, index: 0)
+          cEnc.setBytes(&maskWordsU32, length: MemoryLayout<UInt32>.stride, index: 1)
+          cEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+
+          cEnc.setComputePipelineState(compactPipe)
+          cEnc.setBuffer(solidIb, offset: 0, index: 0)
+          cEnc.setBuffer(fringeIb, offset: 0, index: 1)
+          cEnc.setBuffer(indBuf, offset: 0, index: 2)
+          cEnc.setBytes(&bakeParams, length: MemoryLayout<LdiBakeParams>.stride, index: 3)
+          cEnc.setBuffer(maskBuf, offset: 0, index: 4)
+          cEnc.setTexture(yTex, index: 0)
+          cEnc.dispatchThreadgroups(MTLSize(width: (cols + 7) / 8, height: (rows + 7) / 8, depth: 1), threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+
+          cEnc.setComputePipelineState(bakePipe)
+          cEnc.setBuffer(gridVb, offset: 0, index: 0)
+          cEnc.setBuffer(bakedBuf, offset: 0, index: 1)
+          cEnc.setBytes(&bakeParams, length: MemoryLayout<LdiBakeParams>.stride, index: 2)
+          cEnc.setBuffer(maskBuf, offset: 0, index: 3)
+          cEnc.setTexture(yTex, index: 0)
+          cEnc.dispatchThreadgroups(MTLSize(width: (vertCount + 63) / 64, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 64, height: 1, depth: 1))
+
+          for slot in 0..<4 {
+              var pp = SceneLumaProbeParams(flags: SIMD4<UInt32>(1, 1, 1, 1), tag: SIMD4<UInt32>(UInt32(101 + slot), 0, 0, 0))
+              cEnc.setComputePipelineState(probePipe)
+              cEnc.setBuffer(probeRing, offset: slot * lumaStride, index: 0)
+              cEnc.setBytes(&pp, length: MemoryLayout<SceneLumaProbeParams>.stride, index: 1)
+              cEnc.setTexture(yTex, index: 0)
+              cEnc.setTexture(uvTex, index: 1)
+              cEnc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 192, height: 1, depth: 1))
+          }
+          cEnc.endEncoding()
+          cmdBuf.commit()
+          cmdBuf.waitUntilCompleted()
+          precondition(cmdBuf.status == .completed && cmdBuf.error == nil, "CommandBuffer failed: \(String(describing: cmdBuf.error))")
+
+          let indPtr = indBuf.contents().assumingMemoryBound(to: LdiIndirectArgs.self)
+          let solidIdx = Int(indPtr[0].indexCount)
+          let fringeIdx = Int(indPtr[1].indexCount)
+          precondition(solidIdx > 0 && solidIdx < quadCount * 6 && solidIdx % 6 == 0, "Unexpected solidIdx=\(solidIdx)")
+          precondition(fringeIdx > 0 && fringeIdx < quadCount * 6 && fringeIdx % 6 == 0, "Unexpected fringeIdx=\(fringeIdx)")
+
+          let maskPtr = maskBuf.contents().assumingMemoryBound(to: UInt32.self)
+          let bakedPtr = bakedBuf.contents().assumingMemoryBound(to: SIMD4<Float>.self)
+          var activeCount = 0, skippedCount = 0
+          for v in 0..<vertCount {
+              let bit = (maskPtr[v >> 5] & (UInt32(1) << UInt32(v & 31))) != 0
+              if bit {
+                  activeCount += 1
+                  precondition(bakedPtr[v].x.isFinite && bakedPtr[v].x > 0.0, "Active vertex \(v) invalid invD=\(bakedPtr[v].x)")
+              } else {
+                  skippedCount += 1
+                  precondition(bakedPtr[v].x == -999.0, "Inactive vertex \(v) should be skipped, got \(bakedPtr[v].x)")
+              }
+          }
+          precondition(activeCount > 0 && skippedCount > 0, "Expected both active (\(activeCount)) and skipped (\(skippedCount)) vertices")
+
+          let ringPtr = probeRing.contents()
+          for slot in 0..<4 {
+              let off = slot * lumaStride
+              let tag = ringPtr.load(fromByteOffset: off + 1280, as: UInt32.self)
+              precondition(tag == UInt32(101 + slot), "Slot \(slot) tag mismatch: got \(tag)")
+              let lp = ringPtr.advanced(by: off).assumingMemoryBound(to: Float.self)
+              var validLuma = 0
+              for i in 0..<192 where lp[i] >= 0.0 && lp[i].isFinite { validLuma += 1 }
+              precondition(validLuma >= 180, "Slot \(slot) validLuma=\(validLuma) < 180")
+          }
+          print("METAL_LIVE_PASS: solidIdx=\(solidIdx)/\(quadCount * 6), fringeIdx=\(fringeIdx)/\(quadCount * 6), activeVerts=\(activeCount), skippedVerts=\(skippedCount), lumaProbe4x1536B=OK")
+          SWIFT
+          METAL_DEVICE_WRAPPER_TYPE=1 MTL_DEBUG_LAYER=1 swift "$TEST_SWIFT" "$MSL_OUT"
+
       - name: Setup Node.js 24 & Cache npm
         uses: actions/setup-node@v4
         with:

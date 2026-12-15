@@ -3237,6 +3237,7 @@ function setImmersiveTheater(enabled, { immediate = false, user = false } = {}) 
   syncNativePlayerV2ViewConfig();
   syncSubjectCloseUpLimit();
   updateImmersiveButton();
+  wakeWebviewLoop();
   if (state.ready) {
     renderCurrentFrame(false);
   }
@@ -5117,7 +5118,6 @@ async function configureNativePlayerV2({
   poseController?.setDirectNativeConsumerActive?.(true);
   syncNativePlayerV2ViewConfig();
   syncNativePlayerV2Avatars();
-  wakeWebviewLoop();
   updatePlayButtonHud();
   updateAudioButtonHud();
   updateHdrUi();
@@ -6300,6 +6300,7 @@ function setEnvironment(rawEnvId) {
   }
   syncPlacementUi();
   syncNativePlayerV2ViewConfig();
+  wakeWebviewLoop();
   if (envSelect) {
     if (!Array.from(envSelect.options).some((o) => o.value === next)) {
       syncEnvCatalogUi();
@@ -7073,7 +7074,7 @@ async function setViewMode(mode) {
     clearNativeV2ManualHeadPoseOnly();
     pushNativeV2ManualOffset(preservedHomePose);
   }
-  poseController?.setDirectNativeConsumerActive?.(true);
+  poseController?.setDirectNativeConsumerActive?.(Boolean(state.nativePlayerV2Active));
   syncNativePlayerV2ViewConfig();
   syncNativePlayerV2Avatars();
   wakeWebviewLoop();

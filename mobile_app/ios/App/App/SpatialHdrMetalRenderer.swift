@@ -8998,8 +8998,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         hasLastFramePoseSnap = false
         lastEmittedAirWallActive = false
         lastOpticsState = NativeOpticsSnapshot()
-        sceneLumaProbePendingTags = [0, 0, 0, 0]
-        sceneLumaProbePendingCmdBufs = [nil, nil, nil, nil]
+        invalidatePendingGpuLumaProbes()
         avatarMorphCache.removeAll(keepingCapacity: true)
         emitPlayerStateIfNeeded(force: true)
     }
@@ -9088,8 +9087,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         lastLdiBakeKey = nil
         lastLdiBakeHasBg = false
         pendingPostSwapCacheFlushFrames = 0
-        sceneLumaProbePendingTags = [0, 0, 0, 0]
-        sceneLumaProbePendingCmdBufs = [nil, nil, nil, nil]
+        invalidatePendingGpuLumaProbes()
         liveVideoTint = SIMD3<Float>(1.0, 1.0, 1.0)
         liveVideoLuma = seedProbeLuma
         videoLightProbeInitialized = false
@@ -12322,6 +12320,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4)
 
         ensureOffscreenTextures(device: dev, w: drawW, h: drawH, needStereoColor: useDistortion, pixelFormat: activeLayerPixelFormat)
+        let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
+        // Guard depth/stencil texture BEFORE creating cmdBuf & encoding compute passes so lastLdiBakeKey and
+        // sceneLumaProbePendingCmdBufs are NEVER mutated for an uncommitted command buffer!
+        guard let dTex = (renderingToStereoTex ? stereoDepthTex : depthTex) else { return }
         if !captures.isEmpty {
             ensureEvalCaptureResources(device: dev, w: drawW, h: drawH, pixelFormat: activeLayerPixelFormat)
         }
@@ -12410,7 +12412,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let analyticalCenterFlag: Float = (activeRoomShellEnvId == envSpec.canonicalId && (activeRoomUsesAnalyticalErp || activeFull3dArch)) ? wrappedUCenter : -1.0
         let frameAirWallPos: SIMD4<Float> = fs.airWallPos
         let bgraOutFlag: Float = (activeLayerPixelFormat == .bgra8Unorm) ? 1.0 : 0.0
-        let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
         let preDistortBgraFlag: Float = renderingToStereoTex ? 0.0 : bgraOutFlag
         let useFloat16Pipes = renderingToStereoTex && (activeLayerPixelFormat != .rgba16Float)
         let activeLdiPipe: MTLRenderPipelineState = useFloat16Pipes ? (ldiBlendFloat16Pipeline ?? blPipe) : blPipe
@@ -13203,8 +13204,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let finalDestTex: MTLTexture = captures.isEmpty ? drawable.texture : (evalCaptureTex ?? drawable.texture)
         let targetColorTex: MTLTexture = renderingToStereoTex ? stereoColorTex! : finalDestTex
-        let targetDepthTex: MTLTexture? = renderingToStereoTex ? stereoDepthTex : depthTex
-        guard let dTex = targetDepthTex else { return }
 
         let passDesc = MTLRenderPassDescriptor()
         passDesc.colorAttachments[0].texture = targetColorTex
@@ -13365,7 +13364,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let dDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float, width: w, height: h, mipmapped: false)
         dDesc.usage = .renderTarget
         dDesc.storageMode = device.supportsFamily(.apple1) ? .memoryless : .private
-        splatRtDepthTex = device.makeTexture(descriptor: dDesc)
+        if let memDepth = device.makeTexture(descriptor: dDesc) {
+            splatRtDepthTex = memDepth
+        } else {
+            dDesc.storageMode = .private
+            splatRtDepthTex = device.makeTexture(descriptor: dDesc)
+        }
     }
 
     private func bumpRoomLoadGenerationOnMain() -> UInt64 {
@@ -15278,6 +15282,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let vrOverlaySnap = snapshotVrOverlayForFrame(headPos: headWorld, headQuat: headQuatFrame, allowOverlay: isSbs && (captures.isEmpty || captures.contains(where: { $0.0 })))
 
+        let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
+        guard let dTex = (renderingToStereoTex ? stereoDepthTex : depthTex) else { return }
         guard let cmdBuf = queue.makeCommandBuffer() else { return }
 
         // Pass 1: Instanced Gaussian splats (back-to-front premultiplied linear Rec.709 into rgba16Float splatRtTex,
@@ -15329,10 +15335,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         // Pass 2: True 6DoF 3D Room Shell + Real 3D Furniture Meshes + Shadows + Filmic EDR Splat Resolve + Pre-Distortion Native VR Overlay
         let finalDestTex: MTLTexture = captures.isEmpty ? drawable.texture : (evalCaptureTex ?? drawable.texture)
-        let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
         let targetColorTex: MTLTexture = renderingToStereoTex ? stereoColorTex! : finalDestTex
-        let targetDepthTex: MTLTexture? = renderingToStereoTex ? stereoDepthTex : depthTex
-        guard let dTex = targetDepthTex else { return }
 
         let bgraOutFlag: Float = (activeLayerPixelFormat == .bgra8Unorm) ? 1.0 : 0.0
         let resolveBgraFlag: Float = renderingToStereoTex ? 0.0 : bgraOutFlag
@@ -15684,6 +15687,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         splatFrameRendered = true
     }
 
+    /// Invalidate pending GPU luma probe results across clip switch / stop WITHOUT dropping in-flight MTLCommandBuffer
+    /// references — guarantees CPU/GPU never overwrite a still-executing .storageModeShared ring slot!
+    private func invalidatePendingGpuLumaProbes() {
+        for s in 0..<4 {
+            sceneLumaProbePendingTags[s] = 0
+            if let cb = sceneLumaProbePendingCmdBufs[s],
+               cb.status == .completed || cb.status == .error {
+                sceneLumaProbePendingCmdBufs[s] = nil
+            }
+        }
+    }
+
     /// Zero-stall non-blocking GPU luma + 4x4 Y/CbCr light probe consumer.
     /// Reads completed ring slots written by `sceneLumaProbeKernel` on GPU (zero `CVPixelBufferLockBaseAddress` on main thread!)
     /// and applies the exact same p50/p96 EDR and ambient video-tint EMA math as `updateSceneLumaMeter`.
@@ -15694,9 +15709,15 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var bestTag: UInt32 = 0
         for s in 0..<4 {
             let expected = sceneLumaProbePendingTags[s]
-            if expected == 0 { continue }
             guard let cb = sceneLumaProbePendingCmdBufs[s] else {
                 sceneLumaProbePendingTags[s] = 0
+                continue
+            }
+            if expected == 0 {
+                // Reclaim completed/errored command buffers invalidated by an earlier clip switch or stop()
+                if cb.status == .completed || cb.status == .error {
+                    sceneLumaProbePendingCmdBufs[s] = nil
+                }
                 continue
             }
             if cb.status == .error {
@@ -15708,7 +15729,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             guard cb.status == .completed else { continue }
             let doneTag = basePtr.load(fromByteOffset: s * SceneLumaProbeSlot.byteStride + SceneLumaProbeSlot.doneTagByteOffset, as: UInt32.self)
             if doneTag == expected {
-                if bestSlot < 0 || expected > bestTag {
+                if bestSlot < 0 || Int32(bitPattern: expected &- bestTag) > 0 {
                     bestSlot = s
                     bestTag = expected
                 }
@@ -15725,7 +15746,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         // Clear this slot and any older completed slots so we never double-smooth or hold completed MTLCommandBuffers
         for s in 0..<4 {
             let expected = sceneLumaProbePendingTags[s]
-            if expected != 0 && expected <= bestTag {
+            if expected != 0 && Int32(bitPattern: expected &- bestTag) <= 0 {
                 if let cb = sceneLumaProbePendingCmdBufs[s], cb.status == .completed {
                     sceneLumaProbePendingTags[s] = 0
                     sceneLumaProbePendingCmdBufs[s] = nil
@@ -16089,8 +16110,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let dDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .depth32Float_stencil8, width: w, height: h, mipmapped: false)
         dDesc.usage = .renderTarget
         // Apple Silicon TBDR memoryless depth+stencil: 0 bytes DRAM allocation, 0 DRAM depth/stencil bandwidth!
+        // Fallback cleanly to .private if a Simulator or non-TBDR Metal device rejects .memoryless.
         dDesc.storageMode = device.supportsFamily(.apple1) ? .memoryless : .private
-        depthTex = device.makeTexture(descriptor: dDesc)
+        if let memDepth = device.makeTexture(descriptor: dDesc) {
+            depthTex = memDepth
+        } else {
+            dDesc.storageMode = .private
+            depthTex = device.makeTexture(descriptor: dDesc)
+        }
 
         if needStereoColor {
             let cDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: stereoFmt, width: w, height: h, mipmapped: false)
