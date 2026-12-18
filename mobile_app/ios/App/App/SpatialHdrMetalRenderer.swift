@@ -26,7 +26,6 @@ import Darwin
  *      ray-plane Apple Vision soft-feathered rounded portal
  *  - Supports BOTH Mono 6DoF and SBS VR Box stereo (with Brown-Conrady k1/k2 barrel distortion)
  */
-@objc(SpatialHdrMetalView)
 /// Eval-only memory timeline: (t, event, metalMb = MTLDevice.currentAllocatedSize, physMb = phys_footprint) at key
 /// native events plus a 2 s heartbeat, so a GCP run shows which step adds memory. No-op outside GCP eval runs.
 enum SpatialMemTrace {
@@ -67,6 +66,7 @@ enum SpatialMemTrace {
     }
 }
 
+@objc(SpatialHdrMetalView)
 public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     public override class var layerClass: AnyClass {
@@ -12268,7 +12268,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 bd.stop()
                 boundedDecoder = nil
                 SpatialMemTrace.note("decoder:release", device: device)
-            SpatialMemTrace.note("decoder:release", device: device)
                 if let fallbackUrl = URL(string: failUrlStr) {
                     let reqFmt: OSType = isHlgStream
                         ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
