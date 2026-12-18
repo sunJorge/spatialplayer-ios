@@ -16467,6 +16467,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let traceDev = device
         cmdBuf.addCompletedHandler { [weak self] _ in
             SpatialMemTrace.note("cap:gpu_done", device: traceDev)
+            // Never encode on Metal's completion queue: it is serial, so the ~1.4 s HDR PNG encode held every later
+            // frame's command buffer (and its 12-24 MB video texture wrapper) alive. That pile-up was the eval's
+            // 1-2 GB "HDR memory" peak; real playback never runs this path.
+            SpatialHdrMetalView.evalEncodeQueue.async { [weak self] in
             let encoded = autoreleasepool {
                 SpatialHdrMetalView.encodePngFromReadbackBuffer(
                     buffer: rbBuf,
@@ -16530,8 +16534,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     }
                 }
             }
+            }
         }
     }
+
+    private static let evalEncodeQueue = DispatchQueue(label: "com.antigravity.spatialplayer.evalcapture.encode", qos: .utility)
 
     @inline(__always)
     private static func halfBitsToFloat(_ h: UInt16) -> Float {
