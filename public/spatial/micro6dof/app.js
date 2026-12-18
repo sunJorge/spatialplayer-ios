@@ -5072,6 +5072,11 @@ async function configureNativePlayerV2({
     muted: Boolean(video.muted),
     volume: Number.isFinite(video.volume) ? video.volume : 1.0,
     trackingEnabled: Boolean(!state.userDisabledMonoSensor && !captureMode && !evalMode),
+    // Android native vsync pacing override (`?renderFps=0` uncapped A/B, `?renderFps=90` cap); absent = native policy
+    // (handheld 60 fps like iOS, VR SBS full panel rate). iOS ignores the key.
+    ...(qs.get('renderFps') !== null && Number.isFinite(Number(qs.get('renderFps')))
+      ? { renderFpsCap: Number(qs.get('renderFps')) }
+      : {}),
   });
   if (!res || res.ok === false || res.active === false || res.usingNativeRenderer === false) {
     return null;

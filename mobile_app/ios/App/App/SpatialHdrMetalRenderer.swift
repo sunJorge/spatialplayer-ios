@@ -7,6 +7,7 @@ import CoreMedia
 import MediaToolbox
 import CoreVideo
 import VideoToolbox
+import IOSurface
 import simd
 import Compression
 import Darwin
@@ -8086,6 +8087,77 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             return bd.hasFailed()
         }
         return player?.currentItem?.status == .failed
+    }
+
+    /// Eval-only memory accounting: walks this view's stored properties (2 levels) and sums
+    /// `MTLResource.allocatedSize` of app-owned textures/buffers/heaps, so `metalAllocatedMb`
+    /// (MTLDevice.currentAllocatedSize, which also counts IOSurface-backed CVMetalTextures) can be split into
+    /// app-owned resources vs decoder/texture-cache surfaces. Returns total MB + top entries by size.
+    func metalResourceAccounting() -> [String: Any] {
+        var seen = Set<ObjectIdentifier>()
+        var visitedObjects = Set<ObjectIdentifier>([ObjectIdentifier(self)])
+        var perName: [String: Int] = [:]
+        func add(_ name: String, _ r: MTLResource) {
+            let oid = ObjectIdentifier(r as AnyObject)
+            if seen.insert(oid).inserted {
+                perName[name, default: 0] += r.allocatedSize
+            }
+        }
+        func walk(_ name: String, _ value: Any, depth: Int) {
+            if let r = value as? MTLResource {
+                add(name, r)
+                return
+            }
+            if depth <= 0 { return }
+            let m = Mirror(reflecting: value)
+            switch m.displayStyle {
+            case .optional:
+                if let first = m.children.first { walk(name, first.value, depth: depth) }
+            case .collection, .set:
+                if m.children.count > 4096 { return }
+                for c in m.children { walk(name, c.value, depth: depth - 1) }
+            case .dictionary:
+                if m.children.count > 4096 { return }
+                for c in m.children {
+                    let pair = Mirror(reflecting: c.value).children.map { $0.value }
+                    if pair.count == 2 { walk(name, pair[1], depth: depth - 1) }
+                }
+            case .struct, .tuple:
+                for c in m.children { walk(name, c.value, depth: depth - 1) }
+            case .class:
+                // Helper objects that own GPU buffers (splat sort rings, avatar/room caches): walk once each.
+                guard visitedObjects.insert(ObjectIdentifier(value as AnyObject)).inserted else { return }
+                if value is UIView || value is CALayer { return }
+                for c in m.children { walk(name, c.value, depth: depth - 1) }
+            default:
+                return
+            }
+        }
+        var mirror: Mirror? = Mirror(reflecting: self)
+        while let mm = mirror {
+            for c in mm.children {
+                walk(c.label ?? "?", c.value, depth: 3)
+            }
+            mirror = mm.superclassMirror
+            if mm.subjectType == UIView.self { break }
+        }
+        let total = perName.values.reduce(0, +)
+        let top = perName.sorted { $0.value > $1.value }.prefix(12).map { kv -> [String: Any] in
+            ["name": kv.key, "mb": (Double(kv.value) / 1048576.0 * 10.0).rounded() / 10.0]
+        }
+        var out: [String: Any] = [
+            "appOwnedMb": (Double(total) / 1048576.0 * 10.0).rounded() / 10.0,
+            "top": top
+        ]
+        if let pb = lastPixelBuffer, let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() {
+            out["videoFrameMb"] = (Double(IOSurfaceGetAllocSize(surf)) / 1048576.0 * 10.0).rounded() / 10.0
+            out["videoFrameW"] = CVPixelBufferGetWidth(pb)
+            out["videoFrameH"] = CVPixelBufferGetHeight(pb)
+        }
+        if let bd = boundedDecoder {
+            out["decoder"] = bd.diagSnapshot()
+        }
+        return out
     }
 
     public func activeVideoDecoderKind() -> String {
@@ -16242,6 +16314,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let footprintNowMb = memBreakdown["physFootprintMb"] ?? 0.0
                 let metalAllocBytes = self?.device?.currentAllocatedSize ?? 0
                 let metalAllocMb = (Double(metalAllocBytes) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
+                let metalAccounting = self?.metalResourceAccounting() ?? [:]
                 switch encoded {
                 case .success(let tuple):
                     var metrics: [String: Any] = [
@@ -16259,6 +16332,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "meanShadowLuma": tuple.meanShadowLuma,
                         "physFootprintMb": footprintNowMb,
                         "metalAllocatedMb": metalAllocMb,
+                        "metalAccounting": metalAccounting,
                         "memoryBreakdown": memBreakdown
                     ]
                     for (ok, ov) in opticsSnapCopy {
@@ -19299,6 +19373,37 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
     private var audioPlayer: AVPlayer?
     private var audioEndObserver: NSObjectProtocol?
 
+    // Memory diagnostics (eval telemetry): distinct decoded IOSurfaces + VideoToolbox sessions created.
+    private let diagLock = NSLock()
+    private var diagSurfaceIds = Set<UInt32>()
+    private var diagSurfaceBytes: Int = 0
+    private var diagVtSessions: Int = 0
+
+    func diagSnapshot() -> [String: Any] {
+        diagLock.lock()
+        let n = diagSurfaceIds.count
+        let bytes = diagSurfaceBytes
+        let sessions = diagVtSessions
+        diagLock.unlock()
+        return [
+            "distinctSurfaces": n,
+            "surfaceMb": (Double(bytes) / 1048576.0 * 10.0).rounded() / 10.0,
+            "vtSessions": sessions,
+            "ringCap": BoundedLocalVideoDecoder.maxRingFrames,
+            "reorderCap": BoundedLocalVideoDecoder.maxReorderFrames
+        ]
+    }
+
+    fileprivate func diagNoteDecoded(_ pb: CVPixelBuffer) {
+        guard let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+        let sid = IOSurfaceGetID(surf)
+        diagLock.lock()
+        if diagSurfaceIds.insert(sid).inserted {
+            diagSurfaceBytes += IOSurfaceGetAllocSize(surf)
+        }
+        diagLock.unlock()
+    }
+
     init?(
         fileUrl: URL,
         requestedPixFmt: OSType,
@@ -19817,6 +19922,9 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                             if let created = createVtSession(formatDesc: newFmt) {
                                 vtSession = created
                                 activeFmtDesc = newFmt
+                                diagLock.lock()
+                                diagVtSessions += 1
+                                diagLock.unlock()
                             } else {
                                 decodeError = true
                                 return
@@ -19835,6 +19943,7 @@ private final class BoundedLocalVideoDecoder: @unchecked Sendable {
                         infoFlagsOut: &infoFlags
                     ) { cbStatus, _, imageBuffer, pts, _ in
                         guard cbStatus == noErr, let pb = imageBuffer else { return }
+                        self.diagNoteDecoded(pb)
                         let rawPts = CMTimeGetSeconds(pts)
                         let cleanPts = rawPts.isFinite ? max(0.0, rawPts) : 0.0
                         reorderLock.lock()
