@@ -5690,6 +5690,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var videoStagingTask: URLSessionDownloadTask?
     private var videoStagingFallbackTimer: DispatchWorkItem?
     private var playerSetupToken: UInt64 = 0
+    /// A4: staged local copy that finished after AVPlayer took over; swapped in at the next loop boundary.
+    private var pendingBoundedHandover: (url: URL, fmt: OSType)? = nil
+    private var firstFrameTraced: Bool = false
+    /// A4: longest total wait for a staging download that is on track, before falling back to AVPlayer.
+    private static let stagingMaxWaitSec: Double = 4.0
+    /// Eval A/B switch for A4 (eval_config.json `stagingWait`); production always true.
+    public static var stagingWaitEnabled: Bool = true
     private var pendingVideoSeekSec: Double = 0.0
     private var pendingVideoPlaying: Bool = true
     private var pendingVideoMuted: Bool = false
@@ -7777,6 +7784,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private func teardownCurrentPlayer() {
         playerSetupToken &+= 1
+        pendingBoundedHandover = nil
+        firstFrameTraced = false
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -9261,18 +9270,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let hostLower = (url.host ?? "").lowercased()
         if (url.scheme?.lowercased() == "http" || url.scheme?.lowercased() == "https") &&
            (hostLower == "127.0.0.1" || hostLower == "localhost") {
-            let fallbackItem = DispatchWorkItem { [weak self] in
-                guard let self = self,
-                      self.playerSetupToken == myToken,
-                      self.renderMode == .videoPortal,
-                      self.boundedDecoder == nil,
-                      self.player == nil else {
-                    return
-                }
-                self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
-            }
-            self.videoStagingFallbackTimer = fallbackItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.20, execute: fallbackItem)
+            armStagingFallback(
+                delay: 1.20,
+                token: myToken,
+                url: url,
+                requestedPixFmt: requestedPixFmt,
+                startedAt: CACurrentMediaTime()
+            )
 
             let cfg = URLSessionConfiguration.ephemeral
             cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -9312,6 +9316,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                             return
                         }
                     }
+                    if let readyFile = stagedOkUrl, self.player != nil, self.boundedDecoder == nil, self.loopPlayback,
+                       SpatialHdrMetalView.stagingWaitEnabled {
+                        // AVPlayer already started (cold network): swap to the bounded decoder at the next loop wrap,
+                        // releasing AVPlayerItemVideoOutput's IOSurface lookahead without a mid-clip seek.
+                        self.pendingBoundedHandover = (url: readyFile, fmt: requestedPixFmt)
+                        SpatialMemTrace.note("handover:armed", device: self.device)
+                        return
+                    }
                     if self.boundedDecoder == nil && self.player == nil {
                         self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
                     }
@@ -9343,6 +9355,77 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             return false
         }
         self.boundedDecoder = dec
+        return true
+    }
+
+    /// A4 cold-network first play. A staging download that will finish within `stagingMaxWaitSec` is worth the short
+    /// wait: AVPlayerItemVideoOutput's decode lookahead holds ~1.0-1.5 GB of 4K IOSurfaces, and when the link is slower
+    /// than the bitrate AVPlayer stalls anyway. Long clips and slow links still fall back to AVPlayer for a fast start.
+    private func armStagingFallback(
+        delay: Double,
+        token: UInt64,
+        url: URL,
+        requestedPixFmt: OSType,
+        startedAt: CFTimeInterval
+    ) {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.playerSetupToken == token,
+                  self.renderMode == .videoPortal,
+                  self.boundedDecoder == nil,
+                  self.player == nil else {
+                return
+            }
+            if SpatialHdrMetalView.stagingWaitEnabled, let task = self.videoStagingTask {
+                let got = task.countOfBytesReceived
+                let total = task.countOfBytesExpectedToReceive
+                let elapsed = CACurrentMediaTime() - startedAt
+                if got > 0, total > got, elapsed > 0.25 {
+                    let remainingSec = Double(total - got) / (Double(got) / elapsed)
+                    let budgetLeft = SpatialHdrMetalView.stagingMaxWaitSec - elapsed
+                    if remainingSec <= budgetLeft {
+                        SpatialMemTrace.note("staging:wait", device: self.device)
+                        self.armStagingFallback(
+                            delay: min(remainingSec + 0.30, budgetLeft),
+                            token: token,
+                            url: url,
+                            requestedPixFmt: requestedPixFmt,
+                            startedAt: startedAt
+                        )
+                        return
+                    }
+                }
+            }
+            SpatialMemTrace.note("staging:fallback_avplayer", device: self.device)
+            self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
+        }
+        videoStagingFallbackTimer = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Swap AVPlayer for the bounded decoder at a loop boundary; the decoder starts first so a failure keeps AVPlayer.
+    private func handoverAvPlayerToBoundedDecoder(_ fileUrl: URL, requestedPixFmt: OSType) -> Bool {
+        guard renderMode == .videoPortal, boundedDecoder == nil, let oldPlayer = player else { return false }
+        let savedSeek = pendingVideoSeekSec
+        pendingVideoSeekSec = 0
+        guard startBoundedDecoder(fileUrl: fileUrl, requestedPixFmt: requestedPixFmt) else {
+            pendingVideoSeekSec = savedSeek
+            return false
+        }
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
+        oldPlayer.pause()
+        if let oldItem = oldPlayer.currentItem, let oldOut = videoOutput {
+            oldItem.remove(oldOut)
+        }
+        oldPlayer.replaceCurrentItem(with: nil)
+        player = nil
+        videoOutput = nil
+        // Keep the last AVPlayer frame on screen until the decoder's first frame replaces it (no black flash).
+        releaseCachedVideoTextures(clearPixelBuffer: false, flushCache: true)
+        SpatialMemTrace.note("handover:bounded", device: device)
         return true
     }
 
@@ -9393,6 +9476,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             queue: .main
         ) { [weak self, weak p] _ in
             guard let self = self, self.loopPlayback, let playerRef = p else { return }
+            if let handover = self.pendingBoundedHandover, self.player === playerRef {
+                self.pendingBoundedHandover = nil
+                if self.handoverAvPlayerToBoundedDecoder(handover.url, requestedPixFmt: handover.fmt) {
+                    return
+                }
+            }
             playerRef.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
             if self.renderMode == .videoPortal {
                 playerRef.rate = self.desiredPlaybackRate
@@ -12315,6 +12404,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
+        if !firstFrameTraced, lastPixelBuffer != nil {
+            firstFrameTraced = true
+            SpatialMemTrace.note("frame:first:\(activeVideoDecoderKind())", device: device)
+        }
         guard let pb = lastPixelBuffer else {
             emitPlayerStateIfNeeded(force: false)
             return

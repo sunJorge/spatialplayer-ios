@@ -101,6 +101,7 @@ public final class SpatialGameLoopRunner {
         var evalTag = "ios_game_loop"
         var clipIds: [String] = []
         var disableNativePlayer = false
+        var mediaThrottleMbps: Double? = nil
         var fatalErrorMsg: String? = nil
         var clipReports: [[String: Any]] = []
         var deviceMeta: [String: Any] = buildBaseDeviceMeta()
@@ -142,6 +143,8 @@ public final class SpatialGameLoopRunner {
                 "timestampIso": isoFmt.string(from: Date()),
                 "platform": "ios",
                 "nativePlayer": !disableNativePlayer,
+                "mediaThrottleMbps": mediaThrottleMbps ?? 0,
+                "stagingWait": SpatialHdrMetalView.stagingWaitEnabled,
                 "device": deviceMeta,
                 "peakPssMb": maxPss,
                 "finalPssMb": finalPss,
@@ -178,6 +181,12 @@ public final class SpatialGameLoopRunner {
            let cfgJson = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
             if let t = cfgJson["tag"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 evalTag = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let mt = cfgJson["mediaThrottleMbps"] as? NSNumber, mt.doubleValue > 0 {
+                mediaThrottleMbps = mt.doubleValue
+            }
+            if let sw = cfgJson["stagingWait"] as? NSNumber {
+                SpatialHdrMetalView.stagingWaitEnabled = sw.boolValue
             }
             if let np = cfgJson["nativePlayer"] as? Bool, np == false {
                 disableNativePlayer = true
@@ -222,6 +231,7 @@ public final class SpatialGameLoopRunner {
 
         // 2. Start RFC-7233 loopback server
         let server = EvalLoopbackClipServer(clipsRoot: clipsDir, outputRoot: outDir)
+        server.mediaThrottleMbps = mediaThrottleMbps
         let port: UInt16
         do {
             port = try server.start()

@@ -9,9 +9,35 @@ import Network
  * `^(ct_|n3dv_|synth_|bench_)` per GEMINI.md §0) and persists uploaded PNG/JSON artifacts into
  * `Documents/GameLoopResults/` for automatic FTL `--directories-to-pull` collection.
  */
+/// Eval-only shared link model: every .mp4 chunk reserves time on one simulated WAN link (all connections share it),
+/// so cold-network first play (staging download vs AVPlayer fallback) can be measured on GCP devices.
+final class EvalBandwidthPacer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var nextFreeAt: TimeInterval = 0
+    private let bytesPerSec: Double
+
+    init(mbps: Double) {
+        self.bytesPerSec = max(mbps, 0.1) * 1_000_000.0 / 8.0
+    }
+
+    /// Seconds to wait before handing `bytes` to the socket, as if they crossed the shared link.
+    func reserve(_ bytes: Int) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let start = max(now, nextFreeAt)
+        nextFreeAt = start + Double(bytes) / bytesPerSec
+        return max(0.0, nextFreeAt - now)
+    }
+}
+
 public final class EvalLoopbackClipServer: @unchecked Sendable {
 
     private static let streamChunkBytes = 256 * 1024
+
+    /// Eval-only: simulated WAN bandwidth for .mp4 responses (eval_config.json `mediaThrottleMbps`); nil = unthrottled.
+    public var mediaThrottleMbps: Double? = nil
+    private var mediaPacer: EvalBandwidthPacer? = nil
 
     private let clipsRoot: URL
     private let outputRoot: URL
@@ -57,6 +83,9 @@ public final class EvalLoopbackClipServer: @unchecked Sendable {
     }
 
     public func start() throws -> UInt16 {
+        if let mbps = mediaThrottleMbps, mbps > 0 {
+            mediaPacer = EvalBandwidthPacer(mbps: mbps)
+        }
         try FileManager.default.createDirectory(at: outputRoot, withIntermediateDirectories: true)
 
         stateLock.lock()
@@ -182,7 +211,8 @@ public final class EvalLoopbackClipServer: @unchecked Sendable {
             connection: conn,
             clipsRoot: clipsRoot,
             outputRoot: outputRoot,
-            chunkBytes: EvalLoopbackClipServer.streamChunkBytes
+            chunkBytes: EvalLoopbackClipServer.streamChunkBytes,
+            mediaPacer: mediaPacer
         ) { [weak self] finishedId in
             self?.stateLock.lock()
             self?.activeConnections.removeValue(forKey: finishedId)
@@ -233,6 +263,8 @@ private final class EvalConnectionHandler: @unchecked Sendable {
     private let clipsRoot: URL
     private let outputRoot: URL
     private let chunkBytes: Int
+    private let mediaPacer: EvalBandwidthPacer?
+    private var pacingThisResponse: Bool = false
     private let onFinished: (Int64) -> Void
     private let connQueue: DispatchQueue
 
@@ -251,6 +283,7 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         clipsRoot: URL,
         outputRoot: URL,
         chunkBytes: Int,
+        mediaPacer: EvalBandwidthPacer? = nil,
         onFinished: @escaping (Int64) -> Void
     ) {
         self.id = id
@@ -258,6 +291,7 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         self.clipsRoot = clipsRoot
         self.outputRoot = outputRoot
         self.chunkBytes = chunkBytes
+        self.mediaPacer = mediaPacer
         self.onFinished = onFinished
         self.connQueue = DispatchQueue(
             label: "com.antigravity.spatialplayer.evalserver.conn.\(id)",
@@ -526,6 +560,7 @@ private final class EvalConnectionHandler: @unchecked Sendable {
     }
 
     private func serveRangeFile(url: URL, rangeHeader: String?, headOnly: Bool) {
+        pacingThisResponse = (mediaPacer != nil) && url.pathExtension.lowercased() == "mp4"
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let sizeNum = attrs[.size] as? NSNumber else {
             sendSimpleResponse(status: 404, reason: "Not Found", contentType: "text/plain", body: Data("Not Found".utf8))
@@ -665,6 +700,23 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         }
         let nextRem = remaining - Int64(chunkData.count)
         let isLast = nextRem <= 0
+        if pacingThisResponse, let pacer = mediaPacer {
+            let wait = pacer.reserve(chunkData.count)
+            if wait > 0.0005 {
+                connQueue.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    self?.sendFileChunkNow(fileHandle: fileHandle, chunkData: chunkData, nextRem: nextRem, isLast: isLast)
+                }
+                return
+            }
+        }
+        sendFileChunkNow(fileHandle: fileHandle, chunkData: chunkData, nextRem: nextRem, isLast: isLast)
+    }
+
+    private func sendFileChunkNow(fileHandle: FileHandle, chunkData: Data, nextRem: Int64, isLast: Bool) {
+        guard !closed else {
+            try? fileHandle.close()
+            return
+        }
         connection.send(
             content: chunkData,
             contentContext: isLast ? .finalMessage : .defaultMessage,
