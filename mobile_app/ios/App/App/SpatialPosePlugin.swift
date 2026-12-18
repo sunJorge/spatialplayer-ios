@@ -1350,6 +1350,7 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                     config.videoFormat = bestFormat // Picks 60fps TrueDepth format on iPhone 12!
                 }
                 session.run(config, options: [.resetTracking, .removeExistingAnchors])
+                SpatialMemTrace.note("arkit:run:\(mode)")
             } else {
                 self.stateLock.lock()
                 let enableHorizontalPlanes = self.roomScanOverrideActive
@@ -1380,6 +1381,7 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
                     }
                 }
                 session.run(config, options: [.resetTracking, .removeExistingAnchors])
+                SpatialMemTrace.note("arkit:run:\(mode)")
             }
         }
     }
@@ -1638,6 +1640,7 @@ public class SpatialPosePlugin: CAPPlugin, CAPBridgedPlugin, ARSessionDelegate {
     private func pauseArSession() {
         arQueue.async { [weak self] in
             self?.arSession?.pause()
+            SpatialMemTrace.note("arkit:pause")
         }
     }
 

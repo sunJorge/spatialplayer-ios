@@ -27,6 +27,46 @@ import Darwin
  *  - Supports BOTH Mono 6DoF and SBS VR Box stereo (with Brown-Conrady k1/k2 barrel distortion)
  */
 @objc(SpatialHdrMetalView)
+/// Eval-only memory timeline: (t, event, metalMb = MTLDevice.currentAllocatedSize, physMb = phys_footprint) at key
+/// native events plus a 2 s heartbeat, so a GCP run shows which step adds memory. No-op outside GCP eval runs.
+enum SpatialMemTrace {
+    private static let lock = NSLock()
+    private static var ring: [[String: Any]] = []
+    private static var reportedUpTo: Int = 0
+    private static var totalNoted: Int = 0
+    private static let t0: CFTimeInterval = CACurrentMediaTime()
+    private static let sharedDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
+
+    static func note(_ event: String, device: MTLDevice? = nil) {
+        guard SpatialGameLoopRunner.shared.isEvalActive else { return }
+        let dev = device ?? sharedDevice
+        let metalMb = Double(dev?.currentAllocatedSize ?? 0) / 1048576.0
+        let physMb = SpatialHdrMetalView.readProcessFootprintBreakdown()["physFootprintMb"] ?? 0.0
+        let rec: [String: Any] = [
+            "t": ((CACurrentMediaTime() - t0) * 10.0).rounded() / 10.0,
+            "e": event,
+            "metal": (metalMb * 10.0).rounded() / 10.0,
+            "phys": (physMb * 10.0).rounded() / 10.0
+        ]
+        lock.lock()
+        ring.append(rec)
+        totalNoted += 1
+        if ring.count > 400 { ring.removeFirst(ring.count - 400) }
+        lock.unlock()
+    }
+
+    /// Entries noted since the previous call (max 60), so each eval capture carries its own slice of the timeline.
+    static func takeSinceLastReport() -> [[String: Any]] {
+        lock.lock()
+        defer { lock.unlock() }
+        let firstIdx = totalNoted - ring.count
+        let from = max(reportedUpTo, firstIdx)
+        let slice = Array(ring[(from - firstIdx)...])
+        reportedUpTo = totalNoted
+        return Array(slice.suffix(60))
+    }
+}
+
 public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     public override class var layerClass: AnyClass {
@@ -6924,8 +6964,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let ml = self.metalLayer
         let useFloat16 = hdrRequested && supportsHardwareEdr
         let targetFmt: MTLPixelFormat = useFloat16 ? .rgba16Float : .bgra8Unorm
+        let fmtChanged = (self.activeLayerPixelFormat != targetFmt)
         self.activeLayerPixelFormat = targetFmt
         ml.pixelFormat = targetFmt
+        if fmtChanged {
+            SpatialMemTrace.note(useFloat16 ? "layer:f16" : "layer:bgra8", device: device)
+        }
         ml.isOpaque = true
         ml.framebufferOnly = true
         if #available(iOS 16.0, *) {
@@ -7753,6 +7797,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if let bd = boundedDecoder {
             bd.stopAndWait()
             boundedDecoder = nil
+            SpatialMemTrace.note("decoder:release", device: device)
         }
         releaseCachedVideoTextures(clearPixelBuffer: true, flushCache: true)
     }
@@ -7917,6 +7962,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         }
                         self.teardownCurrentPlayer()
                         self.splatBuffer = sBuf
+                        SpatialMemTrace.note("3dgs:buffer", device: self.device)
                         self.splatCount = unpacked.numPoints
                         self.splatSceneHi = unpacked.sceneHi
                         self.splatSceneMid = unpacked.sceneMid
@@ -7936,6 +7982,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         )
                         if let pName = needPanoName, let pTex = finalLoadedPano {
                             self.activePanoTex = pTex
+                            SpatialMemTrace.note("pano:set", device: self.device)
                             self.activePanoKey = needPanoKey
                             self.activePanoRev = initManifestRev
                             self.activePanoErpFile = pName
@@ -7965,6 +8012,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     public func stop3dgs(keepVideoActive: Bool = false) {
         splatLoadToken &+= 1
         splatBuffer = nil
+        SpatialMemTrace.note("3dgs:release", device: device)
         splatCount = 0
         splatBoundsMin = .zero
         splatBoundsMax = .zero
@@ -8136,7 +8184,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var mirror: Mirror? = Mirror(reflecting: self)
         while let mm = mirror {
             for c in mm.children {
-                walk(c.label ?? "?", c.value, depth: 3)
+                walk(c.label ?? "?", c.value, depth: 6)
             }
             mirror = mm.superclassMirror
             if mm.subjectType == UIView.self { break }
@@ -8321,6 +8369,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         localFileUrl: URL? = nil
     ) -> Double {
         guard isMetalReady else { return 0.0 }
+        SpatialMemTrace.note("portal:begin", device: device)
         stateLock.lock()
         latestFrameState = nil
         stateLock.unlock()
@@ -8417,6 +8466,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         setNeedsLayout()
         startDisplayLink()
         emitPlayerStateIfNeeded(force: true)
+        SpatialMemTrace.note("portal:end", device: device)
         return effectiveTime
     }
 
@@ -9274,6 +9324,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private func startBoundedDecoder(fileUrl: URL, requestedPixFmt: OSType) -> Bool {
         binauralVoiceProcessor.reset()
+        SpatialMemTrace.note("decoder:create", device: device)
         guard let dec = BoundedLocalVideoDecoder(
             fileUrl: fileUrl,
             requestedPixFmt: requestedPixFmt,
@@ -12112,7 +12163,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     // MARK: - 60fps Hardware EDR Render Loop
 
+    private var memTraceTick: UInt32 = 0
+
     @objc private func onDisplayLink(_ link: CADisplayLink) {
+        memTraceTick &+= 1
+        if memTraceTick % 120 == 0 {
+            SpatialMemTrace.note("tick:\(currentRenderModeName())", device: device)
+        }
         autoreleasepool {
             renderDisplayLinkTick(link)
         }
@@ -12210,6 +12267,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let failUrlStr = currentVideoUrl
                 bd.stop()
                 boundedDecoder = nil
+                SpatialMemTrace.note("decoder:release", device: device)
+            SpatialMemTrace.note("decoder:release", device: device)
                 if let fallbackUrl = URL(string: failUrlStr) {
                     let reqFmt: OSType = isHlgStream
                         ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -13612,6 +13671,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 roomAssetLock.unlock()
                 if let cachedHit = cachedPanoHit {
                     activePanoTex = cachedHit.tex
+                    SpatialMemTrace.note("pano:cached", device: device)
                     activePanoKey = targetKey
                     activePanoRev = cachedHit.rev
                     activePanoErpFile = cachedHit.erpFile
@@ -16315,6 +16375,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let metalAllocBytes = self?.device?.currentAllocatedSize ?? 0
                 let metalAllocMb = (Double(metalAllocBytes) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
                 let metalAccounting = self?.metalResourceAccounting() ?? [:]
+                SpatialMemTrace.note("capture", device: self?.device)
+                let memTraceSlice = SpatialMemTrace.takeSinceLastReport()
                 switch encoded {
                 case .success(let tuple):
                     var metrics: [String: Any] = [
@@ -16333,6 +16395,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "physFootprintMb": footprintNowMb,
                         "metalAllocatedMb": metalAllocMb,
                         "metalAccounting": metalAccounting,
+                        "memTrace": memTraceSlice,
                         "memoryBreakdown": memBreakdown
                     ]
                     for (ok, ov) in opticsSnapCopy {
@@ -21553,6 +21616,7 @@ extension SpatialHdrMetalView {
                 self.loadingAvatarKeys.remove(cacheKey)
                 self.avatarFailedRetryAfterSec.removeValue(forKey: cacheKey)
                 self.loadedAvatarAssets[cacheKey] = asset
+                SpatialMemTrace.note("avatar:loaded", device: self.device)
                 self.avatarLoadSources[avatarId] = smavFetch.source
             }
         }
