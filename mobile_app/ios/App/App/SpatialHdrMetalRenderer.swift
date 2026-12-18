@@ -16538,7 +16538,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
-    private static let evalEncodeQueue = DispatchQueue(label: "com.antigravity.spatialplayer.evalcapture.encode", qos: .utility)
+    // userInitiated, not utility: on .utility the HDR encode took 4-5 s (vs 1.4 s) and the GCP game loop ran out of its 4 min.
+    private static let evalEncodeQueue = DispatchQueue(label: "com.antigravity.spatialplayer.evalcapture.encode", qos: .userInitiated)
 
     @inline(__always)
     private static func halfBitsToFloat(_ h: UInt16) -> Float {
