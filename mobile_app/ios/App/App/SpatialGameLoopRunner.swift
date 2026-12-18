@@ -427,6 +427,30 @@ public final class SpatialGameLoopRunner {
         ]
     }
 
+    /// Eval-only console ring (error/warn, window errors, unhandled rejections and `[micro6dof]` / native log
+    /// lines) so a failed clip reports *why* it failed instead of only the Safari stack frame of a timeout.
+    static let evalConsoleRingScript: String = """
+    (function(){
+      if (window.__EVAL_CONSOLE_RING__) return;
+      var ring = window.__EVAL_CONSOLE_RING__ = [];
+      function fmt(a){ try { if (a && a.message) return String(a.message); if (a !== null && typeof a === 'object') return JSON.stringify(a).slice(0, 300); return String(a); } catch (_e) { return String(a); } }
+      function push(s){ try { ring.push(String(s).slice(0, 400)); if (ring.length > 80) ring.shift(); } catch (_e) {} }
+      ['error', 'warn', 'log', 'info'].forEach(function(k){
+        var o = console[k];
+        if (typeof o !== 'function') return;
+        console[k] = function(){
+          try {
+            var line = Array.prototype.map.call(arguments, fmt).join(' ');
+            if (k === 'error' || k === 'warn' || /micro6dof|native|Native|Metal|HDR|v2/.test(line)) push(k.charAt(0) + ':' + line);
+          } catch (_e) {}
+          return o.apply(console, arguments);
+        };
+      });
+      window.addEventListener('error', function(ev){ push('x:' + (ev && ev.message || '') + ' @' + (ev && ev.filename || '') + ':' + (ev && ev.lineno || 0)); });
+      window.addEventListener('unhandledrejection', function(ev){ push('r:' + fmt(ev && ev.reason)); });
+    })();
+    """
+
     private func waitForWebViewAndInjectQuery(_ query: String, expectedPort: UInt16, timeoutSec: Double) -> WKWebView? {
         let deadline = Date().addingTimeInterval(timeoutSec)
         let portToken = String(expectedPort)
@@ -441,6 +465,13 @@ public final class SpatialGameLoopRunner {
                     if !injectedPending {
                         vc.setPendingGameLoopQuery(query)
                         injectedPending = true
+                        if let ucc = vc.webView?.configuration.userContentController {
+                            ucc.addUserScript(WKUserScript(
+                                source: Self.evalConsoleRingScript,
+                                injectionTime: .atDocumentStart,
+                                forMainFrameOnly: true
+                            ))
+                        }
                     }
                     if let wv = vc.webView {
                         let curUrl = wv.url?.absoluteString ?? ""
@@ -516,7 +547,21 @@ public final class SpatialGameLoopRunner {
           }).then(function(val){
             window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: true, val: val };
           }).catch(function(e){
-            window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: false, err: String(e && (e.stack || e.message) || e) };
+            var diag = '';
+            try {
+              var t = window.__MICRO6DOF_TEST__;
+              var st = null;
+              try { st = (t && typeof t.getStats === 'function') ? t.getStats() : null; } catch (_s) { st = { statsError: String(_s && _s.message || _s) }; }
+              diag = JSON.stringify({
+                msg: String(e && e.message || ''),
+                stage: String(window.__EVAL_STAGE__ || ''),
+                loadStep: String(window.__M6_LOAD_STEP__ || ''),
+                rootClass: document.documentElement ? String(document.documentElement.className || '') : '',
+                stats: st ? { ready: st.ready, clipId: st.clipId, viewMode: st.viewMode, hdrEnabled: st.hdrEnabled, nativeHdrMetalActive: st.nativeHdrMetalActive, statsError: st.statsError } : null,
+                con: (window.__EVAL_CONSOLE_RING__ || []).slice(-30)
+              });
+            } catch (_d) { diag = 'diag_failed:' + String(_d && _d.message || _d); }
+            window.__GCP_EVAL_RES['\(token)'] = { done: true, ok: false, err: String(e && (e.stack || e.message) || e) + ' || ' + diag };
           });
           return 'ARMED';
         })();

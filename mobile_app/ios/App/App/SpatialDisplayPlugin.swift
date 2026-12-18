@@ -789,6 +789,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 
     @objc func configureNativePlayer(_ call: CAPPluginCall) {
+        if SpatialGameLoopRunner.shared.isEvalActive {
+            NSLog("[SpatialEval] configureNativePlayer enter mode=%@", call.getString("mode") ?? "?")
+        }
         let enabled = call.getBool("enabled", true)
         if !enabled {
             DispatchQueue.main.async { [weak self] in
@@ -923,6 +926,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 }
                 vc.setWebViewTransparentForNativeHdr(true)
                 let cachedLocalMp4 = ProxyMediaRamCache.lookupCachedLocalMp4Url(forUrlString: chosenUrl)
+                if isEvalRun {
+                    NSLog("[SpatialEval] configureNativePlayer ldi3 portal begin clip=%@ local=%@", clipId, cachedLocalMp4 == nil ? "no" : "yes")
+                }
                 let effectiveTime = metalView.configureNativeVideoPortal(
                     clipId: clipId,
                     videoUrl: chosenUrl,
@@ -939,6 +945,9 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     videoBgRemoved: videoBgRemoved,
                     localFileUrl: cachedLocalMp4
                 )
+                if isEvalRun {
+                    NSLog("[SpatialEval] configureNativePlayer ldi3 portal end active=%@ backend=%@", metalView.isActiveNow() ? "1" : "0", metalView.activeBackendName())
+                }
                 call.resolve([
                     "ok": true,
                     "active": metalView.isActiveNow(),

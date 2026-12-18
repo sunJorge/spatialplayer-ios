@@ -5050,6 +5050,7 @@ async function configureNativePlayerV2({
   const startSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : (state.nativeHdrTimeSec || 0);
   const canHevc10 = Boolean(canDecodeHevcMain10() || state.nativeCapabilities?.supportsHevcMain10);
   const isHlg = Boolean(effectiveHdr && hdrRemoteUrl && !preferMobile && canHevc10);
+  window.__M6_LOAD_STEP__ = 'plugin_call';
   const res = await dispPlugin.configureNativePlayer({
     enabled: true,
     clipId: state.clipId,
@@ -5078,6 +5079,7 @@ async function configureNativePlayerV2({
       ? { renderFpsCap: Number(qs.get('renderFps')) }
       : {}),
   });
+  window.__M6_LOAD_STEP__ = 'plugin_ret:' + (res ? String(res.active) + '/' + String(res.usingNativeRenderer) : 'null');
   if (!res || res.ok === false || res.active === false || res.usingNativeRenderer === false) {
     return null;
   }
@@ -8172,7 +8174,9 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
 
   let rawMeta;
   try {
+    window.__M6_LOAD_STEP__ = 'meta';
     rawMeta = await fetchClipMetadata(clipId, ac.signal);
+    window.__M6_LOAD_STEP__ = 'meta_ok';
   } catch (err) {
     if (loadSeq !== activeLoadSeq || ac.signal.aborted || err?.name === 'AbortError') {
       return null;
@@ -8229,11 +8233,13 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
     const v2Playing = preservePlaying !== null ? Boolean(preservePlaying) : autorun;
     const v2StartSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : 0;
     try {
+      window.__M6_LOAD_STEP__ = 'native_cfg';
       const v2Res = await configureNativePlayerV2({
         mode: 'ldi3',
         preserveTimeSec: v2StartSec,
         preservePlaying: v2Playing,
       });
+      window.__M6_LOAD_STEP__ = 'native_cfg_ret:' + (v2Res ? String(v2Res.active) : 'null');
       if (loadSeq !== activeLoadSeq || ac.signal.aborted) return null;
       if (v2Res && v2Res.active !== false) {
         if (activeLoadAbort === ac) activeLoadAbort = null;
@@ -8273,6 +8279,7 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
         return meta;
       }
     } catch (err) {
+      window.__M6_LOAD_STEP__ = 'native_cfg_err';
       console.warn('[micro6dof] Native v2 player configure failed; falling back to WebGL2:', err);
     }
     if (state.nativePlayerV2Active) {
@@ -8360,6 +8367,7 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   let loadedOk = false;
   for (const cand of candidates) {
     const candTimeout = cand.isHwSafe ? Math.max(baseLoadTimeoutMs, 45000) : baseLoadTimeoutMs;
+    window.__M6_LOAD_STEP__ = 'webgl_src:' + String(cand.isMobile ? 'm' : '') + String(cand.isHdr ? 'h' : '');
     const res = await tryLoadVideoSource(cand.url, loadSeq, ac.signal, candTimeout);
     if (res.aborted || loadSeq !== activeLoadSeq || ac.signal.aborted) {
       return null;
@@ -8503,8 +8511,10 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   state.ready = true;
   renderCurrentFrame(true);
   if (state.hdrCapable && state.hdrEnabled) {
+    window.__M6_LOAD_STEP__ = 'webgl_hdr_sync';
     await syncActiveHdrEngine().catch(() => {});
   }
+  window.__M6_LOAD_STEP__ = 'webgl_ready';
   notifyReadyWaiters(null);
   scheduleBulletPrewarm();
 
