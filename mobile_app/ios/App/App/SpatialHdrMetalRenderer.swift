@@ -36,21 +36,24 @@ enum SpatialMemTrace {
     private static let t0: CFTimeInterval = CACurrentMediaTime()
     private static let sharedDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
 
-    static func note(_ event: String, device: MTLDevice? = nil) {
+    static func note(_ event: String, device: MTLDevice? = nil, extra: [String: Any]? = nil) {
         guard SpatialGameLoopRunner.shared.isEvalActive else { return }
         let dev = device ?? sharedDevice
         let metalMb = Double(dev?.currentAllocatedSize ?? 0) / 1048576.0
         let physMb = SpatialHdrMetalView.readProcessFootprintBreakdown()["physFootprintMb"] ?? 0.0
-        let rec: [String: Any] = [
-            "t": ((CACurrentMediaTime() - t0) * 10.0).rounded() / 10.0,
+        var rec: [String: Any] = [
+            "t": ((CACurrentMediaTime() - t0) * 100.0).rounded() / 100.0,
             "e": event,
             "metal": (metalMb * 10.0).rounded() / 10.0,
             "phys": (physMb * 10.0).rounded() / 10.0
         ]
+        if let extra = extra {
+            for (k, v) in extra { rec[k] = v }
+        }
         lock.lock()
         ring.append(rec)
         totalNoted += 1
-        if ring.count > 400 { ring.removeFirst(ring.count - 400) }
+        if ring.count > 1200 { ring.removeFirst(ring.count - 1200) }
         lock.unlock()
     }
 
@@ -62,7 +65,7 @@ enum SpatialMemTrace {
         let from = max(reportedUpTo, firstIdx)
         let slice = Array(ring[(from - firstIdx)...])
         reportedUpTo = totalNoted
-        return Array(slice.suffix(60))
+        return Array(slice.suffix(90))
     }
 }
 
@@ -9044,6 +9047,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let tokenIdx = pendingCaptureCompletions.count
         pendingCaptureCompletions.append((includeOverlay, completion))
+        SpatialMemTrace.note("cap:req", device: device)
         if displayLink == nil {
             startDisplayLink()
         }
@@ -12164,11 +12168,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     // MARK: - 60fps Hardware EDR Render Loop
 
     private var memTraceTick: UInt32 = 0
+    private var memTraceEvalOn: Bool = false
+    private var memTraceWinMin: Int = Int.max
+    private var memTraceWinMax: Int = 0
 
     @objc private func onDisplayLink(_ link: CADisplayLink) {
         memTraceTick &+= 1
-        if memTraceTick % 120 == 0 {
-            SpatialMemTrace.note("tick:\(currentRenderModeName())", device: device)
+        if memTraceTick % 30 == 0 {
+            memTraceEvalOn = SpatialGameLoopRunner.shared.isEvalActive
+        }
+        if memTraceEvalOn, let dev = device {
+            // Eval-only: sample every frame so 0.5 s windows show transient peaks, not just the instant of a capture.
+            let a = dev.currentAllocatedSize
+            if a < memTraceWinMin { memTraceWinMin = a }
+            if a > memTraceWinMax { memTraceWinMax = a }
+            if memTraceTick % 30 == 0 {
+                let inv = 1.0 / 1048576.0
+                SpatialMemTrace.note("tick:\(currentRenderModeName())", device: dev, extra: [
+                    "wmin": (Double(memTraceWinMin) * inv * 10.0).rounded() / 10.0,
+                    "wmax": (Double(memTraceWinMax) * inv * 10.0).rounded() / 10.0
+                ])
+                memTraceWinMin = Int.max
+                memTraceWinMax = 0
+            }
         }
         autoreleasepool {
             renderDisplayLinkTick(link)
@@ -16291,6 +16313,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         liveHeadroom: Float
     ) {
         guard !captures.isEmpty else { return }
+        SpatialMemTrace.note("cap:encode", device: device)
         guard let capTex = evalCaptureTex,
               let rbBuf = evalReadbackBuf,
               let copyPipe = evalCopyPipeline else {
@@ -16348,7 +16371,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         stateLock.lock()
         let opticsSnapCopy = lastOpticsState.valid ? lastOpticsState.toDictionary() : lastOpticsSnapshot
         stateLock.unlock()
+        let traceDev = device
         cmdBuf.addCompletedHandler { [weak self] _ in
+            SpatialMemTrace.note("cap:gpu_done", device: traceDev)
             let encoded = autoreleasepool {
                 SpatialHdrMetalView.encodePngFromReadbackBuffer(
                     buffer: rbBuf,
@@ -16359,7 +16384,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     liveHeadroom: liveHeadroom
                 )
             }
+            SpatialMemTrace.note("cap:png_done", device: traceDev)
             DispatchQueue.main.async {
+                SpatialMemTrace.note("cap:main", device: traceDev)
                 if let strongSelf = self, strongSelf.pendingCaptureCompletions.isEmpty {
                     strongSelf.evalCaptureTex = nil
                     strongSelf.evalReadbackBuf = nil
@@ -16373,6 +16400,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 let footprintNowMb = memBreakdown["physFootprintMb"] ?? 0.0
                 let metalAllocBytes = self?.device?.currentAllocatedSize ?? 0
                 let metalAllocMb = (Double(metalAllocBytes) / (1024.0 * 1024.0) * 100.0).rounded() / 100.0
+                SpatialMemTrace.note("cap:metal_read", device: self?.device)
                 let metalAccounting = self?.metalResourceAccounting() ?? [:]
                 SpatialMemTrace.note("capture", device: self?.device)
                 let memTraceSlice = SpatialMemTrace.takeSinceLastReport()
