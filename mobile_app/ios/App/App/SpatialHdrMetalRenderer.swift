@@ -5697,6 +5697,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private static let stagingMaxWaitSec: Double = 4.0
     /// Eval A/B switch for A4 (eval_config.json `stagingWait`); production always true.
     public static var stagingWaitEnabled: Bool = true
+    /// Slow-link first play: the clip's mobile rendition (same normalized atlas layout) and its duration, set by the
+    /// plugin per configure call for SDR HD streams only. Empty = no mobile start.
+    public var slowLinkMobileUrl: String = ""
+    public var slowLinkClipDurationSec: Double = 0
+    /// Eval A/B switch for the slow-link mobile start (eval_config.json `mobileFirst`); production always true.
+    public static var mobileFirstEnabled: Bool = true
+    private var slowLinkMobileActive: Bool = false
+    /// Eval freeze accounting: gaps over 0.25 s between new video frames while playing, since the last player setup.
+    private var lastNewVideoFrameAt: CFTimeInterval = 0
+    private var videoStallSec: Double = 0
+    private var videoStallCount: Int = 0
     private var pendingVideoSeekSec: Double = 0.0
     private var pendingVideoPlaying: Bool = true
     private var pendingVideoMuted: Bool = false
@@ -7786,6 +7797,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         playerSetupToken &+= 1
         pendingBoundedHandover = nil
         firstFrameTraced = false
+        slowLinkMobileActive = false
+        lastNewVideoFrameAt = 0
+        videoStallSec = 0
+        videoStallCount = 0
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -8091,8 +8106,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let m = muted { pendingVideoMuted = m }
         if let v = volume { pendingVideoVolume = v }
-        if let s = seekSec, s.isFinite && s >= 0 { pendingVideoSeekSec = s }
-        if let pl = playing { pendingVideoPlaying = pl }
+        if let s = seekSec, s.isFinite && s >= 0 { pendingVideoSeekSec = s; lastNewVideoFrameAt = 0 }
+        if let pl = playing {
+            if pl != pendingVideoPlaying { lastNewVideoFrameAt = 0 }  // a pause or seek is not a freeze
+            pendingVideoPlaying = pl
+        }
 
         if let bd = boundedDecoder {
             if let m = muted { bd.setMuted(m) }
@@ -8216,6 +8234,24 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let bd = boundedDecoder {
             out["decoder"] = bd.diagSnapshot()
+        }
+        out["decoderKind"] = activeVideoDecoderKind()
+        out["slowLinkMobile"] = slowLinkMobileActive && player != nil
+        out["videoStallSec"] = (videoStallSec * 100.0).rounded() / 100.0
+        out["videoStallCount"] = videoStallCount
+        return out
+    }
+
+    /// Cheap per-poll video state for the eval slow-link hold (no Mirror walk, unlike metalResourceAccounting).
+    public func videoPlaybackDiag() -> [String: Any] {
+        var out: [String: Any] = [
+            "decoderKind": activeVideoDecoderKind(),
+            "slowLinkMobile": slowLinkMobileActive && player != nil,
+            "stallSec": (videoStallSec * 100.0).rounded() / 100.0,
+            "stallCount": videoStallCount
+        ]
+        if let pb = lastPixelBuffer {
+            out["frameW"] = CVPixelBufferGetWidth(pb)
         }
         return out
     }
@@ -9396,11 +9432,39 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     }
                 }
             }
+            if let mob = self.slowLinkMobileFallbackUrl(startedAt: startedAt) {
+                // The HD staging download keeps running; when it lands, the A4 handover swaps to it at a loop wrap.
+                self.slowLinkMobileActive = true
+                SpatialMemTrace.note("staging:fallback_mobile", device: self.device)
+                self.setupAvPlayerFallback(url: mob, requestedPixFmt: requestedPixFmt)
+                return
+            }
             SpatialMemTrace.note("staging:fallback_avplayer", device: self.device)
             self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
         }
         videoStagingFallbackTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Slow first play: when the HD staging download shows the link cannot carry the HD stream in real time, AVPlayer
+    /// starts on the much smaller mobile rendition instead of stalling on HD. Needs a looping SDR clip with a mobile
+    /// rendition; HD comes back through the A4 handover once staged. No bytes after the 1.2 s timer counts as slow.
+    /// The staging download keeps running after the fallback, so an HD AVPlayer would get about half the link: it
+    /// needs twice the HD bitrate to play without freezing.
+    private func slowLinkMobileFallbackUrl(startedAt: CFTimeInterval) -> URL? {
+        guard SpatialHdrMetalView.mobileFirstEnabled, SpatialHdrMetalView.stagingWaitEnabled,
+              !isHlgStream, loopPlayback,
+              !slowLinkMobileUrl.isEmpty, slowLinkMobileUrl != currentVideoUrl,
+              let mob = URL(string: slowLinkMobileUrl),
+              let task = videoStagingTask else { return nil }
+        let got = task.countOfBytesReceived
+        if got <= 0 { return mob }
+        let total = task.countOfBytesExpectedToReceive
+        let elapsed = CACurrentMediaTime() - startedAt
+        guard total > got, elapsed > 0.25, slowLinkClipDurationSec > 0.5 else { return nil }
+        let linkBytesPerSec = Double(got) / elapsed
+        let streamBytesPerSec = Double(total) / slowLinkClipDurationSec
+        return linkBytesPerSec < streamBytesPerSec * 2.0 ? mob : nil
     }
 
     /// Swap AVPlayer for the bounded decoder at a loop boundary; the decoder starts first so a failure keeps AVPlayer.
@@ -9423,6 +9487,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         oldPlayer.replaceCurrentItem(with: nil)
         player = nil
         videoOutput = nil
+        slowLinkMobileActive = false
         // Keep the last AVPlayer frame on screen until the decoder's first frame replaces it (no black flash).
         releaseCachedVideoTextures(clearPixelBuffer: false, flushCache: true)
         SpatialMemTrace.note("handover:bounded", device: device)
@@ -12404,6 +12469,17 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
         }
 
+        if gotNewFrame {
+            let nowT = CACurrentMediaTime()
+            if lastNewVideoFrameAt > 0, pendingVideoPlaying {
+                let gap = nowT - lastNewVideoFrameAt
+                if gap > 0.25 {
+                    videoStallSec += gap
+                    videoStallCount += 1
+                }
+            }
+            lastNewVideoFrameAt = nowT
+        }
         if !firstFrameTraced, lastPixelBuffer != nil {
             firstFrameTraced = true
             SpatialMemTrace.note("frame:first:\(activeVideoDecoderKind())", device: device)
@@ -13785,7 +13861,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 roomAssetLock.unlock()
                 if let cachedHit = cachedPanoHit {
                     activePanoTex = cachedHit.tex
-                    SpatialMemTrace.note("pano:cached", device: device)
                     activePanoKey = targetKey
                     activePanoRev = cachedHit.rev
                     activePanoErpFile = cachedHit.erpFile
@@ -13812,6 +13887,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     activeOutsideInf = false
                     activeFull3dArch = instantEntry?.full3dArch ?? false
                 }
+                if cachedPanoHit != nil { SpatialMemTrace.note("pano:cached", device: device) }
                 if !instantMeshes.isEmpty {
                     activeRoomMeshes = instantMeshes
                 }

@@ -145,6 +145,7 @@ public final class SpatialGameLoopRunner {
                 "nativePlayer": !disableNativePlayer,
                 "mediaThrottleMbps": mediaThrottleMbps ?? 0,
                 "stagingWait": SpatialHdrMetalView.stagingWaitEnabled,
+                "mobileFirst": SpatialHdrMetalView.mobileFirstEnabled,
                 "device": deviceMeta,
                 "peakPssMb": maxPss,
                 "finalPssMb": finalPss,
@@ -187,6 +188,9 @@ public final class SpatialGameLoopRunner {
             }
             if let sw = cfgJson["stagingWait"] as? NSNumber {
                 SpatialHdrMetalView.stagingWaitEnabled = sw.boolValue
+            }
+            if let mf = cfgJson["mobileFirst"] as? NSNumber {
+                SpatialHdrMetalView.mobileFirstEnabled = mf.boolValue
             }
             if let np = cfgJson["nativePlayer"] as? Bool, np == false {
                 disableNativePlayer = true
@@ -296,7 +300,12 @@ public final class SpatialGameLoopRunner {
             let clipStart = Date()
             var clipRec: [String: Any] = ["clipId": cid]
             NSLog("[SpatialGameLoop] Starting clip \(idx + 1)/\(clipIds.count): \(cid)")
-            let jsScript = buildClipScenarioScript(clipId: cid, isFirst: idx == 0, postBase: baseUrl)
+            let jsScript = buildClipScenarioScript(
+                clipId: cid,
+                isFirst: idx == 0,
+                postBase: baseUrl,
+                slowLinkHoldSec: (mediaThrottleMbps ?? 0) > 0 ? 12.0 : 0.0
+            )
             switch evalJsAsyncSyncWait(webView: wv, script: jsScript, timeoutSec: 180.0) {
             case .success(let resStr):
                 if let resData = resStr.data(using: .utf8),
@@ -633,15 +642,17 @@ public final class SpatialGameLoopRunner {
         return .failure(NSError(domain: "SpatialGameLoopRunner", code: -11, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting \(timeoutSec)s for JS eval\(suffix)"]))
     }
 
-    private func buildClipScenarioScript(clipId: String, isFirst: Bool, postBase: String) -> String {
+    private func buildClipScenarioScript(clipId: String, isFirst: Bool, postBase: String, slowLinkHoldSec: Double = 0) -> String {
         let qPostBase = Self.jsonStringLiteral(postBase)
         let qClip = Self.jsonStringLiteral(clipId)
         let firstBool = isFirst ? "true" : "false"
+        let holdLiteral = String(format: "%.1f", max(0, slowLinkHoldSec))
         return """
         const api = window.__MICRO6DOF_TEST__;
         const postBase = \(qPostBase);
         const targetClip = \(qClip);
         const isFirst = \(firstBool);
+        const slowLinkHoldSec = \(holdLiteral);
         const myEvalToken = typeof __myEvalToken === 'string' ? __myEvalToken : '';
         function assertEvalActive() {
           if (myEvalToken && window.__GCP_EVAL_ACTIVE_TOKEN__ !== myEvalToken) {
@@ -749,6 +760,38 @@ public final class SpatialGameLoopRunner {
           nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
 
+        // 1b. Slow-link hold (throttled runs only): keep the SDR first play going and sample the native decoder every
+        // 250 ms, so an A/B sees the freezes of a slow first play and whether the staged HD file takes over at a loop wrap.
+        if (slowLinkHoldSec > 0 && !isMinimalVmStub && isNativeActiveNow() && sd && typeof sd.getNativeHdrTime === 'function') {
+          window.__EVAL_STAGE__ = targetClip + ':1b_slow_link_hold';
+          const holdStart = performance.now();
+          const samples = [];
+          let boundedAtSec = -1;
+          while ((performance.now() - holdStart) / 1000 < slowLinkHoldSec) {
+            assertEvalActive();
+            let r = null;
+            try { r = await sd.getNativeHdrTime(); } catch (_e) {}
+            const v = (r && r.videoDiag) || {};
+            const t = Number(((performance.now() - holdStart) / 1000).toFixed(2));
+            samples.push({
+              t,
+              kind: String(v.decoderKind || ''),
+              w: Number(v.frameW || 0),
+              mob: Boolean(v.slowLinkMobile),
+              stallSec: Number(v.stallSec || 0),
+              stalls: Number(v.stallCount || 0),
+              ct: r ? Number(Number(r.currentTimeSec || 0).toFixed(2)) : -1
+            });
+            if (boundedAtSec < 0 && v.decoderKind === 'bounded_vt_decoder') boundedAtSec = t;
+            await new Promise(res => setTimeout(res, 250));
+          }
+          scenarios.slow_link_sdr_hold = {
+            holdSec: slowLinkHoldSec,
+            boundedAtSec,
+            final: samples.length ? samples[samples.length - 1] : null,
+            samples
+          };
+        }
         // 2. Mono Neutral HDR mode
         window.__EVAL_STAGE__ = targetClip + ':2_mono_hdr';
         await api.setHdrEnabled(true);

@@ -5050,6 +5050,11 @@ async function configureNativePlayerV2({
   const startSec = Number.isFinite(preserveTimeSec) ? preserveTimeSec : (state.nativeHdrTimeSec || 0);
   const canHevc10 = Boolean(canDecodeHevcMain10() || state.nativeCapabilities?.supportsHevcMain10);
   const isHlg = Boolean(effectiveHdr && hdrRemoteUrl && !preferMobile && canHevc10);
+  // Slow-link first play (iOS): with an SDR HD stream the native player may start on the mobile rendition while HD
+  // downloads, then switch to HD at a loop boundary. Duration lets it compare the link speed with the HD bitrate.
+  const slowLinkMobileUrl = (!preferMobile && !isHlg && mobileRemoteUrl) ? mobileRemoteUrl : '';
+  const clipDurationSec = Number(meta.source?.duration_s || meta.duration_s
+    || ((Number(meta.num_frames) > 0 && Number(meta.fps) > 0) ? Number(meta.num_frames) / Number(meta.fps) : 0)) || 0;
   window.__M6_LOAD_STEP__ = 'plugin_call';
   const res = await dispPlugin.configureNativePlayer({
     enabled: true,
@@ -5058,6 +5063,8 @@ async function configureNativePlayerV2({
     momentId: activeMomentId,
     videoUrl: (preferMobile && mobileRemoteUrl) ? mobileRemoteUrl : primaryRemoteUrl,
     hdrVideoUrl: isHlg ? hdrRemoteUrl : '',
+    mobileVideoUrl: slowLinkMobileUrl,
+    clipDurationSec,
     spzUrl: pickedSpz?.resolvedUrl || '',
     panoUrl: '',
     isHlgStream: isHlg,

@@ -747,7 +747,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "playerFailed": metalView.isPlayerFailed(),
                 "hasFrame": metalView.hasActiveFrame(),
                 "renderMode": metalView.currentRenderModeName(),
-                "splatCount": metalView.currentSplatCount()
+                "splatCount": metalView.currentSplatCount(),
+                "videoDiag": metalView.videoPlaybackDiag()
             ])
         }
     }
@@ -841,6 +842,10 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let videoUrl = call.getString("videoUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hdrVideoUrl = call.getString("hdrVideoUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let spzUrl = call.getString("spzUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // Mobile rendition of the same clip for a slow-link first play (front end sends it only with an SDR HD stream).
+        let mobileVideoUrl = call.getString("mobileVideoUrl")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawClipDurationSec = call.getDouble("clipDurationSec", 0.0)
+        let clipDurationSec = (rawClipDurationSec.isFinite && rawClipDurationSec > 0.0) ? rawClipDurationSec : 0.0
         let isHlgStream = call.getBool("isHlgStream", true)
         let viewMode = (call.getString("viewMode") ?? "mono").lowercased() == "sbs" ? "sbs" : "mono"
         let bulletMode = (call.getString("bulletMode") ?? "full").lowercased() == "scene" ? "scene" : "full"
@@ -876,7 +881,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     self.boundMetalView = metalView
                 }
             }
-            self.syncRemoteAssetBaseUrlsOnMain(metalView: metalView, extraMediaUrls: [videoUrl, hdrVideoUrl, spzUrl])
+            self.syncRemoteAssetBaseUrlsOnMain(metalView: metalView, extraMediaUrls: [videoUrl, hdrVideoUrl, spzUrl, mobileVideoUrl])
 
             self.splatLoadGeneration &+= 1
             let myGen = self.splatLoadGeneration
@@ -924,6 +929,8 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                     call.reject("videoUrl or hdrVideoUrl is required for ldi3 mode")
                     return
                 }
+                metalView.slowLinkMobileUrl = (!effectiveHlg && chosenUrl == videoUrl) ? mobileVideoUrl : ""
+                metalView.slowLinkClipDurationSec = clipDurationSec
                 vc.setWebViewTransparentForNativeHdr(true)
                 let cachedLocalMp4 = ProxyMediaRamCache.lookupCachedLocalMp4Url(forUrlString: chosenUrl)
                 if isEvalRun {
