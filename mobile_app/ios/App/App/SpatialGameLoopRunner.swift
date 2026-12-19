@@ -767,6 +767,7 @@ public final class SpatialGameLoopRunner {
           const holdStart = performance.now();
           const samples = [];
           let boundedAtSec = -1;
+          let lastDiag = {};
           while ((performance.now() - holdStart) / 1000 < slowLinkHoldSec) {
             assertEvalActive();
             let r = null;
@@ -780,14 +781,22 @@ public final class SpatialGameLoopRunner {
               mob: Boolean(v.slowLinkMobile),
               stallSec: Number(v.stallSec || 0),
               stalls: Number(v.stallCount || 0),
+              gap: Number(v.openGapSec || 0),
+              pl: Boolean(v.playing),
+              st: Boolean(v.avStall),
+              rate: Number.isFinite(Number(v.rate)) ? Number(v.rate) : -1,
               ct: r ? Number(Number(r.currentTimeSec || 0).toFixed(2)) : -1
             });
+            lastDiag = v;
             if (boundedAtSec < 0 && v.decoderKind === 'bounded_vt_decoder') boundedAtSec = t;
             await new Promise(res => setTimeout(res, 250));
           }
           scenarios.slow_link_sdr_hold = {
             holdSec: slowLinkHoldSec,
             boundedAtSec,
+            firstFrameSec: Number(lastDiag.firstFrameSec ?? -1),
+            fallback: String(lastDiag.fallback || ''),
+            fallbackAtSec: Number(lastDiag.fallbackAtSec ?? -1),
             final: samples.length ? samples[samples.length - 1] : null,
             samples
           };

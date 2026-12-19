@@ -5708,6 +5708,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var lastNewVideoFrameAt: CFTimeInterval = 0
     private var videoStallSec: Double = 0
     private var videoStallCount: Int = 0
+    /// Eval timeline of the current player setup: first-frame latency and which fallback (if any) the staging timer took.
+    private var playerSetupAt: CFTimeInterval = 0
+    private var firstFrameLatencySec: Double = -1
+    private var stagingFallbackKind: String = ""
+    private var stagingFallbackAtSec: Double = -1
+    /// AVPlayer fallback stall recovery. With automaticallyWaitsToMinimizeStalling = false a buffer underrun drops the
+    /// rate to 0 and AVPlayer never resumes by itself; the state emitter then reported it as a user pause, which the
+    /// page wrote back as a real pause (a slow first play froze for good).
+    private var avStallObserver: NSObjectProtocol?
+    private var avStallActive: Bool = false
+    private var avStallSince: CFTimeInterval = 0
+    private var avStallNextCheckAt: CFTimeInterval = 0
     private var pendingVideoSeekSec: Double = 0.0
     private var pendingVideoPlaying: Bool = true
     private var pendingVideoMuted: Bool = false
@@ -7797,10 +7809,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         playerSetupToken &+= 1
         pendingBoundedHandover = nil
         firstFrameTraced = false
-        slowLinkMobileActive = false
-        lastNewVideoFrameAt = 0
-        videoStallSec = 0
-        videoStallCount = 0
         if let obs = endObserver {
             NotificationCenter.default.removeObserver(obs)
             endObserver = nil
@@ -7821,6 +7829,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         videoStagingTask = nil
         videoStagingFallbackTimer?.cancel()
         videoStagingFallbackTimer = nil
+        slowLinkMobileActive = false
+        lastNewVideoFrameAt = 0
+        videoStallSec = 0
+        videoStallCount = 0
+        clearAvStallTracking()
+        firstFrameLatencySec = -1
+        stagingFallbackKind = ""
+        stagingFallbackAtSec = -1
         if let bd = boundedDecoder {
             bd.stopAndWait()
             boundedDecoder = nil
@@ -8244,12 +8260,25 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     /// Cheap per-poll video state for the eval slow-link hold (no Mirror walk, unlike metalResourceAccounting).
     public func videoPlaybackDiag() -> [String: Any] {
+        let now = CACurrentMediaTime()
+        // A freeze that is still going on counts too (videoStallSec only adds a gap once the next frame arrives).
+        let openGap = (pendingVideoPlaying && lastNewVideoFrameAt > 0) ? max(0, now - lastNewVideoFrameAt) : 0
+        let openStall = openGap > 0.25 ? openGap : 0
         var out: [String: Any] = [
             "decoderKind": activeVideoDecoderKind(),
             "slowLinkMobile": slowLinkMobileActive && player != nil,
-            "stallSec": (videoStallSec * 100.0).rounded() / 100.0,
-            "stallCount": videoStallCount
+            "stallSec": ((videoStallSec + openStall) * 100.0).rounded() / 100.0,
+            "stallCount": videoStallCount + (openStall > 0 ? 1 : 0),
+            "openGapSec": (openGap * 100.0).rounded() / 100.0,
+            "playing": pendingVideoPlaying,
+            "avStall": avStallActive,
+            "firstFrameSec": (firstFrameLatencySec * 100.0).rounded() / 100.0,
+            "fallback": stagingFallbackKind,
+            "fallbackAtSec": (stagingFallbackAtSec * 100.0).rounded() / 100.0
         ]
+        if let p = player {
+            out["rate"] = Double(p.rate)
+        }
         if let pb = lastPixelBuffer {
             out["frameW"] = CVPixelBufferGetWidth(pb)
         }
@@ -9265,6 +9294,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         guard let url = URL(string: urlString) else { return }
         currentVideoUrl = urlString
+        playerSetupAt = CACurrentMediaTime()
         pendingVideoSeekSec = seekSec
         pendingVideoPlaying = playing
         pendingVideoMuted = muted
@@ -9435,10 +9465,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             if let mob = self.slowLinkMobileFallbackUrl(startedAt: startedAt) {
                 // The HD staging download keeps running; when it lands, the A4 handover swaps to it at a loop wrap.
                 self.slowLinkMobileActive = true
+                self.stagingFallbackKind = "mobile"
+                self.stagingFallbackAtSec = CACurrentMediaTime() - startedAt
                 SpatialMemTrace.note("staging:fallback_mobile", device: self.device)
                 self.setupAvPlayerFallback(url: mob, requestedPixFmt: requestedPixFmt)
                 return
             }
+            self.stagingFallbackKind = "hd"
+            self.stagingFallbackAtSec = CACurrentMediaTime() - startedAt
             SpatialMemTrace.note("staging:fallback_avplayer", device: self.device)
             self.setupAvPlayerFallback(url: url, requestedPixFmt: requestedPixFmt)
         }
@@ -9467,6 +9501,61 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return linkBytesPerSec < streamBytesPerSec * 2.0 ? mob : nil
     }
 
+    private func clearAvStallTracking() {
+        if let obs = avStallObserver {
+            NotificationCenter.default.removeObserver(obs)
+            avStallObserver = nil
+        }
+        avStallActive = false
+        avStallSince = 0
+        avStallNextCheckAt = 0
+    }
+
+    /// Render-loop check at 4 Hz while the page wants playback. Detects an underrun (stall notification, or an empty
+    /// buffer at rate 0) and resumes once the item can keep up, its buffer is full, or 0.5 s (or the rest of the clip)
+    /// is buffered past the playhead; retries every 1.5 s anyway. A user pause clears it.
+    private func checkAvPlayerStall(_ p: AVPlayer) {
+        let now = CACurrentMediaTime()
+        guard now >= avStallNextCheckAt else { return }
+        avStallNextCheckAt = now + 0.25
+        guard renderMode == .videoPortal, let item = p.currentItem else { return }
+        guard pendingVideoPlaying else {
+            avStallActive = false  // the user paused: not a stall any more
+            return
+        }
+        if !avStallActive {
+            // Some underruns post no stall notification; an empty buffer at rate 0 while playing is the same stall.
+            if p.rate < 0.01, item.status == .readyToPlay, item.isPlaybackBufferEmpty {
+                avStallActive = true
+                avStallSince = now
+                SpatialMemTrace.note("avplayer:stalled", device: device)
+            }
+            return
+        }
+        if p.rate > 0.01 {
+            avStallActive = false  // AVPlayer resumed on its own
+            return
+        }
+        let cur = item.currentTime().seconds
+        guard cur.isFinite else { return }
+        var bufferedEnd = cur
+        for v in item.loadedTimeRanges {
+            let r = v.timeRangeValue
+            let s = r.start.seconds
+            let e = s + r.duration.seconds
+            if s.isFinite, e.isFinite, s <= cur + 0.05, e > bufferedEnd { bufferedEnd = e }
+        }
+        let dur = item.duration.seconds
+        let need = (dur.isFinite && dur > 0) ? min(0.5, max(0.0, dur - cur - 0.05)) : 0.5
+        let ready = item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull || (bufferedEnd - cur) >= need
+        if ready || now - avStallSince >= 1.5 {
+            avStallActive = false
+            avStallSince = now
+            applyPlayWithDesiredRate(p)
+            SpatialMemTrace.note(ready ? "avplayer:resumed" : "avplayer:retry", device: device)
+        }
+    }
+
     /// Swap AVPlayer for the bounded decoder at a loop boundary; the decoder starts first so a failure keeps AVPlayer.
     private func handoverAvPlayerToBoundedDecoder(_ fileUrl: URL, requestedPixFmt: OSType) -> Bool {
         guard renderMode == .videoPortal, boundedDecoder == nil, let oldPlayer = player else { return false }
@@ -9487,6 +9576,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         oldPlayer.replaceCurrentItem(with: nil)
         player = nil
         videoOutput = nil
+        clearAvStallTracking()
         slowLinkMobileActive = false
         // Keep the last AVPlayer frame on screen until the decoder's first frame replaces it (no black flash).
         releaseCachedVideoTextures(clearPixelBuffer: false, flushCache: true)
@@ -9534,6 +9624,18 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         p.isMuted = pendingVideoMuted
         p.volume = pendingVideoVolume
         self.player = p
+
+        clearAvStallTracking()
+        avStallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self, weak p] _ in
+            guard let self = self, let playerRef = p, self.player === playerRef else { return }
+            if !self.avStallActive { self.avStallSince = CACurrentMediaTime() }
+            self.avStallActive = true
+            SpatialMemTrace.note("avplayer:stalled", device: self.device)
+        }
 
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -9630,7 +9732,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         } else if let bd = boundedDecoder {
             playingNow = bd.isPlayingNow()
         } else if let p = player {
-            playingNow = p.rate > 0.01
+            // A buffering stall drops AVPlayer's rate to 0; report the intent so the page does not store a pause.
+            playingNow = p.rate > 0.01 || (avStallActive && pendingVideoPlaying)
         } else {
             playingNow = (videoStagingTask != nil) && pendingVideoPlaying
         }
@@ -12467,6 +12570,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     gotNewFrame = true
                 }
             }
+            if let p = player, pendingVideoPlaying || avStallActive {
+                checkAvPlayerStall(p)
+            }
         }
 
         if gotNewFrame {
@@ -12482,6 +12588,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if !firstFrameTraced, lastPixelBuffer != nil {
             firstFrameTraced = true
+            if playerSetupAt > 0 {
+                firstFrameLatencySec = CACurrentMediaTime() - playerSetupAt
+            }
             SpatialMemTrace.note("frame:first:\(activeVideoDecoderKind())", device: device)
         }
         guard let pb = lastPixelBuffer else {
