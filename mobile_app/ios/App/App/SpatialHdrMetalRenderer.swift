@@ -27,6 +27,50 @@ import Darwin
  *      ray-plane Apple Vision soft-feathered rounded portal
  *  - Supports BOTH Mono 6DoF and SBS VR Box stereo (with Brown-Conrady k1/k2 barrel distortion)
  */
+/// Cumulative CPU counters for the eval (`SpatialDisplay.getPerfCounters`): process CPU time (user + system, all
+/// threads of the app process; WebKit's web content process is not included) and the 3DGS CPU depth sort. The eval
+/// reads them before and after a window and reports the deltas. Recording costs two clock reads per sort.
+enum SpatialPerfCounters {
+    private static let lock = NSLock()
+    private static var sortCount: Int = 0
+    private static var sortTotalMs: Double = 0
+    private static var sortMaxMs: Double = 0
+    private static var sortLastPoints: Int = 0
+
+    static func recordSort(ms: Double, points: Int) {
+        lock.lock()
+        sortCount += 1
+        sortTotalMs += ms
+        if ms > sortMaxMs { sortMaxMs = ms }
+        sortLastPoints = points
+        lock.unlock()
+    }
+
+    static func processCpuSec() -> Double {
+        var ru = rusage()
+        guard getrusage(RUSAGE_SELF, &ru) == 0 else { return -1 }
+        let user = Double(ru.ru_utime.tv_sec) + Double(ru.ru_utime.tv_usec) / 1_000_000.0
+        let sys = Double(ru.ru_stime.tv_sec) + Double(ru.ru_stime.tv_usec) / 1_000_000.0
+        return user + sys
+    }
+
+    static func snapshot() -> [String: Any] {
+        let cpu = processCpuSec()
+        let wall = CACurrentMediaTime()
+        lock.lock()
+        let out: [String: Any] = [
+            "cpuSec": cpu,
+            "wallSec": wall,
+            "sortCount": sortCount,
+            "sortTotalMs": sortTotalMs,
+            "sortMaxMs": sortMaxMs,
+            "sortLastPoints": sortLastPoints
+        ]
+        lock.unlock()
+        return out
+    }
+}
+
 /// Eval-only memory timeline: (t, event, metalMb = MTLDevice.currentAllocatedSize, physMb = phys_footprint) at key
 /// native events plus a 2 s heartbeat, so a GCP run shows which step adds memory. No-op outside GCP eval runs.
 enum SpatialMemTrace {
@@ -17796,6 +17840,8 @@ private enum SpzCodec {
     ) {
         let n = positions.count
         guard n > 0 else { return }
+        let sortT0 = CACurrentMediaTime()
+        defer { SpatialPerfCounters.recordSort(ms: (CACurrentMediaTime() - sortT0) * 1000.0, points: n) }
         if counts.count != 65536 {
             counts = Array(repeating: 0, count: 65536)
         }

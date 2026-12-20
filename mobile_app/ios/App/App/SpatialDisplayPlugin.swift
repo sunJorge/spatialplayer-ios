@@ -26,6 +26,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "setDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayMetrics", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getPerfCounters", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setHdrMode", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setScreenBrightness", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "configureNativeHdrPortal", returnType: CAPPluginReturnPromise),
@@ -1499,6 +1500,11 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "activeOrientation": activeStr
             ])
         }
+    }
+
+    /// Cumulative CPU counters (process CPU time, 3DGS sort); the eval reports deltas over its bench windows.
+    @objc func getPerfCounters(_ call: CAPPluginCall) {
+        call.resolve(SpatialPerfCounters.snapshot())
     }
 
     @objc func getDisplayMetrics(_ call: CAPPluginCall) {

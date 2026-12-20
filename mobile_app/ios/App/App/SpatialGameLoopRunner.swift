@@ -664,6 +664,27 @@ public final class SpatialGameLoopRunner {
           }
         }
         const sd = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.SpatialDisplay;
+        async function perfCounters() {
+          try {
+            return (sd && typeof sd.getPerfCounters === 'function') ? await sd.getPerfCounters() : null;
+          } catch (_e) {
+            return null;
+          }
+        }
+        // Native CPU over a window: cpuPct = app-process CPU time / wall time (100 = one core busy).
+        function perfDelta(a, b) {
+          if (!a || !b) return null;
+          const wall = Number(b.wallSec) - Number(a.wallSec);
+          if (!(wall > 0) || !(Number(a.cpuSec) >= 0) || !(Number(b.cpuSec) >= 0)) return null;
+          const sorts = Number(b.sortCount) - Number(a.sortCount);
+          return {
+            wallSec: +wall.toFixed(3),
+            cpuPct: +(((Number(b.cpuSec) - Number(a.cpuSec)) / wall) * 100).toFixed(1),
+            sorts: sorts,
+            sortMeanMs: sorts > 0 ? +((Number(b.sortTotalMs) - Number(a.sortTotalMs)) / sorts).toFixed(2) : null,
+            sortPoints: Number(b.sortLastPoints) || 0
+          };
+        }
         function isNativeActiveNow() {
           const root = document.documentElement;
           return Boolean(root && (root.classList.contains('native-hdr-metal-active') || root.classList.contains('native-player-active')));
@@ -747,12 +768,15 @@ public final class SpatialGameLoopRunner {
         const sdrPng = await captureEvalPngDataUrl();
         const sdrFile = targetClip + '__mono_neutral_sdr.png';
         const sdrUp = await uploadPng(sdrFile, sdrPng);
+        const sdrPerf0 = await perfCounters();
         const sdrBench = await api.runRealtimeBench(1.6);
+        const sdrPerf = perfDelta(sdrPerf0, await perfCounters());
         const sdrStats = api.getStats();
         const sdrCov = api.readCoverageStats ? api.readCoverageStats() : null;
         scenarios.mono_neutral_sdr = {
           frameFile: sdrUp.saved ? sdrFile : null,
           bench: sdrBench,
+          nativePerf: sdrPerf,
           uncoveredPixels: (sdrCov && Number.isFinite(sdrCov.uncoveredPixels)) ? sdrCov.uncoveredPixels : (sdrStats.uncoveredPixels || 0),
           interiorPixels: (sdrCov && Number.isFinite(sdrCov.interiorPixels)) ? sdrCov.interiorPixels : (sdrStats.interiorPixels || 0),
           deviceTier: sdrStats.deviceTier || 'unknown',
@@ -960,11 +984,14 @@ public final class SpatialGameLoopRunner {
         const sbsPng = await captureEvalPngDataUrl();
         const sbsFile = targetClip + '__sbs_vr_stereo.png';
         const sbsUp = await uploadPng(sbsFile, sbsPng);
+        const sbsPerf0 = await perfCounters();
         const sbsBench = await api.runRealtimeBench(1.6);
+        const sbsPerf = perfDelta(sbsPerf0, await perfCounters());
         const sbsCov = api.measureStereoCoverage ? api.measureStereoCoverage() : null;
         scenarios.sbs_vr_stereo = {
           frameFile: sbsUp.saved ? sbsFile : null,
           bench: sbsBench,
+          nativePerf: sbsPerf,
           stereoCoverage: sbsCov,
           nativeMetrics: window.__LAST_NATIVE_CAPTURE_METRICS__ || null
         };
@@ -983,6 +1010,7 @@ public final class SpatialGameLoopRunner {
           const btPng = await captureEvalPngDataUrl();
           const btFile = targetClip + '__bullet_3dgs_closeup.png';
           const btUp = await uploadPng(btFile, btPng);
+          const btPerf0 = await perfCounters();
           const btDeltas = [];
           const btT0 = performance.now();
           let btPrev = btT0;
@@ -997,6 +1025,7 @@ public final class SpatialGameLoopRunner {
             };
             requestAnimationFrame(tick);
           });
+          const btPerf = perfDelta(btPerf0, await perfCounters());
           // Capture post-sweep frame & Metal nativeMetrics (FPS, p95FrameMs, droppedFrames)
           await captureEvalPngDataUrl();
           const postMetrics = window.__LAST_NATIVE_CAPTURE_METRICS__ || null;
@@ -1027,6 +1056,7 @@ public final class SpatialGameLoopRunner {
               ? Number(postMetrics.droppedFrames)
               : null,
             bulletState: btState,
+            nativePerf: btPerf,
             nativeMetrics: postMetrics
           };
           await api.exitBulletTime();
