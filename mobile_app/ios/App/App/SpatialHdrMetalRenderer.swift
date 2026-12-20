@@ -14473,10 +14473,28 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             var seenMeshFetchKeys: Set<String> = []
             // Prefer the KTX2 copy of a map when the manifest lists one and the GPU has ASTC;
             // the JPEG is then fetched only if the KTX2 fails (see loadRoomMeshTexture below).
+            // Local first: when the JPEG is already on the device (the bundled default scene, or a
+            // room cached before KTX2 existed) and the KTX2 is not, the JPEG is used, so a KTX2 never
+            // costs a network wait or a re-download.
             let useKtx2 = SpzCodec.ktx2Enabled && dev.supportsFamily(.apple2)
+            var ktx2Choice: [String: Bool] = [:]
+            func preferKtx2(_ jpgPath: String, _ ktx2Path: String?) -> Bool {
+                guard useKtx2, let k = ktx2Path, !k.isEmpty else { return false }
+                if let c = ktx2Choice[k] { return c }
+                let jpgLocal = !jpgPath.isEmpty &&
+                    SpzCodec.assetIsLocal(relativePath: jpgPath, defaultExt: "jpg", cacheRev: roomCacheRev)
+                let c = !jpgLocal || SpzCodec.assetIsLocal(relativePath: k, defaultExt: "ktx2", cacheRev: roomCacheRev)
+                ktx2Choice[k] = c
+                return c
+            }
             func meshMapFetch(_ jpgPath: String, _ ktx2Path: String?) -> (String, String) {
-                if useKtx2, let k = ktx2Path, !k.isEmpty { return (k, "ktx2") }
+                if preferKtx2(jpgPath, ktx2Path), let k = ktx2Path { return (k, "ktx2") }
                 return (jpgPath, "jpg")
+            }
+            for mSpec in meshSpecs {  // file checks happen here, outside roomAssetLock
+                _ = preferKtx2(mSpec.texture, mSpec.textureKtx2)
+                _ = preferKtx2(mSpec.normal ?? "", mSpec.normalKtx2)
+                _ = preferKtx2(mSpec.orm ?? "", mSpec.ormKtx2)
             }
             self.roomAssetLock.lock()
             for mSpec in meshSpecs {
@@ -14551,7 +14569,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             var meshTexJpegCount = 0
             let meshLoadT0 = CACurrentMediaTime()
             func loadRoomMeshTexture(jpgPath: String, ktx2Path: String?, maxSide: Int) -> MTLTexture? {
-                if useKtx2, let k = ktx2Path, !k.isEmpty {
+                if preferKtx2(jpgPath, ktx2Path), let k = ktx2Path {
                     let memoKey = "k|\(k)|\(maxSide)"
                     if let hit = meshTexMemo[memoKey] { return hit }
                     if let kData = resolveMeshAsset(k, defaultExt: "ktx2"),
@@ -17959,6 +17977,27 @@ private enum SpzCodec {
         let targetPath = target.path
         guard targetPath.hasPrefix(rootStd + "/") else { return nil }
         return target
+    }
+
+    /// True when the asset is served without the network: a disk-cache copy at this revision or a
+    /// bundled copy whose revision matches (steps 1-2 of loadAssetDataWithSourceSync, without reading it).
+    static func assetIsLocal(relativePath: String, defaultExt: String?, cacheRev: String) -> Bool {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("http://"), !trimmed.hasPrefix("https://") else { return false }
+        let cleanExpectedRev = sanitizeCacheRev(cacheRev)
+        if !cleanExpectedRev.isEmpty, let dUrl = cachedAssetFileUrl(relativePath: trimmed, defaultExt: defaultExt) {
+            let size = ((try? FileManager.default.attributesOfItem(atPath: dUrl.path))?[.size] as? NSNumber)?.intValue ?? 0
+            if size > 0 {
+                let storedRev = (try? String(contentsOf: dUrl.appendingPathExtension("rev"), encoding: .utf8))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if storedRev == cleanExpectedRev { return true }
+            }
+        }
+        guard bundleAssetUrl(relativePath: trimmed, defaultExt: defaultExt) != nil else { return false }
+        if cleanExpectedRev.isEmpty { return true }
+        let info = bundledRevForAsset(relativePath: trimmed)
+        if let exactVer = info.exactVersion, !exactVer.isEmpty { return cleanExpectedRev == exactVer }
+        return (!info.rev.isEmpty && cleanExpectedRev == info.rev) || info.allVersions.contains(cleanExpectedRev)
     }
 
     private static func readCachedAssetData(fileUrl: URL, expectedRev: String) -> (exactHit: Data?, fallbackData: Data?, storedRev: String) {

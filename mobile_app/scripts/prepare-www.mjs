@@ -148,9 +148,6 @@ function buildOfflineRoomAssetFilter(assetsDir) {
         addRef(firstNonEmptyField(room, ['depth', 'depthFile', 'depthUrl', 'depth_url', 'depthMap']));
         addRef(firstNonEmptyField(room, ['alive', 'aliveMask', 'aliveFile', 'aliveUrl']));
         addRef(firstNonEmptyField(room, ['sky', 'skyPlate', 'skyFile', 'skyUrl']));
-        // KTX2 (XUASTC) copies of room maps, see tools/micro6dof/build_room_ktx2.py
-        addRef(room.erpKtx2);
-        addRef(room.skyKtx2);
         for (const p of Array.isArray(room.props) ? room.props : []) {
           addRef(firstNonEmptyField(p, ['file', 'image', 'url', 'texture', 'src']));
         }
@@ -159,9 +156,6 @@ function buildOfflineRoomAssetFilter(assetsDir) {
           addRef(firstNonEmptyField(m, ['texture', 'albedo', 'textureFile', 'textureUrl', 'texture_url', 'albedoFile', 'albedoUrl']));
           addRef(firstNonEmptyField(m, ['normal', 'normalFile', 'normalUrl', 'normal_url', 'normalMap']));
           addRef(firstNonEmptyField(m, ['orm', 'ormFile', 'ormUrl', 'orm_url', 'ormMap']));
-          addRef(m.textureKtx2);
-          addRef(m.normalKtx2);
-          addRef(m.ormKtx2);
         }
       }
       if (refs.size > 0) bundledRefs = refs;
