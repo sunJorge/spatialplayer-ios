@@ -5306,6 +5306,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activePanoRev: String = ""
     private var activePanoErpFile: String = ""
     private var loadingPanoKey: String = ""
+    // ensurePanoTextureForEnv runs every frame. When a room load settles without its panorama
+    // (offline, HTTP 404, decode failure) the next attempt waits 2, 4, 8, 16, 32, then 60 s,
+    // instead of starting on the next frame (that re-requested the files ~50 times a second).
+    private var panoRetryAfterSec: [String: Double] = [:]
+    private var panoFailStreak: [String: Int] = [:]
     private var activeAliveTex: MTLTexture?
     private var activeSkyTex: MTLTexture?
     private var activeSkyBand: SIMD2<Float> = .zero
@@ -7714,6 +7719,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 guard let self = self else { return }
                 self.activeRoomLoadSettledEnvId = ""
                 self.avatarFailedRetryAfterSec.removeAll()
+                self.panoRetryAfterSec.removeAll()
+                self.panoFailStreak.removeAll()
                 if self.isActive && !self.v2EnvId.isEmpty {
                     let spec = self.resolveEnvSpec(self.v2EnvId)
                     let isCustomCandidate = (SpzCodec.canonicalBuiltinEnvId(self.v2EnvId) == nil)
@@ -14093,6 +14100,21 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if !forceReload && loadingPanoKey == targetKey {
             return
         }
+        if !forceReload && !pendingCustomLookup && activeRoomLoadSettledEnvId == targetKey
+            && !targetExpectedErp.isEmpty && !activePanoMatchesManifest {
+            // The last load of this room settled without its panorama: retry after a back-off.
+            let now = CACurrentMediaTime()
+            guard let retryAt = panoRetryAfterSec[targetKey] else {
+                let streak = min((panoFailStreak[targetKey] ?? 0) + 1, 6)
+                panoFailStreak[targetKey] = streak
+                panoRetryAfterSec[targetKey] = now + min(60.0, pow(2.0, Double(streak)))
+                return
+            }
+            if now < retryAt {
+                return
+            }
+            panoRetryAfterSec.removeValue(forKey: targetKey)
+        }
 
         if forceReload {
             activeRoomLoadSettledEnvId = ""
@@ -14384,6 +14406,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         guard self.roomLoadGeneration == myGen else { return }
                         self.activePanoTex = loadedErp
                         self.activePanoKey = canonicalId
+                        self.panoFailStreak.removeValue(forKey: canonicalId)
+                        self.panoRetryAfterSec.removeValue(forKey: canonicalId)
                         self.activePanoRev = roomCacheRev
                         self.activePanoErpFile = erpFile
                         self.activeAliveTex = finalAliveTex

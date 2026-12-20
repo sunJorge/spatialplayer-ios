@@ -1890,6 +1890,25 @@ public final class SpatialGameLoopRunner {
             await api.setViewMode('mono');
             if (typeof api.setVideoBgRemoved === 'function') { api.setVideoBgRemoved(false); }
             await waitRoomReady14('cozy_pink_bedroom');
+            // Native room/avatar state for A/B diagnosis of the bedroom frames (plain values only).
+            async function nativeStateSnap14() {
+              try {
+                const st = await sd.setViewConfig({});
+                const ps = st && st.poseState;
+                if (!ps) return null;
+                const keep = ['environmentId', 'envDim', 'panoLoaded', 'aliveLoaded', 'skyLoaded', 'activePanoKey',
+                  'meshesLoaded', 'activeMeshesCount', 'expectedMeshesCount', 'meshLoadStats', 'subjectRoomGain',
+                  'subjectWbRgb', 'subjectLighting', 'hasSh9', 'activeRoomHasDepthMesh', 'roomShellIdxCount',
+                  'exactRoomBox', 'immersiveTheater', 'videoBgRemoved', 'showAvatarsInVr', 'activeAvatarsCount',
+                  'loadedAvatarsCount', 'loadedAvatarIds', 'avatarSpeechActive', 'full3dArch', 'frameLock'];
+                const o = { tMs: Math.round(performance.now()) };
+                for (const k of keep) { if (k in ps) o[k] = ps[k]; }
+                return o;
+              } catch (e) {
+                return { error: String((e && e.message) || e) };
+              }
+            }
+            const avStateRoomReady = await nativeStateSnap14();
             const monoPose = { x: 0.0, y: -0.15, z: 0.90, yawDeg: 0, pitchDeg: -10, rollDeg: 0 };
             api.setHeadPose(monoPose);
             const lanInst = (typeof api.addAvatar === 'function')
@@ -1971,6 +1990,15 @@ public final class SpatialGameLoopRunner {
             const avMonoT0Up = await uploadPng(avMonoT0File, avMonoT0Png);
             const pssAfterAvMonoT0 = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.physFootprintMb : null;
             const memAfterAvMonoT0 = window.__LAST_NATIVE_CAPTURE_METRICS__ ? window.__LAST_NATIVE_CAPTURE_METRICS__.memoryBreakdown : null;
+            const avCapT0 = window.__LAST_NATIVE_CAPTURE_METRICS__ || null;
+            const avNativeMetricsT0 = avCapT0 ? {
+              headPos: avCapT0.headPos || null,
+              maxP3Luma: avCapT0.maxP3Luma,
+              meanShadowLuma: avCapT0.meanShadowLuma,
+              activeBackend: avCapT0.activeBackend || null,
+              fps: avCapT0.fps
+            } : null;
+            const avStateT0 = await nativeStateSnap14();
 
             // Advance ~1.1s so wave skeleton animation + mouth viseme shape + exterior sky/foliage advance cleanly
             await new Promise((r) => setTimeout(r, 1100));
@@ -2174,6 +2202,9 @@ public final class SpatialGameLoopRunner {
               bothAvatarsLoaded,
               loadedAvatarIds,
               avatarLoadSources,
+              stateRoomReady: avStateRoomReady,
+              stateAtT0: avStateT0,
+              nativeMetricsT0: avNativeMetricsT0,
               openHumanoidFromBundle,
               nativeSpeechBridgeOk,
               nativeSpeechSpeakRes,
