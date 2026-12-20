@@ -5230,6 +5230,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var evalReadbackBytes: Int = 0
     private var evalReadbackBpr: Int = 0
     private var pendingCaptureCompletions: [(Bool, (Result<(pngData: Data, width: Int, height: Int, metrics: [String: Any]), Error>) -> Void)] = []
+    /// Bumped whenever pending captures are served or failed; a capture's timeout only fires for its own batch.
+    private var captureDrainGen: UInt64 = 0
 
     private var bgVertBuf: MTLBuffer?
     private var bgIdxBuf: MTLBuffer?
@@ -9171,25 +9173,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             )))
             return
         }
-        let tokenIdx = pendingCaptureCompletions.count
+        let genAtRequest = captureDrainGen
         pendingCaptureCompletions.append((includeOverlay, completion))
         SpatialMemTrace.note("cap:req", device: device)
         if displayLink == nil {
             startDisplayLink()
         }
+        // The timer only fails the batch this request joined. It used to compare list indices, so a timer left by an
+        // earlier capture that had already been served could fail a newer request whenever the eval issued captures
+        // less than 1.5 s apart.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self = self else { return }
-            if tokenIdx < self.pendingCaptureCompletions.count && !self.pendingCaptureCompletions.isEmpty {
-                let drained = self.pendingCaptureCompletions
-                self.pendingCaptureCompletions.removeAll()
-                let err = NSError(
-                    domain: "SpatialHdrMetalView",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for active Metal frame"]
-                )
-                for (_, cb) in drained {
-                    cb(.failure(err))
-                }
+            guard self.captureDrainGen == genAtRequest, !self.pendingCaptureCompletions.isEmpty else { return }
+            let drained = self.pendingCaptureCompletions
+            self.pendingCaptureCompletions.removeAll()
+            self.captureDrainGen &+= 1
+            let sinceFrameMs = self.lastDisplayLinkSec > 0 ? Int((CACurrentMediaTime() - self.lastDisplayLinkSec) * 1000.0) : -1
+            let err = NSError(
+                domain: "SpatialHdrMetalView",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for active Metal frame (last frame \(sinceFrameMs) ms ago)"]
+            )
+            for (_, cb) in drained {
+                cb(.failure(err))
             }
         }
     }
@@ -9210,6 +9216,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         vrOverlayLock.unlock()
         let drained = pendingCaptureCompletions
         pendingCaptureCompletions.removeAll()
+        captureDrainGen &+= 1
         if !drained.isEmpty {
             let err = NSError(domain: "SpatialHdrMetalView", code: -3, userInfo: [NSLocalizedDescriptionKey: "Renderer stopped"])
             for (_, cb) in drained { cb(.failure(err)) }
@@ -9730,6 +9737,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         if pendingCaptureCompletions.isEmpty { return [] }
         let items = pendingCaptureCompletions
         pendingCaptureCompletions.removeAll()
+        captureDrainGen &+= 1
         return items
     }
 
@@ -16745,6 +16753,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let idx = min(sorted.count - 1, Int(Double(sorted.count) * 0.95))
             p95FrameMs = (sorted[idx] * 100.0).rounded() / 100.0
         }
+        // Same 180-frame window: the longest frame and how many frames missed a vsync (> 25 ms), to tell a few
+        // hitches (for example around the eval's own PNG transfers) from slow frames throughout.
+        let maxFrameMs = ((deltasCopy.max() ?? 0.0) * 100.0).rounded() / 100.0
+        let longFrames = deltasCopy.reduce(0) { $0 + ($1 > 25.0 ? 1 : 0) }
         stateLock.lock()
         let opticsSnapCopy = lastOpticsState.valid ? lastOpticsState.toDictionary() : lastOpticsSnapshot
         stateLock.unlock()
@@ -16792,6 +16804,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                         "edrHeadroom": Double(liveHeadroom),
                         "fps": fpsNow,
                         "p95FrameMs": p95FrameMs,
+                        "maxFrameMs": maxFrameMs,
+                        "longFrames": longFrames,
                         "droppedFrames": Int(droppedCopy),
                         "usingNativeRenderer": isNativeV2,
                         "activeBackend": isNativeV2 ? "metal_hdr" : "legacy_metal",
