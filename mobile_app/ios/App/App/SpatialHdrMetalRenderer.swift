@@ -10,6 +10,7 @@ import VideoToolbox
 import IOSurface
 import simd
 import Compression
+import SpatialKtx2
 import Darwin
 
 /**
@@ -5313,6 +5314,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var activeRoomMeshes: [LoadedRoomMesh] = []
     private var activeRoomMeshesEnvId: String = ""
     private var activeRoomMeshesAllLoaded: Bool = false
+    private var activeRoomMeshLoadStats: [String: Any] = [:]
     private var activeRoomLoadSettledEnvId: String = ""
     private var roomMeshCache: [String: CachedRoomMeshAsset] = [:] // keyed by "\(envId)|\(meshId)", guarded by roomAssetLock
     private var roomMeshCacheRoomOrder: [String] = []
@@ -5703,6 +5705,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     public var slowLinkClipDurationSec: Double = 0
     /// Eval A/B switch for the slow-link mobile start (eval_config.json `mobileFirst`); production always true.
     public static var mobileFirstEnabled: Bool = true
+    // Room KTX2 maps (Basis XUASTC -> ASTC) on/off; off loads every room's JPEG maps (eval A/B, fallback).
+    public static var roomKtx2Enabled: Bool {
+        get { SpzCodec.ktx2Enabled }
+        set { SpzCodec.ktx2Enabled = newValue }
+    }
     private var slowLinkMobileActive: Bool = false
     /// Eval freeze accounting: gaps over 0.25 s between new video frames while playing, since the last player setup.
     private var lastNewVideoFrameAt: CFTimeInterval = 0
@@ -6156,6 +6163,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         snap["meshesLoaded"] = (expectedMeshCount == 0) || (activeRoomMeshesEnvId == curEnvSpec.canonicalId && activeRoomMeshesAllLoaded)
         snap["activeMeshesCount"] = activeRoomMeshes.count
         snap["expectedMeshesCount"] = expectedMeshCount
+        snap["meshLoadStats"] = activeRoomMeshLoadStats
         snap["snowAmt"] = Double(activeSnowAmt)
         snap["rainAmt"] = Double(activeRainAmt)
         snap["outsideInf"] = activeOutsideInf
@@ -14463,6 +14471,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             // 4. Prefetch all uncached 3D volumetric furniture mesh & PBR map assets concurrently (6-way parallel)
             var meshFetchJobs: [(key: String, relPath: String, defaultExt: String)] = []
             var seenMeshFetchKeys: Set<String> = []
+            // Prefer the KTX2 copy of a map when the manifest lists one and the GPU has ASTC;
+            // the JPEG is then fetched only if the KTX2 fails (see loadRoomMeshTexture below).
+            let useKtx2 = SpzCodec.ktx2Enabled && dev.supportsFamily(.apple2)
+            func meshMapFetch(_ jpgPath: String, _ ktx2Path: String?) -> (String, String) {
+                if useKtx2, let k = ktx2Path, !k.isEmpty { return (k, "ktx2") }
+                return (jpgPath, "jpg")
+            }
             self.roomAssetLock.lock()
             for mSpec in meshSpecs {
                 let cacheKey = "\(canonicalId)|\(mSpec.id)"
@@ -14478,9 +14493,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
                 let candidates: [(String, String)] = [
                     (mSpec.mesh, "sm3d"),
-                    (mSpec.texture, "jpg"),
-                    (normPath, "jpg"),
-                    (ormPath, "jpg")
+                    meshMapFetch(mSpec.texture, mSpec.textureKtx2),
+                    meshMapFetch(normPath, mSpec.normalKtx2),
+                    meshMapFetch(ormPath, mSpec.ormKtx2)
                 ]
                 for (relPath, defExt) in candidates where !relPath.isEmpty {
                     let fk = "\(relPath)|\(defExt)"
@@ -14527,6 +14542,40 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                     cacheRev: roomCacheRev,
                     allowStaleDiskFallback: allowStaleDiskForRoom
                 )
+            }
+
+            // One decode per distinct map in this load: rooms reuse maps across meshes
+            // (left/right nightstands, chair pairs), which used to be decoded and held twice.
+            var meshTexMemo: [String: MTLTexture] = [:]
+            var meshTexKtx2Count = 0
+            var meshTexJpegCount = 0
+            let meshLoadT0 = CACurrentMediaTime()
+            func loadRoomMeshTexture(jpgPath: String, ktx2Path: String?, maxSide: Int) -> MTLTexture? {
+                if useKtx2, let k = ktx2Path, !k.isEmpty {
+                    let memoKey = "k|\(k)|\(maxSide)"
+                    if let hit = meshTexMemo[memoKey] { return hit }
+                    if let kData = resolveMeshAsset(k, defaultExt: "ktx2"),
+                       let tex = SpzCodec.loadKtx2TextureSync(device: dev, data: kData, maxSide: maxSide) {
+                        meshTexMemo[memoKey] = tex
+                        meshTexKtx2Count += 1
+                        return tex
+                    }
+                }
+                guard !jpgPath.isEmpty else { return nil }
+                let memoKey = "j|\(jpgPath)|\(maxSide)"
+                if let hit = meshTexMemo[memoKey] { return hit }
+                guard let data = resolveMeshAsset(jpgPath, defaultExt: "jpg"),
+                      let tex = SpzCodec.loadTextureFromDataSync(
+                        device: dev,
+                        data: data,
+                        maxWidth: maxSide,
+                        maxHeight: maxSide,
+                        generateMipmaps: true,
+                        commandQueue: uploadQueue
+                      ) else { return nil }
+                meshTexMemo[memoKey] = tex
+                meshTexJpegCount += 1
+                return tex
             }
 
             // Assemble real 3D volumetric furniture meshes (.sm3d v1/v2 + albedo/normal/ORM mipmapped PBR maps) in deterministic meshSpecs order
@@ -14587,42 +14636,12 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 }
                 guard let vb = vbOpt, let ib = ibOpt else { continue }
 
-                var albedoTexOpt: MTLTexture? = nil
-                if !mSpec.texture.isEmpty,
-                   let texData = resolveMeshAsset(mSpec.texture, defaultExt: "jpg") {
-                    albedoTexOpt = SpzCodec.loadTextureFromDataSync(
-                        device: dev,
-                        data: texData,
-                        maxWidth: budget.maxMeshAlbedoSide,
-                        maxHeight: budget.maxMeshAlbedoSide,
-                        generateMipmaps: true,
-                        commandQueue: uploadQueue
-                    )
-                }
-                var normalTexOpt: MTLTexture? = nil
-                if !normPath.isEmpty,
-                   let nData = resolveMeshAsset(normPath, defaultExt: "jpg") {
-                    normalTexOpt = SpzCodec.loadTextureFromDataSync(
-                        device: dev,
-                        data: nData,
-                        maxWidth: budget.maxMeshNormalSide,
-                        maxHeight: budget.maxMeshNormalSide,
-                        generateMipmaps: true,
-                        commandQueue: uploadQueue
-                    )
-                }
-                var ormTexOpt: MTLTexture? = nil
-                if !ormPath.isEmpty,
-                   let oData = resolveMeshAsset(ormPath, defaultExt: "jpg") {
-                    ormTexOpt = SpzCodec.loadTextureFromDataSync(
-                        device: dev,
-                        data: oData,
-                        maxWidth: budget.maxMeshOrmSide,
-                        maxHeight: budget.maxMeshOrmSide,
-                        generateMipmaps: true,
-                        commandQueue: uploadQueue
-                    )
-                }
+                let albedoTexOpt: MTLTexture? = mSpec.texture.isEmpty ? nil : loadRoomMeshTexture(
+                    jpgPath: mSpec.texture, ktx2Path: mSpec.textureKtx2, maxSide: budget.maxMeshAlbedoSide)
+                let normalTexOpt: MTLTexture? = normPath.isEmpty ? nil : loadRoomMeshTexture(
+                    jpgPath: normPath, ktx2Path: mSpec.normalKtx2, maxSide: budget.maxMeshNormalSide)
+                let ormTexOpt: MTLTexture? = ormPath.isEmpty ? nil : loadRoomMeshTexture(
+                    jpgPath: ormPath, ktx2Path: mSpec.ormKtx2, maxSide: budget.maxMeshOrmSide)
 
                 let albedoComplete = mSpec.texture.isEmpty || (albedoTexOpt != nil)
                 let normalComplete = normPath.isEmpty || (normalTexOpt != nil)
@@ -14711,11 +14730,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
 
             let allMeshesLoaded = (loadedMeshes.count == meshSpecs.count) && !hasMissingMeshTexture
+            // Telemetry for the eval: decode+upload time of this load and GPU bytes of the
+            // distinct mesh maps now resident (KTX2/ASTC vs JPEG/RGBA8).
+            var seenMeshTex = Set<ObjectIdentifier>()
+            var meshTexBytes = 0
+            for m in loadedMeshes {
+                for t in [m.albedoTexture, m.normalTexture, m.ormTexture].compactMap({ $0 })
+                where seenMeshTex.insert(ObjectIdentifier(t)).inserted {
+                    meshTexBytes += t.allocatedSize
+                }
+            }
+            let meshLoadStats: [String: Any] = [
+                "envId": canonicalId,
+                "loadMs": ((CACurrentMediaTime() - meshLoadT0) * 1000.0).rounded(),
+                "ktx2": meshTexKtx2Count,
+                "jpeg": meshTexJpegCount,
+                "texMb": (Double(meshTexBytes) / 1_048_576.0 * 10.0).rounded() / 10.0,
+            ]
             DispatchQueue.main.async {
                 guard self.roomLoadGeneration == myGen else { return }
                 if self.loadingPanoKey == targetKey || self.loadingPanoKey == canonicalId {
                     self.loadingPanoKey = ""
                 }
+                self.activeRoomMeshLoadStats = meshLoadStats
                 self.activeRoomShellEnvId = canonicalId
                 self.activeRoomMeshes = loadedMeshes
                 self.activeRoomMeshesEnvId = canonicalId
@@ -16946,6 +16983,11 @@ private struct RoomMeshSpec: Sendable {
     let scale: Float
     let shadowRadiusM: Float
     let bakedGi: Bool
+    // Optional KTX2 (XUASTC -> native ASTC) copies of the three maps; the JPEG
+    // paths above stay the fallback (older manifests, decode failure, no ASTC).
+    let textureKtx2: String?
+    let normalKtx2: String?
+    let ormKtx2: String?
 
     init(
         id: String,
@@ -16957,7 +16999,10 @@ private struct RoomMeshSpec: Sendable {
         yawDeg: Float,
         scale: Float,
         shadowRadiusM: Float,
-        bakedGi: Bool = false
+        bakedGi: Bool = false,
+        textureKtx2: String? = nil,
+        normalKtx2: String? = nil,
+        ormKtx2: String? = nil
     ) {
         self.id = id
         self.mesh = mesh
@@ -16969,6 +17014,9 @@ private struct RoomMeshSpec: Sendable {
         self.scale = scale
         self.shadowRadiusM = shadowRadiusM
         self.bakedGi = bakedGi
+        self.textureKtx2 = textureKtx2
+        self.normalKtx2 = normalKtx2
+        self.ormKtx2 = ormKtx2
     }
 }
 
@@ -18775,7 +18823,10 @@ private enum SpzCodec {
                         yawDeg: yawDeg,
                         scale: scale,
                         shadowRadiusM: shadowR,
-                        bakedGi: bakedGi
+                        bakedGi: bakedGi,
+                        textureKtx2: manifestString(md, ["textureKtx2"]),
+                        normalKtx2: manifestString(md, ["normalKtx2"]),
+                        ormKtx2: manifestString(md, ["ormKtx2"])
                     ))
                 }
             }
@@ -19407,6 +19458,91 @@ private enum SpzCodec {
                     curW = nextW
                     curH = nextH
                     curPixels = nextPixels
+                }
+            }
+            return tex
+        }
+    }
+
+    // KTX2 room textures (Basis Universal XUASTC LDR, built by tools/micro6dof/build_room_ktx2.py)
+    // are transcoded straight to native ASTC blocks: they stay compressed on the GPU
+    // (6x6 blocks = 3.56 bits/pixel vs 32 for RGBA8) and skip the JPEG decode + resize.
+    // maxSide keeps the JPEG path's per-class size cap by starting at the first mip level
+    // that fits. Blocks are uploaded as non-sRGB ASTC, matching the rgba8Unorm JPEG path.
+    // Returns nil on any problem so callers fall back to the JPEG.
+    static var ktx2Enabled: Bool = true
+
+    static func astcPixelFormat(blockWidth: UInt32, blockHeight: UInt32) -> MTLPixelFormat? {
+        switch (blockWidth, blockHeight) {
+        case (4, 4): return .astc_4x4_ldr
+        case (5, 4): return .astc_5x4_ldr
+        case (5, 5): return .astc_5x5_ldr
+        case (6, 5): return .astc_6x5_ldr
+        case (6, 6): return .astc_6x6_ldr
+        case (8, 5): return .astc_8x5_ldr
+        case (8, 6): return .astc_8x6_ldr
+        case (8, 8): return .astc_8x8_ldr
+        case (10, 5): return .astc_10x5_ldr
+        case (10, 6): return .astc_10x6_ldr
+        case (10, 8): return .astc_10x8_ldr
+        case (10, 10): return .astc_10x10_ldr
+        case (12, 10): return .astc_12x10_ldr
+        case (12, 12): return .astc_12x12_ldr
+        default: return nil
+        }
+    }
+
+    static func loadKtx2TextureSync(device: MTLDevice, data: Data, maxSide: Int) -> MTLTexture? {
+        guard ktx2Enabled, data.count >= 80, device.supportsFamily(.apple2) else { return nil }
+        return data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> MTLTexture? in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            var info = SpatialKtx2Info()
+            guard let handle = spatial_ktx2_open(base, raw.count, &info) else { return nil }
+            defer { spatial_ktx2_close(handle) }
+            guard info.levels >= 1, info.isSrgb == 0,
+                  let fmt = astcPixelFormat(blockWidth: info.blockWidth, blockHeight: info.blockHeight) else {
+                return nil
+            }
+            let cap = UInt32(max(1, maxSide))
+            var first: UInt32 = 0
+            while first + 1 < info.levels && max(info.width >> first, info.height >> first) > cap {
+                first += 1
+            }
+            var top = SpatialKtx2Level()
+            guard spatial_ktx2_level(handle, first, &top) == 1, top.width > 0, top.height > 0 else { return nil }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: fmt,
+                width: Int(top.width),
+                height: Int(top.height),
+                mipmapped: false
+            )
+            desc.mipmapLevelCount = Int(info.levels - first)
+            desc.usage = .shaderRead
+            desc.storageMode = .shared
+            guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+            var scratch = [UInt8]()
+            for lvl in first..<info.levels {
+                var lv = SpatialKtx2Level()
+                guard spatial_ktx2_level(handle, lvl, &lv) == 1 else { return nil }
+                let mip = Int(lvl - first)
+                // Metal derives every mip size from the top level; the file must agree.
+                guard Int(lv.width) == max(1, Int(top.width) >> mip),
+                      Int(lv.height) == max(1, Int(top.height) >> mip) else { return nil }
+                let bytes = Int(lv.blocksX) * Int(lv.blocksY) * 16
+                if scratch.count < bytes { scratch = [UInt8](repeating: 0, count: bytes) }
+                let ok = scratch.withUnsafeMutableBytes { dst -> Bool in
+                    guard let p = dst.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                    return spatial_ktx2_transcode_astc(handle, lvl, p, bytes) == 1
+                }
+                guard ok else { return nil }
+                scratch.withUnsafeBytes { src in
+                    guard let p = src.baseAddress else { return }
+                    tex.replace(
+                        region: MTLRegionMake2D(0, 0, Int(lv.width), Int(lv.height)),
+                        mipmapLevel: mip,
+                        withBytes: p,
+                        bytesPerRow: Int(lv.blocksX) * 16
+                    )
                 }
             }
             return tex

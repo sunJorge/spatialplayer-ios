@@ -192,6 +192,10 @@ public final class SpatialGameLoopRunner {
             if let mf = cfgJson["mobileFirst"] as? NSNumber {
                 SpatialHdrMetalView.mobileFirstEnabled = mf.boolValue
             }
+            if let k2 = cfgJson["ktx2"] as? NSNumber {
+                // A/B switch for room KTX2 maps (default on): 0 loads every room's JPEG maps.
+                SpatialHdrMetalView.roomKtx2Enabled = k2.boolValue
+            }
             if let np = cfgJson["nativePlayer"] as? Bool, np == false {
                 disableNativePlayer = true
             } else if let npNum = cfgJson["nativePlayer"] as? NSNumber, npNum.intValue == 0 {
@@ -1416,6 +1420,13 @@ public final class SpatialGameLoopRunner {
             fullRoomRes.alpineDeckSkyLoaded = deckSkyLoaded;
             fullRoomRes.alpineDeckEnvDimApplied = deckEnvDimApplied;
             fullRoomRes.alpineDeckMeshesLoaded = Boolean(deckPs && deckPs.meshesLoaded !== false);
+            // Mesh-map decode/upload time + resident GPU MB per room (KTX2/ASTC vs JPEG/RGBA8 A/B).
+            fullRoomRes.meshLoadStats = {
+              bedroom: (bedPs && bedPs.meshLoadStats) || null,
+              villa: (rVillaMono && rVillaMono.poseState && rVillaMono.poseState.meshLoadStats) || null,
+              alpineDeck: (deckPs && deckPs.meshLoadStats) || null,
+              snowCabin: (cabinPs && cabinPs.meshLoadStats) || null
+            };
             fullRoomRes.vrHandoffRollDeg = Math.round(vrHandoffRollDeg * 1000) / 1000;
             fullRoomRes.vrHandoffPosRetained = vrHandoffPosRetained;
             fullRoomRes.airWall = awState;
