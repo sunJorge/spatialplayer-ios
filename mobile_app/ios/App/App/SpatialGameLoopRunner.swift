@@ -150,6 +150,7 @@ public final class SpatialGameLoopRunner {
                 "peakPssMb": maxPss,
                 "finalPssMb": finalPss,
                 "finalMemoryBreakdown": finalMem,
+                "nativePerfCounters": SpatialPerfCounters.snapshot(),
                 "clips": clipReports
             ]
             if let fErr = fatalErrorMsg {

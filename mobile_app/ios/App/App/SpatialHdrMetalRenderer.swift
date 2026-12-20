@@ -37,6 +37,18 @@ enum SpatialPerfCounters {
     private static var sortMaxMs: Double = 0
     private static var sortLastPoints: Int = 0
 
+    private static var httpErrors: [String: Int] = [:]
+
+    /// Counts HTTP error responses by source, status and path (eval diagnostics; at most 256 distinct keys).
+    static func noteHttpError(source: String, status: Int, path: String) {
+        let key = "\(source) \(status) \(path.prefix(160))"
+        lock.lock()
+        if httpErrors[key] != nil || httpErrors.count < 256 {
+            httpErrors[key, default: 0] += 1
+        }
+        lock.unlock()
+    }
+
     static func recordSort(ms: Double, points: Int) {
         lock.lock()
         sortCount += 1
@@ -64,7 +76,9 @@ enum SpatialPerfCounters {
             "sortCount": sortCount,
             "sortTotalMs": sortTotalMs,
             "sortMaxMs": sortMaxMs,
-            "sortLastPoints": sortLastPoints
+            "sortLastPoints": sortLastPoints,
+            "httpErrorsTop": httpErrors.sorted { $0.value > $1.value }.prefix(12).map { e -> [String: Any] in ["key": e.key, "count": e.value] },
+            "httpErrorsTotal": httpErrors.values.reduce(0, +)
         ]
         lock.unlock()
         return out

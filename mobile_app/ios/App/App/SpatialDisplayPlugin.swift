@@ -3748,6 +3748,9 @@ private final class ProxyConnectionHandler: @unchecked Sendable {
 
         if let http = response as? HTTPURLResponse {
             statusCode = http.statusCode
+            if statusCode >= 400 {
+                SpatialPerfCounters.noteHttpError(source: "proxy_upstream", status: statusCode, path: http.url?.path ?? "?")
+            }
             headerLines.append("HTTP/1.1 \(statusCode) \(ProxyConnectionHandler.httpReasonPhrase(for: statusCode))")
 
             var lowerHeaderMap: [String: String] = [:]

@@ -411,7 +411,10 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         return true
     }
 
+    private var statsPath: String = ""
+
     private func handleRequest(method: String, target: String, headers: [String: String], body: Data) {
+        statsPath = "\(method) " + (target.split(separator: "?").first.map(String.init) ?? target)
         if method == "OPTIONS" {
             sendSimpleResponse(status: 204, reason: "No Content", contentType: "text/plain", body: Data())
             return
@@ -743,6 +746,9 @@ private final class EvalConnectionHandler: @unchecked Sendable {
         body: Data,
         headOnly: Bool = false
     ) {
+        if status >= 400 {
+            SpatialPerfCounters.noteHttpError(source: "eval_server", status: status, path: statsPath)
+        }
         let hdrs = [
             "HTTP/1.1 \(status) \(reason)",
             "Content-Type: \(contentType)",
