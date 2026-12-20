@@ -25,7 +25,13 @@ let package = Package(
                 "basisu/transcoder/basisu_transcoder.cpp",
                 "basisu/zstd/zstddeclib.c",
             ],
-            publicHeadersPath: "include"
+            publicHeadersPath: "include",
+            // The iOS CI builds (and the IPA that ships) use the Debug configuration, which compiles this
+            // transcoder at -O0 with asserts on: room maps then loaded about 3.5x slower than the JPEG path
+            // on an iPhone 16 Pro. The transcoder is always built optimized and without asserts (the
+            // Android CMake build does the same).
+            cSettings: [.define("NDEBUG"), .unsafeFlags(["-O3"])],
+            cxxSettings: [.define("NDEBUG"), .unsafeFlags(["-O3"])]
         )
     ],
     cxxLanguageStandard: .cxx17
