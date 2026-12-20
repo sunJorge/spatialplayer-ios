@@ -356,7 +356,11 @@ jobs:
             -scheme App \
             -clonedSourcePackagesDirPath "$SPM_CACHE_DIR"
 
-          echo "=== Running Unsigned xcodebuild archive (Configuration: $BUILD_CONFIG, CODE_SIGNING_ALLOWED=NO) ==="
+          # Swift packages built from source (the Capgo updater plugin) ignore project.pbxproj and follow the
+          # configuration, so a Debug archive compiled them at -Onone. The App target is already -O + whole-module
+          # in Debug (project.pbxproj); these command-line settings give every source package the same. Capacitor
+          # and Cordova are prebuilt xcframeworks and are not recompiled. DEBUG stays defined.
+          echo "=== Running Unsigned xcodebuild archive (Configuration: $BUILD_CONFIG, CODE_SIGNING_ALLOWED=NO, Swift -O for all source targets) ==="
           xcodebuild archive \
             -project mobile_app/ios/App/App.xcodeproj \
             -scheme App \
@@ -365,6 +369,9 @@ jobs:
             -destination "generic/platform=iOS" \
             -archivePath "$ARCHIVE_PATH" \
             -clonedSourcePackagesDirPath "$SPM_CACHE_DIR" \
+            SWIFT_OPTIMIZATION_LEVEL=-O \
+            SWIFT_COMPILATION_MODE=wholemodule \
+            ENABLE_TESTABILITY=NO \
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO \
             SKIP_INSTALL=NO \
