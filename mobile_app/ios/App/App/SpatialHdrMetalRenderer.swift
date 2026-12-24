@@ -5278,6 +5278,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var depthTex: MTLTexture?
     private var stereoColorTex: MTLTexture?
     private var stereoDepthTex: MTLTexture?
+    private var msaaColorTex: MTLTexture?
+    private var msaaDepthTex: MTLTexture?
     private var offscreenW: Int = 0
     private var offscreenH: Int = 0
 
@@ -7119,6 +7121,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         let blDesc = MTLRenderPipelineDescriptor()
+        blDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         blDesc.vertexFunction = ldiVs
         blDesc.fragmentFunction = ldiFs
         blDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7134,6 +7137,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.ldiBlendPipeline = try dev.makeRenderPipelineState(descriptor: blDesc)
 
         let ldiOpDesc = MTLRenderPipelineDescriptor()
+        ldiOpDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         ldiOpDesc.vertexFunction = ldiVs
         ldiOpDesc.fragmentFunction = ldiFs
         ldiOpDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7143,6 +7147,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.ldiOpaquePipeline = try dev.makeRenderPipelineState(descriptor: ldiOpDesc)
 
         let wallDesc = MTLRenderPipelineDescriptor()
+        wallDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         wallDesc.vertexFunction = wallVs
         wallDesc.fragmentFunction = wallFs
         wallDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7164,6 +7169,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.distortPipeline = try dev.makeRenderPipelineState(descriptor: distDesc)
 
         let splatResDesc = MTLRenderPipelineDescriptor()
+        splatResDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         splatResDesc.vertexFunction = quadVs
         splatResDesc.fragmentFunction = splatResFs
         splatResDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7179,6 +7185,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.splatResolvePipeline = try dev.makeRenderPipelineState(descriptor: splatResDesc)
 
         let roomDesc = MTLRenderPipelineDescriptor()
+        roomDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         roomDesc.vertexFunction = quadVs
         roomDesc.fragmentFunction = roomFs
         roomDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7187,6 +7194,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomBackdropPipeline = try dev.makeRenderPipelineState(descriptor: roomDesc)
 
         let shellDesc = MTLRenderPipelineDescriptor()
+        shellDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         shellDesc.vertexFunction = shellVs
         shellDesc.fragmentFunction = shellFs
         shellDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7195,6 +7203,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomShellPipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
 
         let pdcDesc = MTLRenderPipelineDescriptor()
+        pdcDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         pdcDesc.vertexFunction = pdcVs
         pdcDesc.fragmentFunction = pdcFs
         pdcDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7204,6 +7213,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.portalDepthClearPipeline = try dev.makeRenderPipelineState(descriptor: pdcDesc)
 
         let meshDesc = MTLRenderPipelineDescriptor()
+        meshDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         meshDesc.vertexFunction = meshVs
         meshDesc.fragmentFunction = meshFs
         meshDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7213,6 +7223,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomMeshPipeline = try dev.makeRenderPipelineState(descriptor: meshDesc)
 
         let meshDepthLayerDesc = MTLRenderPipelineDescriptor()
+        meshDepthLayerDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         meshDepthLayerDesc.vertexFunction = meshVs
         meshDepthLayerDesc.fragmentFunction = nil
         meshDepthLayerDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7222,6 +7233,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomMeshDepthLayerPipeline = try dev.makeRenderPipelineState(descriptor: meshDepthLayerDesc)
 
         let shellDepthLayerDesc = MTLRenderPipelineDescriptor()
+        shellDepthLayerDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         shellDepthLayerDesc.vertexFunction = shellVs
         shellDepthLayerDesc.fragmentFunction = nil
         shellDepthLayerDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7232,6 +7244,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         if let avatarVs = lib.makeFunction(name: "avatarMeshVertexMain") {
             let avDesc = MTLRenderPipelineDescriptor()
+            avDesc.rasterSampleCount = Self.sceneSampleCount(dev)
             avDesc.vertexFunction = avatarVs
             avDesc.fragmentFunction = meshFs
             avDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7254,6 +7267,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         let propDesc = MTLRenderPipelineDescriptor()
+        propDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         propDesc.vertexFunction = wQuadVs
         propDesc.fragmentFunction = propFs
         propDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7269,6 +7283,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomPropPipeline = try dev.makeRenderPipelineState(descriptor: propDesc)
 
         let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         shadowDesc.vertexFunction = wQuadVs
         shadowDesc.fragmentFunction = shadowFs
         shadowDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7284,6 +7299,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.floorShadowPipeline = try dev.makeRenderPipelineState(descriptor: shadowDesc)
 
         let vrQuadDesc = MTLRenderPipelineDescriptor()
+        vrQuadDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         vrQuadDesc.vertexFunction = wQuadVs
         vrQuadDesc.fragmentFunction = vrQuadFs
         vrQuadDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7299,6 +7315,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.vrOverlayQuadPipeline = try dev.makeRenderPipelineState(descriptor: vrQuadDesc)
 
         let vrRetDesc = MTLRenderPipelineDescriptor()
+        vrRetDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         vrRetDesc.vertexFunction = wQuadVs
         vrRetDesc.fragmentFunction = vrRetFs
         vrRetDesc.colorAttachments[0].pixelFormat = layerPixelFormat
@@ -7358,6 +7375,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         let blDesc = MTLRenderPipelineDescriptor()
+        blDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         blDesc.vertexFunction = ldiVs
         blDesc.fragmentFunction = ldiFs
         blDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7373,6 +7391,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.ldiBlendFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: blDesc)
 
         let ldiOpF16Desc = MTLRenderPipelineDescriptor()
+        ldiOpF16Desc.rasterSampleCount = Self.sceneSampleCount(dev)
         ldiOpF16Desc.vertexFunction = ldiVs
         ldiOpF16Desc.fragmentFunction = ldiFs
         ldiOpF16Desc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7382,6 +7401,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.ldiOpaqueFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: ldiOpF16Desc)
 
         let wallDesc = MTLRenderPipelineDescriptor()
+        wallDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         wallDesc.vertexFunction = wallVs
         wallDesc.fragmentFunction = wallFs
         wallDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7397,6 +7417,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.frustumWallFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: wallDesc)
 
         let splatResDesc = MTLRenderPipelineDescriptor()
+        splatResDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         splatResDesc.vertexFunction = quadVs
         splatResDesc.fragmentFunction = splatResFs
         splatResDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7412,6 +7433,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.splatResolveFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: splatResDesc)
 
         let roomDesc = MTLRenderPipelineDescriptor()
+        roomDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         roomDesc.vertexFunction = quadVs
         roomDesc.fragmentFunction = roomFs
         roomDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7420,6 +7442,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomBackdropFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: roomDesc)
 
         let shellDesc = MTLRenderPipelineDescriptor()
+        shellDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         shellDesc.vertexFunction = shellVs
         shellDesc.fragmentFunction = shellFs
         shellDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7428,6 +7451,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomShellFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDesc)
 
         let shellDepthF16Desc = MTLRenderPipelineDescriptor()
+        shellDepthF16Desc.rasterSampleCount = Self.sceneSampleCount(dev)
         shellDepthF16Desc.vertexFunction = shellVs
         shellDepthF16Desc.fragmentFunction = nil
         shellDepthF16Desc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7437,6 +7461,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomShellDepthFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shellDepthF16Desc)
 
         let meshDepthF16Desc = MTLRenderPipelineDescriptor()
+        meshDepthF16Desc.rasterSampleCount = Self.sceneSampleCount(dev)
         meshDepthF16Desc.vertexFunction = meshVs
         meshDepthF16Desc.fragmentFunction = nil
         meshDepthF16Desc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7446,6 +7471,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomMeshDepthFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: meshDepthF16Desc)
 
         let pdcDesc = MTLRenderPipelineDescriptor()
+        pdcDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         pdcDesc.vertexFunction = pdcVs
         pdcDesc.fragmentFunction = pdcFs
         pdcDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7455,6 +7481,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.portalDepthClearFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: pdcDesc)
 
         let meshDesc = MTLRenderPipelineDescriptor()
+        meshDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         meshDesc.vertexFunction = meshVs
         meshDesc.fragmentFunction = meshFs
         meshDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7465,6 +7492,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         if let avatarVs = lib.makeFunction(name: "avatarMeshVertexMain") {
             let avDesc = MTLRenderPipelineDescriptor()
+            avDesc.rasterSampleCount = Self.sceneSampleCount(dev)
             avDesc.vertexFunction = avatarVs
             avDesc.fragmentFunction = meshFs
             avDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7475,6 +7503,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
 
         let propDesc = MTLRenderPipelineDescriptor()
+        propDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         propDesc.vertexFunction = wQuadVs
         propDesc.fragmentFunction = propFs
         propDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7490,6 +7519,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.roomPropFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: propDesc)
 
         let shadowDesc = MTLRenderPipelineDescriptor()
+        shadowDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         shadowDesc.vertexFunction = wQuadVs
         shadowDesc.fragmentFunction = shadowFs
         shadowDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7505,6 +7535,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.floorShadowFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: shadowDesc)
 
         let vrQuadDesc = MTLRenderPipelineDescriptor()
+        vrQuadDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         vrQuadDesc.vertexFunction = wQuadVs
         vrQuadDesc.fragmentFunction = vrQuadFs
         vrQuadDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -7520,6 +7551,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         self.vrOverlayQuadFloat16Pipeline = try dev.makeRenderPipelineState(descriptor: vrQuadDesc)
 
         let vrRetDesc = MTLRenderPipelineDescriptor()
+        vrRetDesc.rasterSampleCount = Self.sceneSampleCount(dev)
         vrRetDesc.vertexFunction = wQuadVs
         vrRetDesc.fragmentFunction = vrRetFs
         vrRetDesc.colorAttachments[0].pixelFormat = .rgba16Float
@@ -9744,12 +9776,45 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
+    private var pacingHigh = false
+    private var pacingSlowSinceSec: Double = 0
+    private var pacingRetryAfterSec: Double = 0
+    private var pacingCheckedSec: Double = 0
+
+    /// 120 Hz head tracking in the VR box on ProMotion phones (the video itself keeps its own rate).
+    /// Falls back to 60 Hz when hot, in low power mode, or when the phone cannot hold the rate; no device list.
+    private func updateFramePacing(link: CADisplayLink, stereo: Bool, nowSec: Double) {
+        guard nowSec - pacingCheckedSec >= 0.5 || (pacingHigh && !stereo) else { return }
+        pacingCheckedSec = nowSec
+        let info = ProcessInfo.processInfo
+        let cool = info.thermalState == .nominal || info.thermalState == .fair
+        let maxHz = (window?.screen ?? UIScreen.main).maximumFramesPerSecond
+        var want = stereo && maxHz >= 120 && cool && !info.isLowPowerModeEnabled && nowSec >= pacingRetryAfterSec
+            && info.environment["SPATIAL_HZ"] != "60"
+        if want && pacingHigh && measuredFps < 100 {
+            if pacingSlowSinceSec <= 0 { pacingSlowSinceSec = nowSec }
+            if nowSec - pacingSlowSinceSec > 3.0 {
+                pacingRetryAfterSec = nowSec + 120
+                want = false
+            }
+        } else {
+            pacingSlowSinceSec = 0
+        }
+        guard want != pacingHigh else { return }
+        pacingHigh = want
+        pacingSlowSinceSec = 0
+        link.preferredFrameRateRange = want
+            ? CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
+            : CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+    }
+
     private func startDisplayLink() {
         if displayLink != nil { return }
         let dl = CADisplayLink(target: self, selector: #selector(onDisplayLink(_:)))
         if #available(iOS 15.0, *) {
             dl.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
         }
+        pacingHigh = false
         dl.add(to: .main, forMode: .common)
         self.displayLink = dl
     }
@@ -12594,6 +12659,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 emitPlayerStateIfNeeded(force: false)
                 return
             }
+            updateFramePacing(link: link, stereo: false, nowSec: nowSec)
             renderSplat3dgsFrame(device: dev, queue: queue, state: state)
             emitPlayerStateIfNeeded(force: false)
             return
@@ -12609,6 +12675,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             emitPlayerStateIfNeeded(force: false)
             return
         }
+
+        updateFramePacing(link: link, stereo: fs.viewMode == "sbs", nowSec: nowSec)
 
         guard let cache = textureCache,
               let blPipe = ldiBlendPipeline,
@@ -13730,8 +13798,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         passDesc.stencilAttachment.loadAction = .clear
         passDesc.stencilAttachment.storeAction = .dontCare
         passDesc.stencilAttachment.clearStencil = 0
+        let sceneTargetsReady = attachSceneMsaa(passDesc, target: targetColorTex, device: dev)
 
-        if let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) {
+        if sceneTargetsReady, let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) {
             if isSbs {
                 let halfW = drawW / 2
                 let rightW = drawW - halfW
@@ -15938,12 +16007,13 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         p2Desc.stencilAttachment.loadAction = .clear
         p2Desc.stencilAttachment.storeAction = .dontCare
         p2Desc.stencilAttachment.clearStencil = 0
+        let sceneTargetsReady = attachSceneMsaa(p2Desc, target: targetColorTex, device: dev)
 
         let frameRoomLightCtx3d = (use3dRoomShell && !activeRoomMeshes.isEmpty)
             ? buildRoomMeshLightingContext(envCanonicalId: envSpec.canonicalId, envErpTex: hasPano ? activePanoTex : nil, hasEnv: hasPano)
             : nil
 
-        if let enc2 = cmdBuf.makeRenderCommandEncoder(descriptor: p2Desc) {
+        if sceneTargetsReady, let enc2 = cmdBuf.makeRenderCommandEncoder(descriptor: p2Desc) {
             enc2.setCullMode(.none)
 
             let invRtW = 1.0 / Float(max(1, rtW))
@@ -16666,6 +16736,46 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     }
 
     private var offscreenPixelFormat: MTLPixelFormat = .invalid
+
+    /// 4x MSAA for the scene passes: room and furniture edges shimmer when a VR box lens magnifies them.
+    /// Needs memoryless multisample targets (A11+), so nothing is stored in DRAM. SPATIAL_MSAA=0 turns it off for A/B runs.
+    private static func sceneSampleCount(_ device: MTLDevice) -> Int {
+        if ProcessInfo.processInfo.environment["SPATIAL_MSAA"] == "0" { return 1 }
+        return device.supportsFamily(.apple4) && device.supportsTextureSampleCount(4) ? 4 : 1
+    }
+
+    /// Points a scene pass at the multisample targets and resolves into `target`. The pipelines carry the same sample count,
+    /// so a failed allocation must skip the frame: returns false then.
+    private func attachSceneMsaa(_ pass: MTLRenderPassDescriptor, target: MTLTexture, device: MTLDevice) -> Bool {
+        let samples = Self.sceneSampleCount(device)
+        guard samples > 1 else { return true }
+        func make(_ fmt: MTLPixelFormat) -> MTLTexture? {
+            let d = MTLTextureDescriptor()
+            d.textureType = .type2DMultisample
+            d.pixelFormat = fmt
+            d.width = target.width
+            d.height = target.height
+            d.sampleCount = samples
+            d.usage = .renderTarget
+            d.storageMode = .memoryless
+            if let t = device.makeTexture(descriptor: d) { return t }
+            d.storageMode = .private
+            return device.makeTexture(descriptor: d)
+        }
+        if msaaColorTex?.width != target.width || msaaColorTex?.height != target.height || msaaColorTex?.pixelFormat != target.pixelFormat {
+            msaaColorTex = make(target.pixelFormat)
+        }
+        if msaaDepthTex?.width != target.width || msaaDepthTex?.height != target.height {
+            msaaDepthTex = make(.depth32Float_stencil8)
+        }
+        guard let c = msaaColorTex, let z = msaaDepthTex else { return false }
+        pass.colorAttachments[0].texture = c
+        pass.colorAttachments[0].resolveTexture = target
+        pass.colorAttachments[0].storeAction = .multisampleResolve
+        pass.depthAttachment.texture = z
+        pass.stencilAttachment.texture = z
+        return true
+    }
 
     private func ensureOffscreenTextures(device: MTLDevice, w: Int, h: Int, needStereoColor: Bool, pixelFormat: MTLPixelFormat) {
         let stereoFmt: MTLPixelFormat = .rgba16Float
