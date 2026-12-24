@@ -527,6 +527,7 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 110,
       k1: 0.14,
       k2: 0.04,
+      chroma: 1.0,
       windowDistM: 1.40,
       windowScale: 1.00,
     }),
@@ -542,6 +543,7 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 92,
       k1: 0.0,
       k2: 0.0,
+      chroma: 1.0,
       windowDistM: 1.40,
       windowScale: 1.00,
     }),
@@ -557,6 +559,7 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 94,
       k1: 0.06,
       k2: 0.02,
+      chroma: 1.0,
       windowDistM: 1.40,
       windowScale: 1.00,
     }),
@@ -572,6 +575,7 @@ export const VR_OPTICAL_PRESETS = Object.freeze([
       fovDeg: 88,
       k1: 0.0,
       k2: 0.0,
+      chroma: 0.0, // folded (mirror) optics have almost no lateral colour
       windowDistM: 1.45,
       windowScale: 1.00,
     }),
@@ -585,6 +589,7 @@ export const DEFAULT_VR_CALIB = Object.freeze({
   fovDeg: 92,
   k1: 0,
   k2: 0,
+  chroma: 1.0, // lens colour-fringe correction, 1 = single plastic lens
   windowDistM: 1.40,
   windowScale: 1.00,
   stereoScale: 1.0,
@@ -664,6 +669,7 @@ export function sanitizeVrCalib(raw, base = DEFAULT_VR_CALIB) {
     fovDeg: Math.round(clampNum(src.fovDeg, 74, 110, b.fovDeg)),
     k1: +clampNum(src.k1, -0.15, 0.45, b.k1).toFixed(2),
     k2: +clampNum(src.k2, -0.15, 0.25, b.k2).toFixed(2),
+    chroma: +clampNum(src.chroma, 0, 2, b.chroma ?? DEFAULT_VR_CALIB.chroma).toFixed(2),
     windowDistM: +clampNum(src.windowDistM, 0.65, 2.50, b.windowDistM).toFixed(2),
     windowScale: +clampNum(src.windowScale, 0.60, 2.00, b.windowScale).toFixed(2),
     stereoScale: +clampNum(src.stereoScale, 0.50, 2.00, b.stereoScale).toFixed(2),
@@ -1199,6 +1205,7 @@ export class Micro6dofVrBoxUi {
       fov: byId('calib-fov'), fovVal: byId('calib-fov-val'),
       k1: byId('calib-k1'), k1Val: byId('calib-k1-val'),
       k2: byId('calib-k2'), k2Val: byId('calib-k2-val'),
+      chroma: byId('calib-chroma'), chromaVal: byId('calib-chroma-val'),
       winDist: byId('calib-win-dist'), winDistVal: byId('calib-win-dist-val'),
       winScale: byId('calib-win-scale'), winScaleVal: byId('calib-win-scale-val'),
       stereoScale: byId('calib-stereo'), stereoScaleVal: byId('calib-stereo-val'),
@@ -1227,6 +1234,7 @@ export class Micro6dofVrBoxUi {
       if (e.fov) { e.fov.value = String(c.fovDeg); e.fovVal.textContent = `${c.fovDeg}°`; }
       if (e.k1) { e.k1.value = String(c.k1); e.k1Val.textContent = c.k1.toFixed(2); }
       if (e.k2) { e.k2.value = String(c.k2); e.k2Val.textContent = c.k2.toFixed(2); }
+      if (e.chroma && Number.isFinite(c.chroma)) { e.chroma.value = String(c.chroma); e.chromaVal.textContent = `${c.chroma.toFixed(2)}×`; }
       if (e.winDist) { e.winDist.value = String(c.windowDistM); e.winDistVal.textContent = `${c.windowDistM.toFixed(2)} m`; }
       if (e.winScale) { e.winScale.value = String(c.windowScale); e.winScaleVal.textContent = `${c.windowScale.toFixed(2)}×`; }
       if (e.stereoScale) { e.stereoScale.value = String(c.stereoScale); e.stereoScaleVal.textContent = `${c.stereoScale.toFixed(2)}×`; }
@@ -1278,6 +1286,7 @@ export class Micro6dofVrBoxUi {
     bindSlider(this._els.fov, 'fovDeg');
     bindSlider(this._els.k1, 'k1');
     bindSlider(this._els.k2, 'k2');
+    bindSlider(this._els.chroma, 'chroma');
     bindSlider(this._els.winDist, 'windowDistM');
     bindSlider(this._els.winScale, 'windowScale');
     bindSlider(this._els.stereoScale, 'stereoScale');

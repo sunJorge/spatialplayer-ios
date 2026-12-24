@@ -907,6 +907,7 @@ uniform vec2 uK;
 uniform float uLensShiftX;
 uniform float uEyeAspect;
 uniform float uDistortZoom;
+uniform float uChroma;
 uniform float uSharpen;
 uniform float uFxaa;
 uniform float uHdrPackHlg;
@@ -1024,6 +1025,16 @@ void main() {
       c0 = uHdrPackHlg > 0.5 ? clamp(sharpened, vec3(-0.5), vec3(peakScale)) : clamp(sharpened, 0.0, 1.0);
     }
   }
+  // Lateral colour of a single PMMA box lens: blue is magnified more than green, red less, so blue is drawn
+  // slightly smaller and red slightly larger around the lens centre. Uses offsets so sharpening/FXAA is kept.
+  if (uChroma > 0.001) {
+    vec2 toC = vec2((sx - centerX) * 0.5, sy - 0.5);
+    vec2 uvRed = clamp(uv0 - toC * (0.0045 * uChroma), vec2(minU, halfTexV), vec2(maxU, 1.0 - halfTexV));
+    vec2 uvBlu = clamp(uv0 + toC * (0.0075 * uChroma), vec2(minU, halfTexV), vec2(maxU, 1.0 - halfTexV));
+    c0.r = max(0.0, c0.r + texture(uStereoTex, uvRed).r - s0.r);
+    c0.b = max(0.0, c0.b + texture(uStereoTex, uvBlu).b - s0.b);
+  }
+
   vec3 finalRgb = c0 * edge;
   if (uHdrPackHlg > 0.5) {
     finalRgb = hdrPackHlgDisplayP3(finalRgb, uHdrPeakRatio, gl_FragCoord.xy);
@@ -1624,6 +1635,7 @@ export class VisionWindowRenderer {
         uLensShiftX: { value: 0 },
         uEyeAspect: { value: 1 },
         uDistortZoom: { value: 1 },
+        uChroma: { value: 0 },
         uSharpen: { value: this.captureMode ? 0.0 : 0.18 },
         uFxaa: { value: 0.0 },
         uHdrPackHlg: { value: 0.0 },
@@ -3476,7 +3488,7 @@ export class VisionWindowRenderer {
     const finalWindowDistM = clampIndoorDist(rawFinalWindowDistM);
     const finalLongEdgeDeg = (scaleAdj.active && Number.isFinite(scaleAdj.longEdgeDeg))
       ? scaleAdj.longEdgeDeg
-      : (isRealRoomImmersive ? (winAspectPx >= 1.2 ? 74.0 : 64.0) : undefined);
+      : (isRealRoomImmersive ? Math.max(winAspectPx >= 1.2 ? 74.0 : 64.0, Number(this.meta.vision_window?.long_edge_deg) || 0) : undefined);
     const immRefDistM = isRealRoomImmersive ? Math.max(refDistForLock, 1.88) : refDistForLock;
     const m = computeWindowWorldMetrics(this.meta.winSpec, this.meta.vision_window, {
       windowDistM: finalWindowDistM,
@@ -5370,6 +5382,7 @@ export class VisionWindowRenderer {
         du.uLensShiftX.value = ndcLensShiftLeft;
         du.uEyeAspect.value = eyeAspect;
         du.uDistortZoom.value = distortZoom;
+        du.uChroma.value = 0.0;
         du.uPreserveAlpha.value = 1.0;
         du.uFxaa.value = 0.0;
         du.uSharpen.value = 0.0;
@@ -5523,6 +5536,7 @@ export class VisionWindowRenderer {
       du.uLensShiftX.value = ndcLensShiftLeft;
       du.uEyeAspect.value = eyeAspect;
       du.uDistortZoom.value = distortZoom;
+      du.uChroma.value = this.captureMode ? 0 : Math.max(0, Number(this.vrCalib.chroma ?? 1) || 0);
       r.setRenderTarget(null);
       r.setViewport(0, 0, bufW, bufH);
       r.setClearColor(0x000000, 1.0);
@@ -6173,7 +6187,9 @@ export class VisionWindowRenderer {
       && !(sbsOpaqueBullet && !(this._hdrRenderMode > 0))
     );
     const useNativeMetalSbs = Boolean(this._nativeHdrMetalActive && !sbsOpaqueBullet && this.bulletTime.fade <= 0.01);
-    const needStereoRt = useDistortion || useWebGpuEdrSbs;
+    // Lens colour correction needs the post pass; low-end browsers only get it when that pass runs anyway.
+    const chroma = this.captureMode ? 0 : Math.max(0, Number(this.vrCalib.chroma ?? 1) || 0);
+    const needStereoRt = useDistortion || useWebGpuEdrSbs || (chroma > 1e-3 && !isMobilePerfTier(this.deviceTier));
 
     this._syncHdrLightingHarmony({
       scRgbOutput: Boolean(useWebGpuEdrSbs && !useNativeMetal3dgsSbs && !useNativeMetalSbs),
@@ -6456,6 +6472,7 @@ export class VisionWindowRenderer {
       du.uLensShiftX.value = ndcLensShiftLeft;
       du.uEyeAspect.value = eyeAspect;
       du.uDistortZoom.value = useDistortion ? distortZoom : 1.0;
+      du.uChroma.value = chroma;
       // Avoid double-sharpening 3DGS splats (bulletTime3dgs already runs gentle single-pass CAS; uiMask still sharpens 3D UI text!)
       du.uSharpen.value = (this.captureMode || sbsOpaqueBullet) ? 0.0 : 0.18;
       du.uHdrPackHlg.value = useWebGpuEdrSbs ? 1.0 : 0.0;

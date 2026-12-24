@@ -1572,7 +1572,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
     private struct DistortUniforms {
         var k1k2ZoomShift: SIMD4<Float>  // (k1, k2, distortZoom, lensShiftLeft)
-        var aspectPad: SIMD4<Float>      // (eyeAspect, isBgra8Out, 0, 0)
+        var aspectPad: SIMD4<Float>      // (eyeAspect, isBgra8Out, chroma, 0)
     }
 
     private struct RoomBackdropUniforms {
@@ -3407,7 +3407,20 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                    * smoothstep(0.0f, 0.014f, sy) * (1.0f - smoothstep(0.986f, 1.0f, sy));
         float uSample = rightEye ? (0.5f + sx * 0.5f) : (sx * 0.5f);
         // Unclamped rgba16Float stereo texture preserves full 0..4.5x EDR highlights!
-        float3 col = stereoTex.sample(linSamp, float2(uSample, sy)).rgb * edge;
+        float3 col = stereoTex.sample(linSamp, float2(uSample, sy)).rgb;
+        // Lateral colour of a single PMMA box lens: blue is magnified more than green, red less, so blue is
+        // drawn slightly smaller and red slightly larger around the lens centre.
+        float chroma = du.aspectPad.z;
+        if (chroma > 0.001f) {
+            float2 toC = float2((sx - centerX) * 0.5f, sy - 0.5f);
+            float2 uv0 = float2(uSample, sy);
+            float halfTexU = 0.5f / float(stereoTex.get_width());
+            float2 lo = float2(rightEye ? (0.5f + halfTexU) : halfTexU, 0.0f);
+            float2 hi = float2(rightEye ? (1.0f - halfTexU) : (0.5f - halfTexU), 1.0f);
+            col.r = stereoTex.sample(linSamp, clamp(uv0 - toC * (0.0045f * chroma), lo, hi)).r;
+            col.b = stereoTex.sample(linSamp, clamp(uv0 + toC * (0.0075f * chroma), lo, hi)).b;
+        }
+        col *= edge;
         float3 outCol = encodeMetalOutputColor(col, in.pos.xy, du.aspectPad.y);
         return float4(outCol, 1.0f);
     }
@@ -5867,6 +5880,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2LensShift: Float = 0.0
     private var v2K1: Float = 0.0
     private var v2K2: Float = 0.0
+    private var v2Chroma: Float = 1.0
     private var v2ReliefScale: Float = 1.0
     private var v2FrameLock: Bool = false
     private var v2ShowBoxFrame: Bool = false
@@ -8782,6 +8796,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         lensShift: Float?,
         k1: Float?,
         k2: Float?,
+        chroma: Float? = nil,
         reliefScale: Float?,
         frameLock: Bool?,
         windowDistM: Float? = nil,
@@ -8912,6 +8927,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         if let k2v = k2, k2v.isFinite {
             v2K2 = min(max(k2v, -0.60), 0.60)
+        }
+        if let cv = chroma, cv.isFinite {
+            v2Chroma = min(max(cv, 0.0), 2.0)
         }
         if let rs = reliefScale, rs.isFinite {
             v2ReliefScale = min(max(rs, 0.25), 2.50)
@@ -10940,9 +10958,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let rawLongDeg: Float
             if effImmersive {
                 if isRealRoomImmersive {
-                    rawLongDeg = (aspect >= 1.2) ? 74.0 : 64.0
+                    rawLongDeg = max((aspect >= 1.2) ? 74.0 : 64.0, metaLongDegRaw ?? 0.0)
                 } else {
-                    rawLongDeg = (aspect >= 1.2) ? 62.0 : 52.0
+                    rawLongDeg = max((aspect >= 1.2) ? 62.0 : 52.0, metaLongDegRaw ?? 0.0)
                 }
             } else if let metaDeg = metaLongDegRaw, metaDeg > 0.0 {
                 rawLongDeg = metaDeg
@@ -11095,9 +11113,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let rawLongDeg: Float
             if effImmersive {
                 if isRealRoomImmersive {
-                    rawLongDeg = (aspect >= 1.2) ? 74.0 : 64.0
+                    rawLongDeg = max((aspect >= 1.2) ? 74.0 : 64.0, parsedMeta.metaLongDeg ?? 0.0)
                 } else {
-                    rawLongDeg = (aspect >= 1.2) ? 62.0 : 52.0
+                    rawLongDeg = max((aspect >= 1.2) ? 62.0 : 52.0, parsedMeta.metaLongDeg ?? 0.0)
                 }
             } else if let metaDeg = parsedMeta.metaLongDeg, metaDeg > 0.0 {
                 rawLongDeg = metaDeg
@@ -11326,6 +11344,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var hdrAutoAmbient: Bool = false
         var k1: Float = 0.0
         var k2: Float = 0.0
+        var chroma: Float = 1.0
         var distortZoom: Float = 1.0
         var lensShiftLeft: Float = 0.0
         var eyeAspect: Float = 1.0
@@ -11436,6 +11455,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         fs.hdrAutoAmbient = boolParam(state, "hdrAutoAmbient", false)
         fs.k1 = floatParam(state, "k1", 0.0)
         fs.k2 = floatParam(state, "k2", 0.0)
+        fs.chroma = floatParam(state, "chroma", 1.0)
         fs.distortZoom = floatParam(state, "distortZoom", 1.0)
         fs.lensShiftLeft = floatParam(state, "lensShiftLeft", 0.0)
         fs.eyeAspect = floatParam(state, "eyeAspect", Float(drawW) * 0.5 / max(Float(drawH), 1.0))
@@ -11824,6 +11844,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             hdrAutoAmbient: v2HdrAutoAmbient,
             k1: v2K1,
             k2: v2K2,
+            chroma: v2Chroma,
             distortZoom: distortZoom,
             lensShiftLeft: effShiftNdc,
             eyeAspect: eyeAspect,
@@ -12302,6 +12323,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "hdrAutoAmbient": v2HdrAutoAmbient,
             "k1": NSNumber(value: v2K1),
             "k2": NSNumber(value: v2K2),
+            "chroma": NSNumber(value: v2Chroma),
             "distortZoom": NSNumber(value: distortZoom),
             "lensShiftLeft": NSNumber(value: effShiftNdc),
             "eyeAspect": NSNumber(value: eyeAspect),
@@ -12915,10 +12937,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let vidH = Float(yH)
         let k1 = fs.k1
         let k2 = fs.k2
+        let chroma = fs.chroma
         let distortZoom = fs.distortZoom
         let lensShiftLeft = fs.lensShiftLeft
         let eyeAspect = fs.eyeAspect
-        let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4)
+        let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4 || chroma > 1e-3)
 
         ensureOffscreenTextures(device: dev, w: drawW, h: drawH, needStereoColor: useDistortion, pixelFormat: activeLayerPixelFormat)
         let renderingToStereoTex = useDistortion && (stereoColorTex != nil)
@@ -13846,7 +13869,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             if let dEnc = cmdBuf.makeRenderCommandEncoder(descriptor: dPass) {
                 var du = DistortUniforms(
                     k1k2ZoomShift: SIMD4<Float>(k1, k2, distortZoom, lensShiftLeft),
-                    aspectPad: SIMD4<Float>(eyeAspect, bgraOutFlag, 0, 0)
+                    aspectPad: SIMD4<Float>(eyeAspect, bgraOutFlag, chroma, 0)
                 )
                 dEnc.setRenderPipelineState(distPipe)
                 dEnc.setFragmentBytes(&du, length: MemoryLayout<DistortUniforms>.stride, index: 0)
@@ -15851,10 +15874,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let k1 = floatParam(state, "k1", 0.0)
         let k2 = floatParam(state, "k2", 0.0)
+        let chroma = floatParam(state, "chroma", 1.0)
         let distortZoom = floatParam(state, "distortZoom", 1.0)
         let lensShiftLeft = floatParam(state, "lensShiftLeft", 0.0)
         let eyeAspect = floatParam(state, "eyeAspect", Float(drawW) * 0.5 / max(Float(drawH), 1.0))
-        let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4)
+        let useDistortion = isSbs && (abs(k1) > 1e-4 || abs(k2) > 1e-4 || chroma > 1e-3)
         // Always ensure depth texture exists for True 6DoF Room Shell & layered props in Pass 2
         ensureOffscreenTextures(device: dev, w: drawW, h: drawH, needStereoColor: useDistortion, pixelFormat: activeLayerPixelFormat)
 
@@ -16312,7 +16336,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             if let dEnc = cmdBuf.makeRenderCommandEncoder(descriptor: dPass) {
                 var du = DistortUniforms(
                     k1k2ZoomShift: SIMD4<Float>(k1, k2, distortZoom, lensShiftLeft),
-                    aspectPad: SIMD4<Float>(eyeAspect, bgraOutFlag, 0, 0)
+                    aspectPad: SIMD4<Float>(eyeAspect, bgraOutFlag, chroma, 0)
                 )
                 dEnc.setRenderPipelineState(distPipe)
                 dEnc.setFragmentBytes(&du, length: MemoryLayout<DistortUniforms>.stride, index: 0)

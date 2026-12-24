@@ -1169,6 +1169,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         let lensShift = call.getFloat("lensShift")
         let k1 = call.getFloat("k1")
         let k2 = call.getFloat("k2")
+        let chroma = call.getFloat("chroma")
         let reliefScale = call.getFloat("reliefScale")
         let frameLock = call.getBool("frameLock")
         let showBoxFrame = call.getBool("showBoxFrame")
@@ -1233,6 +1234,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 lensShift: lensShift,
                 k1: k1,
                 k2: k2,
+                chroma: chroma,
                 reliefScale: reliefScale,
                 frameLock: frameLock,
                 windowDistM: windowDistM,

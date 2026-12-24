@@ -2065,6 +2065,7 @@ if (parseOptionalNumber('ipd') !== null) urlCalibOverrides.ipdMm = parseOptional
 if (parseOptionalNumber('fov') !== null) urlCalibOverrides.fovDeg = parseOptionalNumber('fov');
 if (parseOptionalNumber('k1') !== null) urlCalibOverrides.k1 = parseOptionalNumber('k1');
 if (parseOptionalNumber('k2') !== null) urlCalibOverrides.k2 = parseOptionalNumber('k2');
+if (parseOptionalNumber('chroma') !== null) urlCalibOverrides.chroma = parseOptionalNumber('chroma');
 if (parseOptionalNumber('lensPx') !== null) urlCalibOverrides.lensDistancePx = parseOptionalNumber('lensPx');
 if (parseOptionalNumber('winDist') !== null) urlCalibOverrides.windowDistM = parseOptionalNumber('winDist');
 if (parseOptionalNumber('winScale') !== null) urlCalibOverrides.windowScale = parseOptionalNumber('winScale');
@@ -4096,6 +4097,7 @@ function buildNativeV2ViewConfigPayload() {
     lensShift,
     k1: calib.k1,
     k2: calib.k2,
+    chroma: calib.chroma ?? 1.0,
     reliefScale: calib.depthRelief ?? 1.0,
     frameLock: false,
     showBoxFrame: Boolean(calib.boxFrame),
