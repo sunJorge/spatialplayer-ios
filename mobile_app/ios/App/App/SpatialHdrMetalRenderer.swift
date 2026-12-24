@@ -49,6 +49,24 @@ enum SpatialPerfCounters {
         lock.unlock()
     }
 
+    private static var frames: Int = 0
+    private static var gpuTotalMs: Double = 0
+    private static var pacing: String = "60"
+
+    static func recordFrame(_ buf: MTLCommandBuffer) {
+        let ms = max(0, (buf.gpuEndTime - buf.gpuStartTime) * 1000.0)
+        lock.lock()
+        frames += 1
+        gpuTotalMs += ms
+        lock.unlock()
+    }
+
+    static func notePacing(_ text: String) {
+        lock.lock()
+        pacing = text
+        lock.unlock()
+    }
+
     static func recordSort(ms: Double, points: Int) {
         lock.lock()
         sortCount += 1
@@ -73,6 +91,9 @@ enum SpatialPerfCounters {
         let out: [String: Any] = [
             "cpuSec": cpu,
             "wallSec": wall,
+            "frames": frames,
+            "gpuTotalMs": gpuTotalMs,
+            "pacing": pacing,
             "sortCount": sortCount,
             "sortTotalMs": sortTotalMs,
             "sortMaxMs": sortMaxMs,
@@ -9800,6 +9821,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         } else {
             pacingSlowSinceSec = 0
         }
+        SpatialPerfCounters.notePacing("\(want ? 120 : 60) max=\(maxHz) thermal=\(info.thermalState.rawValue) lowPower=\(info.isLowPowerModeEnabled) fps=\(Int(measuredFps))")
         guard want != pacingHigh else { return }
         pacingHigh = want
         pacingSlowSinceSec = 0
@@ -13872,6 +13894,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         } else if !needRebuildCvTex && (textureCacheFlushTick % 60 == 0) {
             CVMetalTextureCacheFlush(cache, 0)
         }
+        cmdBuf.addCompletedHandler { SpatialPerfCounters.recordFrame($0) }
         cmdBuf.present(drawable)
         cmdBuf.commit()
         emitPlayerStateIfNeeded(force: false)
@@ -16328,6 +16351,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             liveHeadroom: liveHeadroom
         )
 
+        cmdBuf.addCompletedHandler { SpatialPerfCounters.recordFrame($0) }
         cmdBuf.present(drawable)
         cmdBuf.commit()
         splatFrameRendered = true

@@ -681,6 +681,9 @@ public final class SpatialGameLoopRunner {
           return {
             wallSec: +wall.toFixed(3),
             cpuPct: +(((Number(b.cpuSec) - Number(a.cpuSec)) / wall) * 100).toFixed(1),
+            nativeFps: +((Number(b.frames) - Number(a.frames)) / wall).toFixed(1),
+            gpuMsPerFrame: Number(b.frames) > Number(a.frames) ? +((Number(b.gpuTotalMs) - Number(a.gpuTotalMs)) / (Number(b.frames) - Number(a.frames))).toFixed(2) : null,
+            pacing: String(b.pacing || ''),
             sorts: sorts,
             sortMeanMs: sorts > 0 ? +((Number(b.sortTotalMs) - Number(a.sortTotalMs)) / sorts).toFixed(2) : null,
             sortPoints: Number(b.sortLastPoints) || 0
@@ -986,7 +989,7 @@ public final class SpatialGameLoopRunner {
         const sbsFile = targetClip + '__sbs_vr_stereo.png';
         const sbsUp = await uploadPng(sbsFile, sbsPng);
         const sbsPerf0 = await perfCounters();
-        const sbsBench = await api.runRealtimeBench(1.6);
+        const sbsBench = await api.runRealtimeBench(5.0);
         const sbsPerf = perfDelta(sbsPerf0, await perfCounters());
         const sbsCov = api.measureStereoCoverage ? api.measureStereoCoverage() : null;
         scenarios.sbs_vr_stereo = {
