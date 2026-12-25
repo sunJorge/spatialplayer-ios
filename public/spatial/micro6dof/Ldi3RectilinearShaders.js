@@ -106,6 +106,30 @@ vec2 decodeInverseDepthAndSlopeRect(sampler2D tex, vec2 uv01, vec4 depthRect, in
 float decodeInverseDepthRect(sampler2D tex, vec2 uv01, vec4 depthRect, int decode12Bit, int fastSingleTap) {
   return decodeInverseDepthAndSlopeRect(tex, uv01, depthRect, decode12Bit, fastSingleTap).x;
 }
+
+// Continuous depth across a steep edge: quadratic B-spline over 3x3 texels, each first freed of Gray-fold spikes by a
+// median with its left and right neighbours (30 fetches). Nearest-texel samples there turn a slanted edge into waves.
+float decodeInverseDepthSmoothRect(sampler2D tex, vec2 uv01, vec4 depthRect) {
+  ivec2 texSize = textureSize(tex, 0);
+  ivec2 subSz = max(ivec2(floor(depthRect.zw * 0.5 * vec2(texSize) + 0.5)), ivec2(1));
+  ivec2 orgLo = ivec2(floor((depthRect.xy + vec2(0.0, depthRect.w * 0.5)) * vec2(texSize) + 0.5));
+  ivec2 orgHi = ivec2(floor((depthRect.xy + vec2(depthRect.z * 0.5, depthRect.w * 0.5)) * vec2(texSize) + 0.5));
+  vec2 p = clamp(uv01, vec2(0.0), vec2(1.0)) * vec2(subSz);
+  ivec2 c = ivec2(floor(p));
+  vec2 f = p - vec2(c) - 0.5;
+  vec3 wx = vec3(0.5 * (0.5 - f.x) * (0.5 - f.x), 0.75 - f.x * f.x, 0.5 * (0.5 + f.x) * (0.5 + f.x));
+  vec3 wy = vec3(0.5 * (0.5 - f.y) * (0.5 - f.y), 0.75 - f.y * f.y, 0.5 * (0.5 + f.y) * (0.5 + f.y));
+  float sum = 0.0;
+  for (int j = 0; j < 3; j++) {
+    float a = float(ldi3Dec12At(tex, orgLo, orgHi, c + ivec2(-2, j - 1), subSz, texSize));
+    float b = float(ldi3Dec12At(tex, orgLo, orgHi, c + ivec2(-1, j - 1), subSz, texSize));
+    float m = float(ldi3Dec12At(tex, orgLo, orgHi, c + ivec2( 0, j - 1), subSz, texSize));
+    float d = float(ldi3Dec12At(tex, orgLo, orgHi, c + ivec2( 1, j - 1), subSz, texSize));
+    float e = float(ldi3Dec12At(tex, orgLo, orgHi, c + ivec2( 2, j - 1), subSz, texSize));
+    sum += wy[j] * dot(wx, vec3(ldi3Median3(a, b, m), ldi3Median3(b, m, d), ldi3Median3(m, d, e)));
+  }
+  return clamp(sum / 4095.0, 0.0001, 1.0);
+}
 `;
 
 export const LDI3_RECT_VERTEX_SHADER = `
@@ -167,13 +191,9 @@ void main() {
   // Smooth ONLY high-slope background cliffs via a 4-tap wide local neighborhood average (zero effect on
   // smooth walls/cabinets where dSlope <= 0.006, zero extra fetches there!).
   if (uOpaqueLayer == 1 && uPhysicalDepth > 0.5 && dSlope > 0.006) {
-    vec2 duv = vec2(0.012, 0.012);
-    float bL = decodeInverseDepthRect(uTexture, uv + vec2(-duv.x, 0.0), uDepthRect, uDecode12Bit, 1);
-    float bR = decodeInverseDepthRect(uTexture, uv + vec2( duv.x, 0.0), uDepthRect, uDecode12Bit, 1);
-    float bD = decodeInverseDepthRect(uTexture, uv + vec2(0.0, -duv.y), uDepthRect, uDecode12Bit, 1);
-    float bU = decodeInverseDepthRect(uTexture, uv + vec2(0.0,  duv.y), uDepthRect, uDecode12Bit, 1);
-    float invDAvg = (invD + bL + bR + bD + bU) * 0.2;
-    invD = mix(invD, invDAvg, smoothstep(0.006, 0.022, dSlope) * 0.85);
+    if (uDecode12Bit == 1) {
+      invD = mix(invD, decodeInverseDepthSmoothRect(uTexture, uv, uDepthRect), smoothstep(0.006, 0.012, dSlope));
+    }
   }
   // L1 Foreground Silhouette BG-Bleed & Edge-Streaking ("拉丝") Guard (two-ring 8-dir local solid-FG snap):
   // When a foreground vertex sits near/on the alpha silhouette and MoGe/depth leaked distant background depth

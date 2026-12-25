@@ -5031,7 +5031,7 @@ async function configureNativePlayerV2({
   if (!canUseNativePlayerV2() || !state.meta) return null;
   const dispPlugin = window.Capacitor?.Plugins?.SpatialDisplay;
   const meta = state.meta;
-  const encClipId = encodeURIComponent(state.clipId || '');
+  const encClipId = encodeURIComponent(meta.media_clip_id || state.clipId || '');
   const primaryFileName = meta.video_file || 'spatial_micro6dof.mp4';
   const mobileFileName = meta.mobile_video_file || meta.media?.mobile_60fps || 'spatial_micro6dof_mobile.mp4';
   const preferMobile = Boolean(state.usingMobileStream || (meta.mobile_video_url && shouldUseMobile60fpsStream(meta)));
@@ -5060,7 +5060,7 @@ async function configureNativePlayerV2({
   window.__M6_LOAD_STEP__ = 'plugin_call';
   const res = await dispPlugin.configureNativePlayer({
     enabled: true,
-    clipId: state.clipId,
+    clipId: (mode === 'ldi3' && meta.media_clip_id) || state.clipId,
     mode,
     momentId: activeMomentId,
     videoUrl: (preferMobile && mobileRemoteUrl) ? mobileRemoteUrl : primaryRemoteUrl,
@@ -5377,7 +5377,7 @@ async function syncActiveHdrEngine(opts = {}) {
     typeof dispPlugin.configureNativeHdrPortal === 'function'
   );
   if (canNativeMetal) {
-    const encClipId = encodeURIComponent(state.clipId || '');
+    const encClipId = encodeURIComponent(state.meta?.media_clip_id || state.clipId || '');
     const hdrPath = state.meta?.hdr_video_url || '';
     const primaryFileName = state.meta?.video_file || 'spatial_micro6dof.mp4';
     const primaryPath = state.meta?.video_url || `/spatial_library/${encClipId}/${encodeURIComponent(primaryFileName)}`;
@@ -5947,7 +5947,10 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
   if (!renderer) return null;
   const bulletOnlyReady = Boolean(state.meta && state.bulletActive && renderer.bulletTime?.ready);
   const nativeV2Ready = Boolean(state.meta && state.nativePlayerV2Active);
-  if (!state.meta || (video.readyState < 2 && !bulletOnlyReady && !nativeV2Ready)) {
+  // While the video loops or buffers it has no current frame for a moment: keep showing the last uploaded one. Falling back to the
+  // standby scene here made the whole window blink out in the box view.
+  const holdLastFrame = Boolean(video.readyState < 2 && !bulletOnlyReady && !nativeV2Ready && state.ready && state._lastUploadedVideoTime >= 0);
+  if (!state.meta || (video.readyState < 2 && !bulletOnlyReady && !nativeV2Ready && !holdLastFrame)) {
     const hasStandbyAvatars = Boolean(renderer.avatarManager && renderer.avatarManager.hasVisibleAvatars(state.viewMode === 'sbs'));
     if ((state.viewMode === 'sbs' || hasStandbyAvatars) && !captureMode) {
       renderStandbyFrame(dtSec);
@@ -6051,7 +6054,7 @@ function renderCurrentFrame(forceTexUpload = false, dtSec = 1 / 60) {
     && !video.paused
     && Math.abs(curVidTime - state._lastUploadedVideoTime) > 1e-4;
   const portalVisible = !renderer.bulletTime || renderer.bulletTime.fade < 0.55;
-  const shouldUpload = !state.nativeHdrMetalActive && !state.nativePlayerV2Active && portalVisible && (forceTexUpload || state.videoDirty || fallbackFrameAdvanced);
+  const shouldUpload = !holdLastFrame && !state.nativeHdrMetalActive && !state.nativePlayerV2Active && portalVisible && (forceTexUpload || state.videoDirty || fallbackFrameAdvanced);
   const pose = renderer.renderSixDofFrame(renderPos, renderQuat, shouldUpload, gazeState);
   if (shouldUpload) {
     state.videoDirty = false;
@@ -7162,6 +7165,7 @@ async function setViewMode(mode) {
   syncScreenWakeLock();
   syncNativePlayerV2ViewConfig();
   if (state.ready) renderCurrentFrame(false);
+  await syncImmersiveMedia();
   return state.viewMode;
 }
 
@@ -7973,6 +7977,33 @@ async function fetchClipMetadata(clipId, signal) {
   };
 }
 
+// A work may name a wide companion (`immersive_clip_id`, made by wide_view.py). In a VR box its picture fills the view;
+// handheld keeps the original. Only the media changes: id, title, bullet time and saved scene tuning stay those of the work.
+async function resolveImmersiveMedia(baseMeta, clipId, signal) {
+  const wideId = typeof baseMeta?.immersive_clip_id === 'string' ? baseMeta.immersive_clip_id.trim() : '';
+  const wanted = Boolean(wideId && wideId !== clipId && state.viewMode === 'sbs' && qs.get('wide') !== '0');
+  state.immersiveMediaActive = wanted;
+  if (!wanted) return baseMeta;
+  try {
+    const wide = await fetchClipMetadata(wideId, signal);
+    return { ...wide, clip_id: clipId, media_clip_id: wideId, immersive_clip_id: wideId, title: baseMeta.title, bullet_time: baseMeta.bullet_time };
+  } catch (err) {
+    if (signal.aborted || err?.name === 'AbortError') throw err;
+    console.warn('[micro6dof] wide companion unavailable; keeping the original picture', err);
+    return baseMeta;
+  }
+}
+
+async function syncImmersiveMedia() {
+  if (!state.clipId || !state.meta?.immersive_clip_id || state.bulletActive || qs.get('wide') === '0') return;
+  if (Boolean(state.immersiveMediaActive) === (state.viewMode === 'sbs')) return;
+  const native = Boolean(state.nativePlayerV2Active);
+  await loadClip(state.clipId, {
+    preserveTimeSec: native ? (state.nativeHdrTimeSec || 0) : (video.currentTime || 0),
+    preservePlaying: native ? Boolean(state.nativeHdrPlaying) : !video.paused,
+  }).catch((err) => console.warn('[micro6dof] wide companion switch failed:', err));
+}
+
 function cycleBulletMoment() {
   const moments = getBulletMoments();
   if (!moments.length) return;
@@ -8184,7 +8215,7 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
   let rawMeta;
   try {
     window.__M6_LOAD_STEP__ = 'meta';
-    rawMeta = await fetchClipMetadata(clipId, ac.signal);
+    rawMeta = await resolveImmersiveMedia(await fetchClipMetadata(clipId, ac.signal), clipId, ac.signal);
     window.__M6_LOAD_STEP__ = 'meta_ok';
   } catch (err) {
     if (loadSeq !== activeLoadSeq || ac.signal.aborted || err?.name === 'AbortError') {
@@ -8295,7 +8326,7 @@ async function loadClip(clipId, { preserveTimeSec = null, preservePlaying = null
       await disableNativePlayerV2({ resumeWebgl: false }).catch(() => {});
     }
   }
-  const encClipId = encodeURIComponent(clipId);
+  const encClipId = encodeURIComponent(rawMeta.media_clip_id || clipId);
   const primaryFileName = rawMeta.video_file || meta.video_file || 'spatial_micro6dof.mp4';
   const mobileFileName = rawMeta.mobile_video_file || rawMeta.media?.mobile_60fps || 'spatial_micro6dof_mobile.mp4';
   const primaryRemoteUrl = apiUrl(
@@ -8565,7 +8596,7 @@ function cycleLibraryClip(delta = 1) {
 }
 
 function applyLibraryClips(clips) {
-  const safeClips = Array.isArray(clips) ? clips : [];
+  const safeClips = (Array.isArray(clips) ? clips : []).filter((c) => !c?.companion_of);
   state.libraryClips = safeClips;
   state.serverOnline = true;
   state.serverStatusText = `已连接 (${safeClips.length} 部作品)`;

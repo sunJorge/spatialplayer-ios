@@ -2088,6 +2088,37 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
     }
 
+    // Continuous depth across a steep edge: quadratic B-spline over 3x3 texels, each first freed of Gray-fold spikes by a
+    // median with its left and right neighbours. Nearest-texel samples there turn a slanted edge into waves.
+    inline float decodeInverseDepthSmoothGl(
+        texture2d<float> yTex,
+        float2 uv01Gl,
+        float4 depthRectGl,
+        bool is10Bit,
+        bool isFullRange
+    ) {
+        int2 texSize = int2(int(yTex.get_width()), int(yTex.get_height()));
+        float2 texF = float2(texSize);
+        int2 subSz = max(int2(floor(depthRectGl.zw * 0.5f * texF + 0.5f)), int2(1));
+        int2 orgLo = int2(floor((depthRectGl.xy + float2(0.0f, depthRectGl.w * 0.5f)) * texF + 0.5f));
+        int2 orgHi = int2(floor((depthRectGl.xy + float2(depthRectGl.z * 0.5f, depthRectGl.w * 0.5f)) * texF + 0.5f));
+        float2 p = clamp(uv01Gl, float2(0.0f), float2(1.0f)) * float2(subSz);
+        int2 c = int2(floor(p));
+        float2 f = p - float2(c) - 0.5f;
+        float3 wx = float3(0.5f * (0.5f - f.x) * (0.5f - f.x), 0.75f - f.x * f.x, 0.5f * (0.5f + f.x) * (0.5f + f.x));
+        float3 wy = float3(0.5f * (0.5f - f.y) * (0.5f - f.y), 0.75f - f.y * f.y, 0.5f * (0.5f + f.y) * (0.5f + f.y));
+        float sum = 0.0f;
+        for (int j = 0; j < 3; j++) {
+            float a = float(dec12At(yTex, orgLo, orgHi, c + int2(-2, j - 1), subSz, texSize, is10Bit, isFullRange));
+            float b = float(dec12At(yTex, orgLo, orgHi, c + int2(-1, j - 1), subSz, texSize, is10Bit, isFullRange));
+            float m = float(dec12At(yTex, orgLo, orgHi, c + int2( 0, j - 1), subSz, texSize, is10Bit, isFullRange));
+            float d = float(dec12At(yTex, orgLo, orgHi, c + int2( 1, j - 1), subSz, texSize, is10Bit, isFullRange));
+            float e = float(dec12At(yTex, orgLo, orgHi, c + int2( 2, j - 1), subSz, texSize, is10Bit, isFullRange));
+            sum += wy[j] * dot(wx, float3(ldiMedian3(a, b, m), ldiMedian3(b, m, d), ldiMedian3(m, d, e)));
+        }
+        return clamp(sum / 4095.0f, 0.0001f, 1.0f);
+    }
+
     inline float decodeInverseDepthGl(
         texture2d<float> yTex,
         float2 uv01Gl,
@@ -2172,13 +2203,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         float dSlope = invDSlope.y;
         float edgeProx = 0.0f;
         if (isOpaque && physicalDepth && dSlope > 0.006f) {
-            float2 duv = float2(0.012f, 0.012f);
-            float bL = decodeInverseDepthFast3Gl(yTex, uv + float2(-duv.x, 0.0f), p.depthRect, decode12, is10Bit, isFullRange);
-            float bR = decodeInverseDepthFast3Gl(yTex, uv + float2( duv.x, 0.0f), p.depthRect, decode12, is10Bit, isFullRange);
-            float bD = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f, -duv.y), p.depthRect, decode12, is10Bit, isFullRange);
-            float bU = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f,  duv.y), p.depthRect, decode12, is10Bit, isFullRange);
-            float invDAvg = (invD + bL + bR + bD + bU) * 0.2f;
-            invD = mix(invD, invDAvg, smoothstep(0.006f, 0.022f, dSlope) * 0.85f);
+            if (decode12) {
+                invD = mix(invD, decodeInverseDepthSmoothGl(yTex, uv, p.depthRect, is10Bit, isFullRange), smoothstep(0.006f, 0.012f, dSlope));
+            }
         }
         float invDLocAvg = invD;
         if (!isOpaque && zFgRef > 0.05f && p.alphaRect.z > 0.001f && p.alphaRect.w > 0.001f) {
@@ -2532,13 +2559,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             invD = invDSlope.x;
             dSlope = invDSlope.y;
             if (isOpaque && u.eyeLocalAndTex.w > 0.5f && dSlope > 0.006f) {
-                float2 duv = float2(0.012f, 0.012f);
-                float bL = decodeInverseDepthFast3Gl(yTex, uv + float2(-duv.x, 0.0f), u.depthRect, decode12, is10Bit, isFullRange);
-                float bR = decodeInverseDepthFast3Gl(yTex, uv + float2( duv.x, 0.0f), u.depthRect, decode12, is10Bit, isFullRange);
-                float bD = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f, -duv.y), u.depthRect, decode12, is10Bit, isFullRange);
-                float bU = decodeInverseDepthFast3Gl(yTex, uv + float2(0.0f,  duv.y), u.depthRect, decode12, is10Bit, isFullRange);
-                float invDAvg = (invD + bL + bR + bD + bU) * 0.2f;
-                invD = mix(invD, invDAvg, smoothstep(0.006f, 0.022f, dSlope) * 0.85f);
+                if (decode12) {
+                    invD = mix(invD, decodeInverseDepthSmoothGl(yTex, uv, u.depthRect, is10Bit, isFullRange), smoothstep(0.006f, 0.012f, dSlope));
+                }
             }
             // L1 Foreground Silhouette BG-Bleed & Edge-Streaking ("拉丝") Guard (two-ring 8-dir local solid-FG snap, exact WebGL2 parity)
             if (!isOpaque && zFgRef > 0.05f && u.alphaRect.z > 0.001f && u.alphaRect.w > 0.001f) {

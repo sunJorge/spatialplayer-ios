@@ -403,6 +403,8 @@ export function normalizeMetadata(rawMeta, clipIdFallback = 'unknown') {
     hdr_video_url: rawMeta.hdr_video_url ?? rawMeta.hdr?.url ?? null,
     hdr: rawMeta.hdr ?? null,
     bullet_time: rawMeta.bullet_time ?? null,
+    immersive_clip_id: rawMeta.immersive_clip_id ?? null,
+    media_clip_id: rawMeta.media_clip_id ?? null,
     layout: rawMeta.layout ?? media.layout ?? 'ldi3_4k_native',
     decode_12bit: rawMeta.decode_12bit ?? true,
     inv_depth_scale_m: finiteOr(rawMeta.inv_depth_scale_m, 0.30),
