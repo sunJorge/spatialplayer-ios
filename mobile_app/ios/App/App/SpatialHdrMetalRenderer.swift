@@ -6009,8 +6009,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         var fy: Float = 1632.0
         var cx: Float = 540.0
         var cy: Float = 960.0
-        var rawCornerRatio: Float = 0.04
-        var rawFeatherRatio: Float = 0.03
         var winCornerROverride: Float? = nil
         var winFeatherMOverride: Float? = nil
         var daylightModeOverride: Float? = nil
@@ -6109,8 +6107,6 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 self.cy = fVal(intrDict, "cy", fVal(camDict, "cy", fVal(meta, "cy", self.srcH * 0.5)))
             }
 
-            self.rawCornerRatio = fVal(vwDict, "corner_radius_ratio", fVal(winDict, "corner_radius_ratio", 0.04))
-            self.rawFeatherRatio = fVal(vwDict, "feather_window_ratio", fVal(winDict, "feather_ratio", fVal(winDict, "vr180_feather_frac", 0.03)))
             self.winCornerROverride = fOpt(meta, "winCornerR")
             self.winFeatherMOverride = fOpt(meta, "winFeatherM")
             self.daylightModeOverride = fOpt(meta, "daylightMode")
@@ -10143,6 +10139,14 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         return (proj, mRotT * tInv)
     }
 
+    /// Rounding and softness of the window's edge; the same numbers as visionWindowRenderer.js and PortalMath::computeLdi3EdgeSpec.
+    private static func portalEdge(minHalf: Float, immersive: Bool, boxFrame: Bool) -> (cornerR: Float, featherM: Float, frustumFeather: Float) {
+        if boxFrame { return (0.035, 0.0032, 0.0) }
+        return immersive
+            ? (max(0.035, minHalf * 0.17), min(max(minHalf * 0.118, 0.040), 0.074), 0.020)
+            : (max(0.035, minHalf * 0.12), min(max(minHalf * 0.088, 0.028), 0.056), 0.020)
+    }
+
     private static func cubicSmoothstep01(edge0: Float, edge1: Float, x: Float) -> Float {
         let span = edge1 - edge0
         let t = abs(span) > 1e-6 ? min(max((x - edge0) / span, 0.0), 1.0) : (x >= edge1 ? 1.0 : 0.0)
@@ -11736,10 +11740,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         stateLock.unlock()
 
         let minHalf = min(winHalfW, winHalfH)
-        let cornerRatio = min(max(meta.rawCornerRatio, 0.0), 0.25)
-        let featherRatio = min(max(meta.rawFeatherRatio, 0.0), 0.25)
-        let winCornerR = meta.winCornerROverride ?? max(0.035, minHalf * max(cornerRatio * 2.0, 0.12))
-        let winFeatherM = meta.winFeatherMOverride ?? min(max(minHalf * 2.0 * featherRatio, 0.020), 0.074)
+        let edge = Self.portalEdge(minHalf: minHalf, immersive: v2ImmersiveTheater, boxFrame: v2ShowBoxFrame && !v2ImmersiveTheater && !v2VideoBgRemoved)
+        let winCornerR = meta.winCornerROverride ?? edge.cornerR
+        let winFeatherM = meta.winFeatherMOverride ?? edge.featherM
         let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : (meta.daylightModeOverride ?? envSpec.defaultDaylight)
 
         let zPortalVal: Float = max(0.15, zFgRef)
@@ -11764,8 +11767,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let videoBgRemovedEff = v2VideoBgRemoved
         let usePortalStencil = (!v2ImmersiveTheater) && (!videoBgRemovedEff)
-        let frustumFeatherVal: Float = v2ImmersiveTheater ? 0.085 : 0.0
-        let apertureExpandVal: Float = v2ImmersiveTheater ? 1.08 : 1.0
+        let frustumFeatherVal: Float = edge.frustumFeather
+        let apertureExpandVal: Float = 1.0
         let showBoxFrameEff = usePortalStencil && v2ShowBoxFrame
 
         let eyeToWinVec = effHeadPos - winCenterW
@@ -11873,7 +11876,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             eyeAspect: eyeAspect,
             usePortalStencil: usePortalStencil,
             showBoxFrame: showBoxFrameEff,
-            portalEdgePolish: meta.portalEdgePolish,
+            portalEdgePolish: showBoxFrameEff ? 0.0 : 1.0,
             frustumFeather: frustumFeatherVal,
             portalOpacity: meta.portalOpacity,
             wallFade: meta.wallFade,
@@ -12191,12 +12194,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let intrNumArr: [NSNumber] = [NSNumber(value: fx), NSNumber(value: fy), NSNumber(value: cx), NSNumber(value: cy)]
 
         let minHalf = min(winHalfW, winHalfH)
-        let rawCornerRatio = floatParam(vwDict, "corner_radius_ratio", floatParam(winDict, "corner_radius_ratio", 0.04))
-        let rawFeatherRatio = floatParam(vwDict, "feather_window_ratio", floatParam(winDict, "feather_ratio", floatParam(winDict, "vr180_feather_frac", 0.03)))
-        let cornerRatio = min(max(rawCornerRatio, 0.0), 0.25)
-        let featherRatio = min(max(rawFeatherRatio, 0.0), 0.25)
-        let winCornerR = floatParam(v2SpatialMeta, "winCornerR", max(0.035, minHalf * max(cornerRatio * 2.0, 0.12)))
-        let winFeatherM = floatParam(v2SpatialMeta, "winFeatherM", min(max(minHalf * 2.0 * featherRatio, 0.020), 0.074))
+        let edge = Self.portalEdge(minHalf: minHalf, immersive: v2ImmersiveTheater, boxFrame: v2ShowBoxFrame && !v2ImmersiveTheater && !v2VideoBgRemoved)
+        let winCornerR = floatParam(v2SpatialMeta, "winCornerR", edge.cornerR)
+        let winFeatherM = floatParam(v2SpatialMeta, "winFeatherM", edge.featherM)
         let daylightMode: Float = envSpec.isRoomShellEnv ? 1.0 : floatParam(v2SpatialMeta, "daylightMode", envSpec.defaultDaylight)
 
         // Unified world-coordinate anchor across BOTH BG-ON and BG-OFF:
@@ -12230,9 +12230,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
 
         let videoBgRemovedEff = (!is3dgs) && v2VideoBgRemoved
         let usePortalStencil = (!v2ImmersiveTheater) && (!videoBgRemovedEff)
-        let frustumFeatherVal: Float = v2ImmersiveTheater ? 0.085 : 0.0
+        let frustumFeatherVal: Float = edge.frustumFeather
         let glassDissolveVal: Float = (v2ImmersiveTheater || videoBgRemovedEff) ? 1.0 : 0.0
-        let apertureExpandVal: Float = v2ImmersiveTheater ? 1.08 : 1.0
+        let apertureExpandVal: Float = 1.0
         let showBoxFrameEff = usePortalStencil && v2ShowBoxFrame
 
         // Real oblique viewing cosine & anti-stripe relief attenuation (eliminates "条状画面" on tilted/yawed placement!)
@@ -12352,6 +12352,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             "eyeAspect": NSNumber(value: eyeAspect),
             "usePortalStencil": usePortalStencil,
             "frustumFeather": NSNumber(value: frustumFeatherVal),
+            "portalEdgePolish": NSNumber(value: Float(showBoxFrameEff ? 0.0 : 1.0)),
             "glassDissolve": NSNumber(value: glassDissolveVal),
             "apertureExpand": NSNumber(value: apertureExpandVal),
             "showBoxFrame": showBoxFrameEff,
@@ -12985,6 +12986,8 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         }
         let videoBgRemoved = fs.videoBgRemoved
         let usePortalStencilEff = usePortalStencil && !videoBgRemoved
+        // The frameless picture ends at the window too: without this mask each layer ends at its own depth, and two edges show
+        let portalMaskOn = usePortalStencilEff || (nativeV2Configured && !videoBgRemoved)
         let boxFrameBoostEff: Float = (usePortalStencilEff && showBoxFrame) ? 1.0 : 0.0
         let jambsActiveEff = (!videoBgRemoved) && jambsActive && (!nativeV2Configured || (usePortalStencilEff && (showBoxFrame || v2ShowFrustumWalls)))
 
@@ -13537,7 +13540,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
 
-            let useOpaqueL1SolidPipe = (!usePortalStencilEff && portalOpacity >= 0.999)
+            let useOpaqueL1SolidPipe = (!portalMaskOn && portalOpacity >= 0.999)
             enc.setRenderPipelineState(useOpaqueL1SolidPipe ? activeLdiOpaquePipe : activeLdiPipe)
             enc.setCullMode(.none)
             enc.setFragmentTexture(yTex, index: 0)
@@ -13550,7 +13553,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let reliefBudgets = SIMD4<Float>(l1MaxDeltaZ, l0MaxDeltaZ, fgReliefIso, cliffGuardMin)
             let viewAttenParams = SIMD4<Float>(effViewReliefAtten, effViewReliefAttenBg, effInternalReliefAtten, portalPlaneZ)
             let bgExpandParams = SIMD4<Float>(bgDepthExpand, bgSepBoost, bgFlatZ, depthAnchorZ)
-            let portalFlags = SIMD4<Float>(usePortalStencilEff ? 1.0 : 0.0, portalEdgePolish, frustumFeatherEff, portalOpacity)
+            let portalFlags = SIMD4<Float>(portalMaskOn ? 1.0 : 0.0, portalEdgePolish, frustumFeatherEff, portalOpacity)
             let eyeLocalPacked = SIMD4<Float>(eyeLocal.x, eyeLocal.y, eyeLocal.z, physicalDepth ? 1.0 : 0.0)
             let hlgFlag: Float = effectiveIsHlg ? 1.0 : 0.0
             let bit10Flag: Float = is10Bit ? 1.0 : 0.0
