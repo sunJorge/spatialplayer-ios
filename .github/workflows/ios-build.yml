@@ -32,6 +32,7 @@ on:
       - 'mobile_app/**'
       - 'public/micro6dof.html'
       - 'public/spatial/micro6dof/**'
+      - 'public/spatial/app/**'
       - 'public/spatial/v2/**'
       - 'public/spatial-v2.html'
       - 'client/**'
@@ -47,7 +48,7 @@ jobs:
   build-ios-unsigned:
     name: Build Unsigned SpatialPlayer IPA (${{ inputs.runner || 'macos-26' }})
     runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 30
+    timeout-minutes: 55
     permissions:
       contents: write
 
@@ -436,7 +437,9 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Only main may replace what people download; every other branch is a test build.
       - name: Publish Versioned Unsigned IPA to Rolling GitHub Pre-Release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -500,7 +503,7 @@ jobs:
           retention-days: 30
 
       - name: Publish Simulator Smoke Evidence to Pre-Release
-        if: always()
+        if: always() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
