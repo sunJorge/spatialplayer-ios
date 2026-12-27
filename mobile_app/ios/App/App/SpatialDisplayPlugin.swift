@@ -23,6 +23,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     public let jsName = "SpatialDisplay"
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "setImmersiveMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "setPageMode", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayMetrics", returnType: CAPPluginReturnPromise),
@@ -1469,6 +1470,15 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
                 "mode": mode,
                 "activeOrientation": activeOrientation
             ])
+        }
+    }
+
+    /// page = "menu": upright, status bar, screen may sleep. page = "watch": the player, landscape as chosen there.
+    @objc func setPageMode(_ call: CAPPluginCall) {
+        let menu = call.getString("page") == "menu"
+        DispatchQueue.main.async { [weak self] in
+            (self?.bridge?.viewController as? SpatialBridgeViewController)?.setMenuPage(menu)
+            call.resolve(["ok": true, "page": menu ? "menu" : "watch"])
         }
     }
 

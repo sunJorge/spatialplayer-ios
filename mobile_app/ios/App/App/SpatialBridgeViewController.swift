@@ -37,7 +37,12 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         }
     }
 
+    /// The app's own pages (home, create, account) are upright with a status bar; the player keeps its landscape lock.
+    /// Starts true unless this launch goes straight to the player. Never stored.
+    public private(set) static var menuPage: Bool = processLaunchQuery() == nil
+
     public static var lockedOrientationMask: UIInterfaceOrientationMask {
+        if menuPage { return UIDevice.current.userInterfaceIdiom == .pad ? .all : .portrait }
         switch lockedOrientationMode {
         case "landscape_left":
             return .landscapeLeft
@@ -64,6 +69,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         pendingGameLoopQuery = trimmed
+        Self.menuPage = false
     }
 
     public func setWebViewTransparentForNativeHdr(_ transparent: Bool) {
@@ -158,7 +164,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
             if newOri != .unknown && newOri != self.lastSyncedInterfaceOrientation {
                 let hadPrev = (self.lastSyncedInterfaceOrientation != .unknown)
                 self.lastSyncedInterfaceOrientation = newOri
-                if hadPrev {
+                if hadPrev && !Self.menuPage {
                     // Cleanly re-anchor ARKit/IMU 6DoF origin for the new interface orientation while preserving tuned offset
                     self.hdrMetalView?.recenterOriginPreservingManualOffset()
                     let activeStr = (newOri == .landscapeLeft) ? "landscape_left" : "landscape_right"
@@ -172,7 +178,11 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     }
 
     public override var prefersStatusBarHidden: Bool {
-        return true
+        return !Self.menuPage
+    }
+
+    public override var preferredStatusBarStyle: UIStatusBarStyle {
+        return .lightContent
     }
 
     public override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
@@ -184,11 +194,12 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     }
 
     public override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
+        if Self.menuPage { return .portrait }
         return Self.lockedOrientationMode == "landscape_left" ? .landscapeLeft : .landscapeRight
     }
 
     public override var shouldAutorotate: Bool {
-        return isProgrammaticOrientationUpdate || Self.lockedOrientationMode == "auto"
+        return isProgrammaticOrientationUpdate || Self.menuPage || Self.lockedOrientationMode == "auto"
     }
 
     private func requestLockedOrientationGeometryIfNeeded() {
@@ -207,7 +218,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
                 }
             }
         } else {
-            let target: UIInterfaceOrientation = (Self.lockedOrientationMode == "landscape_left") ? .landscapeLeft : .landscapeRight
+            let target: UIInterfaceOrientation = Self.menuPage ? .portrait : (Self.lockedOrientationMode == "landscape_left") ? .landscapeLeft : .landscapeRight
             UIDevice.current.setValue(target.rawValue, forKey: "orientation")
             UIViewController.attemptRotationToDeviceOrientation()
         }
@@ -220,6 +231,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
     public func setLandscapeOrientationMode(_ mode: String) -> [String: Any] {
         let norm = Self.normalizeOrientationMode(mode)
         Self.lockedOrientationMode = norm
+        if Self.menuPage { setMenuPage(false) } // only the player asks for a landscape side
         requestLockedOrientationGeometryIfNeeded()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) { [weak self] in
             guard let self = self else { return }
@@ -229,7 +241,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
             if curOri != .unknown && curOri != self.lastSyncedInterfaceOrientation {
                 let hadPrev = (self.lastSyncedInterfaceOrientation != .unknown)
                 self.lastSyncedInterfaceOrientation = curOri
-                if hadPrev {
+                if hadPrev && !Self.menuPage {
                     self.hdrMetalView?.recenterOriginPreservingManualOffset()
                     let activeStr = (curOri == .landscapeLeft) ? "landscape_left" : "landscape_right"
                     self.displayPlugin?.notifyDisplayOrientationChanged(
@@ -251,6 +263,14 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
             "mode": norm,
             "activeOrientation": activeStr
         ]
+    }
+
+    /// Upright pages of the app (true) or the player (false).
+    public func setMenuPage(_ menu: Bool) {
+        let changed = Self.menuPage != menu
+        Self.menuPage = menu
+        applyImmersiveMode(enabled: !menu, lockLandscape: true, keepScreenOn: !menu)
+        if changed { requestLockedOrientationGeometryIfNeeded() }
     }
 
     public func applyImmersiveMode(enabled: Bool, lockLandscape: Bool, keepScreenOn: Bool) {
@@ -284,7 +304,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         self.displayPlugin = display
         bridge?.registerPluginInstance(pose)
         bridge?.registerPluginInstance(display)
-        UIApplication.shared.isIdleTimerDisabled = true
+        UIApplication.shared.isIdleTimerDisabled = !Self.menuPage
 
         if let wv = webView {
             // Instantiate Metal view early so `isMetalReady` is known for `getDisplayMetrics()`,
@@ -321,6 +341,10 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
            !gameLoopQ.isEmpty {
             return gameLoopQ
         }
+        return Self.processLaunchQuery()
+    }
+
+    private static func processLaunchQuery() -> String? {
         let procInfo = ProcessInfo.processInfo
         if let rawB64 = procInfo.environment["SPATIAL_QUERY_B64"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawB64.isEmpty,
