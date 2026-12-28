@@ -5932,6 +5932,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
     private var v2BulletYawDeg: Float = 0.0
     private var v2BulletScale: Float = 1.0
     private var v2BulletYOffsetM: Float = 0.0
+    private var v2BulletFollowVideo = false
     private var v2BulletOrbitActive: Bool = false
     private var v2BulletOrbitPhaseRad: Float = 0.0
     private let binauralVoiceProcessor = NativeBinauralVoiceTapProcessor()
@@ -8647,6 +8648,7 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         v2BulletYawDeg = 0.0
         v2BulletScale = 1.0
         v2BulletYOffsetM = 0.0
+        v2BulletFollowVideo = false
         v2BulletOrbitActive = false
         v2BulletOrbitPhaseRad = 0.0
         resetFrameDeltaRing()
@@ -9080,6 +9082,9 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             }
             if bt["yOffsetM"] != nil {
                 v2BulletYOffsetM = min(max(floatParam(bt, "yOffsetM", v2BulletYOffsetM), -0.50), 0.50)
+            }
+            if bt["followVideo"] != nil {
+                v2BulletFollowVideo = boolParam(bt, "followVideo", v2BulletFollowVideo)
             }
             if bt["orbitActive"] != nil {
                 let nextOrb = boolParam(bt, "orbitActive", v2BulletOrbitActive)
@@ -12568,14 +12573,37 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             let backClearM = abs(rxS.y) * clearHx + abs(ryS.y) * clearHy + abs(rzS.y) * clearHz + 0.04
             anchorY = max(effectiveRoomFloorY + backClearM, anchorY)
         }
-        let splatAnchorPos = SIMD3<Float>(
+        var splatAnchorPos = SIMD3<Float>(
             v2PlacementOffset.x,
             anchorY,
             -(sceneWinDistM + envNearNudge) + v2PlacementOffset.z
         )
         var splatRigid = simd_float4x4(qSplat)
         splatRigid.columns.3 = SIMD4<Float>(splatAnchorPos.x, splatAnchorPos.y, splatAnchorPos.z, 1.0)
-        let anchorWorldMat = splatRigid * scaleMat
+        var anchorWorldMat = splatRigid * scaleMat
+
+        // The moment continues the video: every pixel stays where the window showed it (alignMomentToVideo in bulletTime3dgs.js,
+        // computeSplatTransforms in portal_math.cpp). The anchor is then the middle of the window.
+        let followsVideo = v2BulletFollowVideo && v2BulletMode == "full" && fPxVal >= 100.0 && splatLocalMat.columns.2.z < 0.0
+        var videoMidX: Float = 0.0
+        var videoMidY: Float = 0.0
+        if followsVideo {
+            videoMidX = (0.5 * (cropX0 + cropX1) / max(1.0, srcW) - 0.5) * momentW
+            videoMidY = (0.5 * (cropY0 + cropY1) / max(1.0, srcH) - 0.5) * momentH
+            let cropMomentH = max(1.0, (cropY1 - cropY0) / max(1.0, srcH) * momentH)
+            let fWorld = winMetrics.winH / cropMomentH * fPx
+            let depth = min(max(simd_length(winCenterW) / fWorld, 0.4), 2.5)
+            effScale = fWorld / portalZCore * bScale
+            splatAnchorPos = winCenterW + SIMD3<Float>(0.0, bYOff, 0.0)
+            splatRigid.columns.3 = SIMD4<Float>(splatAnchorPos, 1.0)
+            scaleMat.columns.0.x = effScale
+            scaleMat.columns.1.y = effScale
+            scaleMat.columns.2.z = effScale
+            anchorWorldMat = splatRigid * scaleMat
+            // The lean: the window may show an off-centre part of the picture.
+            splatLocalMat.columns.2 = SIMD4<Float>(-videoMidX / fPx, videoMidY / fPx, -depth, 0.0)
+            splatLocalMat.columns.3 = SIMD4<Float>(0.0, 0.0, portalZCore * depth, 1.0)
+        }
         let splatModel = anchorWorldMat * splatLocalMat
 
         // Compute exact anchor-local VisionOS squircle portal bounds matching bulletTime3dgs.js (_updateFullPortalBounds)
@@ -12595,14 +12623,29 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
         let maxCleanHalfH = rawHalfH * min(0.985, 0.956 - pitchInset - yawVertInset + macroExpand)
         let baseHalfW = rawHalfW * min(0.980, 0.940 - yawInset + macroExpand)
         let baseHalfH = rawHalfH * min(0.980, 0.946 - pitchInset - yawVertInset + macroExpand)
-        let portalHalfW = max(0.12, min(maxCleanHalfW, max(baseHalfW, subMaxDx * 1.02)))
-        let portalHalfH = max(0.10, min(maxCleanHalfH, max(baseHalfH, subMaxDy * 1.02)))
+        var portalHalfW = max(0.12, min(maxCleanHalfW, max(baseHalfW, subMaxDx * 1.02)))
+        var portalHalfH = max(0.10, min(maxCleanHalfH, max(baseHalfH, subMaxDy * 1.02)))
         let yawSign: Float = (relYawDeg > 0.0) ? 1.0 : ((relYawDeg < 0.0) ? -1.0 : 0.0)
         let pitchSign: Float = (relPitchDeg > 0.0) ? 1.0 : ((relPitchDeg < 0.0) ? -1.0 : 0.0)
         let yawCenterShiftX = -yawSign * min(0.068, absYaw * 0.0045) * rawHalfW
         let pitchCenterShiftY = pitchSign * min(0.048, absPitch * 0.0034) * rawHalfH
-        let portalCenterX = -portalCx + yawCenterShiftX
-        let portalCenterY = -portalCy + pitchCenterShiftY
+        var portalCenterX = -portalCx + yawCenterShiftX
+        var portalCenterY = -portalCy + pitchCenterShiftY
+        if followsVideo {
+            // The edge of the video picture, drawn in only as far as the side view has no clean picture to show.
+            let axisX = -videoMidX / fPx * portalZCore + yawCenterShiftX
+            let axisY = videoMidY / fPx * portalZCore + pitchCenterShiftY
+            let halfW = 0.5 * winMetrics.winW / effScale
+            let halfH = 0.5 * winMetrics.winH / effScale
+            let x0 = max(-halfW, axisX - maxCleanHalfW)
+            let x1 = min(halfW, axisX + maxCleanHalfW)
+            let y0 = max(-halfH, axisY - maxCleanHalfH)
+            let y1 = min(halfH, axisY + maxCleanHalfH)
+            portalCenterX = 0.5 * (x0 + x1)
+            portalCenterY = 0.5 * (y0 + y1)
+            portalHalfW = max(0.02, 0.5 * (x1 - x0))
+            portalHalfH = max(0.02, 0.5 * (y1 - y0))
+        }
 
         out["splatModelMat"] = matArr(splatModel)
         out["anchorWorldMat"] = matArr(anchorWorldMat)
