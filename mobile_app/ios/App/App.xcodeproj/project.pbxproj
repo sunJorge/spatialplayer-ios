@@ -19,6 +19,7 @@
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
 		A11200022C00000100000001 /* SpatialBridgeViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200012C00000100000001 /* SpatialBridgeViewController.swift */; };
 		A11200042C00000100000001 /* SpatialPosePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200032C00000100000001 /* SpatialPosePlugin.swift */; };
+		A1C500042C00000100000001 /* JobNoticePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1C500032C00000100000001 /* JobNoticePlugin.swift */; };
 		A11200062C00000100000001 /* SpatialDisplayPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200052C00000100000001 /* SpatialDisplayPlugin.swift */; };
 		A11200082C00000100000001 /* SpatialHdrMetalRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */; };
 		A112000A2C00000100000001 /* EvalLoopbackClipServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11200092C00000100000001 /* EvalLoopbackClipServer.swift */; };
@@ -39,6 +40,7 @@
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
 		A11200012C00000100000001 /* SpatialBridgeViewController.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialBridgeViewController.swift; sourceTree = "<group>"; };
 		A11200032C00000100000001 /* SpatialPosePlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialPosePlugin.swift; sourceTree = "<group>"; };
+		A1C500032C00000100000001 /* JobNoticePlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = JobNoticePlugin.swift; sourceTree = "<group>"; };
 		A11200052C00000100000001 /* SpatialDisplayPlugin.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialDisplayPlugin.swift; sourceTree = "<group>"; };
 		A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SpatialHdrMetalRenderer.swift; sourceTree = "<group>"; };
 		A11200092C00000100000001 /* EvalLoopbackClipServer.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = EvalLoopbackClipServer.swift; sourceTree = "<group>"; };
@@ -81,6 +83,7 @@
 				9582B6822FE993A50072D4E8 /* SceneDelegate.swift */,
 				A11200012C00000100000001 /* SpatialBridgeViewController.swift */,
 				A11200032C00000100000001 /* SpatialPosePlugin.swift */,
+				A1C500032C00000100000001 /* JobNoticePlugin.swift */,
 				A11200052C00000100000001 /* SpatialDisplayPlugin.swift */,
 				A11200072C00000100000001 /* SpatialHdrMetalRenderer.swift */,
 				A11200092C00000100000001 /* EvalLoopbackClipServer.swift */,
@@ -184,6 +187,7 @@
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 				A11200022C00000100000001 /* SpatialBridgeViewController.swift in Sources */,
 				A11200042C00000100000001 /* SpatialPosePlugin.swift in Sources */,
+				A1C500042C00000100000001 /* JobNoticePlugin.swift in Sources */,
 				A11200062C00000100000001 /* SpatialDisplayPlugin.swift in Sources */,
 				A11200082C00000100000001 /* SpatialHdrMetalRenderer.swift in Sources */,
 				A112000A2C00000100000001 /* EvalLoopbackClipServer.swift in Sources */,

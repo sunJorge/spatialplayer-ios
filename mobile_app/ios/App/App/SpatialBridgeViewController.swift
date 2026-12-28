@@ -304,6 +304,7 @@ public class SpatialBridgeViewController: CAPBridgeViewController {
         self.displayPlugin = display
         bridge?.registerPluginInstance(pose)
         bridge?.registerPluginInstance(display)
+        bridge?.registerPluginInstance(JobNoticePlugin())
         UIApplication.shared.isIdleTimerDisabled = !Self.menuPage
 
         if let wv = webView {
