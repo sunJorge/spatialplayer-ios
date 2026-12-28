@@ -24,6 +24,7 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
     public let pluginMethods: [CAPPluginMethod] = [
         CAPPluginMethod(name: "setImmersiveMode", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setPageMode", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "openAppSettings", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "setDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayOrientation", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getDisplayMetrics", returnType: CAPPluginReturnPromise),
@@ -1479,6 +1480,17 @@ public class SpatialDisplayPlugin: CAPPlugin, CAPBridgedPlugin {
         DispatchQueue.main.async { [weak self] in
             (self?.bridge?.viewController as? SpatialBridgeViewController)?.setMenuPage(menu)
             call.resolve(["ok": true, "page": menu ? "menu" : "watch"])
+        }
+    }
+
+    /// The system's own settings page of this app, where a refused permission can be turned on.
+    @objc func openAppSettings(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            guard let url = URL(string: UIApplication.openSettingsURLString) else {
+                call.resolve(["ok": false])
+                return
+            }
+            UIApplication.shared.open(url, options: [:]) { ok in call.resolve(["ok": ok]) }
         }
     }
 
