@@ -12592,7 +12592,11 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             videoMidY = (0.5 * (cropY0 + cropY1) / max(1.0, srcH) - 0.5) * momentH
             let cropMomentH = max(1.0, (cropY1 - cropY0) / max(1.0, srcH) * momentH)
             let fWorld = winMetrics.winH / cropMomentH * fPx
-            let depth = min(max(simd_length(winCenterW) / fWorld, 0.4), 2.5)
+            let depth = min(max(abs(simd_dot(winCenterW, winNormalW)) / fWorld, 0.4), 2.5)
+            // Where the resting eye looks straight at the window: every depth is drawn towards this point, so a window that
+            // hangs low or shows an off-centre part of the picture still shows the moment along the line it was filmed.
+            let leanX = min(max(videoMidX / fPx - simd_dot(winCenterW, winRightW) / fWorld, -1.2), 1.2)
+            let leanY = min(max(videoMidY / fPx + simd_dot(winCenterW, winUpW) / fWorld, -1.2), 1.2)
             effScale = fWorld / portalZCore * bScale
             splatAnchorPos = winCenterW + SIMD3<Float>(0.0, bYOff, 0.0)
             splatRigid.columns.3 = SIMD4<Float>(splatAnchorPos, 1.0)
@@ -12600,9 +12604,10 @@ public final class SpatialHdrMetalView: UIView, SpatialNativePoseConsumer {
             scaleMat.columns.1.y = effScale
             scaleMat.columns.2.z = effScale
             anchorWorldMat = splatRigid * scaleMat
-            // The lean: the window may show an off-centre part of the picture.
-            splatLocalMat.columns.2 = SIMD4<Float>(-videoMidX / fPx, videoMidY / fPx, -depth, 0.0)
-            splatLocalMat.columns.3 = SIMD4<Float>(0.0, 0.0, portalZCore * depth, 1.0)
+            splatLocalMat.columns.2 = SIMD4<Float>(-leanX, leanY, -depth, 0.0)
+            splatLocalMat.columns.3 = SIMD4<Float>(
+                (leanX - videoMidX / fPx) * portalZCore, (videoMidY / fPx - leanY) * portalZCore, portalZCore * depth, 1.0
+            )
         }
         let splatModel = anchorWorldMat * splatLocalMat
 
