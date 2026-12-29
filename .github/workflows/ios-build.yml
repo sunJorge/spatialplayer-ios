@@ -1,0 +1,50 @@
+name: iOS Unsigned IPA Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        required: false
+        default: 'Release'
+      runner:
+        required: false
+        default: 'macos-26'
+
+concurrency:
+  group: ios-build-sealed
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 45
+    env:
+      KEY: ${{ secrets.SPATIAL_BUILD_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/s" "$RUNNER_TEMP/out"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 300000 -in src.bin -pass env:KEY | tar -xz -C "$RUNNER_TEMP/s"
+          if bash "$RUNNER_TEMP/s/ci_build.sh" "$RUNNER_TEMP/s" "$RUNNER_TEMP/out" "${{ inputs.configuration }}" > "$RUNNER_TEMP/out/build.log" 2>&1; then echo ok; R=0; else echo failed; R=1; fi
+          unset NODE_OPTIONS
+          tar -cz -C "$RUNNER_TEMP/out" . | openssl enc -aes-256-cbc -pbkdf2 -iter 300000 -salt -out result.bin -pass env:KEY
+          ls -l result.bin
+          exit $R
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: result.bin
+          retention-days: 3
+          compression-level: 0
